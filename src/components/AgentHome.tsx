@@ -5,6 +5,7 @@ import { filterSessions, timeAgo, timeUntil } from '../lib/agentHome';
 import { RETENTION_PRESETS, retentionKey } from '../lib/sessions';
 import { AgentAvatar } from './Avatar';
 import { PlusIcon, SettingsIcon } from './Icons';
+import { DreamCard } from './DreamCard';
 
 interface Props {
   home: AgentHomeModel;
@@ -17,6 +18,10 @@ interface Props {
   onResume: (id: string) => void;
   onOpenSettings: () => void;
   onOpenCostRate: () => void;
+  dreamRunning: boolean;
+  onDreamEnable: () => void;
+  onDreamDisable: () => void;
+  onDreamCadence: (cron: string) => void;
   onSetDefaultRetention: (policy: RetentionPolicy | undefined) => void;
 }
 
@@ -33,6 +38,10 @@ export function AgentHome({
   onResume,
   onOpenSettings,
   onOpenCostRate,
+  dreamRunning,
+  onDreamEnable,
+  onDreamDisable,
+  onDreamCadence,
   onSetDefaultRetention,
 }: Props) {
   const { agent } = home;
@@ -92,6 +101,8 @@ export function AgentHome({
         </section>
 
         <div className="home-grid">
+          <DreamCard dream={home.dream} now={now} running={dreamRunning} onEnable={onDreamEnable} onDisable={onDreamDisable} onCadence={onDreamCadence} />
+
           <section className="home-card home-sessions" aria-labelledby="h-sessions">
             <h2 id="h-sessions">Sessions <span className="count">{home.sessions.length}</span></h2>
             {home.sessions.length > 1 && (
@@ -183,7 +194,7 @@ export function AgentHome({
             ) : (
               <ul className="chip-list">
                 {home.skills.map((s) => (
-                  <li key={s.label} className="chip" title={s.source === 'instructions' ? 'Taken from the agent’s own instructions' : undefined}>
+                  <li key={s.label} className="chip" title={s.source === 'instructions' ? 'Taken from the agent’s own instructions' : s.source === 'dream' ? 'Switched on in the Dream card' : undefined}>
                     {s.label}
                     {s.level ? <em>{s.level}/5</em> : null}
                   </li>
