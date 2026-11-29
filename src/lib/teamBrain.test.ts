@@ -105,6 +105,18 @@ describe('team brain (teamz #26)', () => {
     expect(memory.text).toBe('');
   });
 
+  it('empty-store prose is never injected as a memory', async () => {
+    writeConfig({
+      selfModel: "No self-model found for identity 'agent-x'.",
+      ownRecall: 'No memories found in namespace: mem20agentz:agent-x',
+      teamRecall: 'Access denied: namespace does not exist; create it with memory_namespace_create first',
+    });
+    const memory = await endpoint.loadTeamMemory({ id: 'agent-x', name: 'X' }, 'hi');
+    expect(memory.hasSelfModel).toBe(false);
+    expect(memory.text).toBe('');
+    expect(memory.missingNamespaces).toEqual(['mem20agentz:teamz-team']);
+  });
+
   it('a failed load never fails the dispatch — it returns an empty block', async () => {
     writeConfig({ fail: true });
     const memory = await endpoint.loadTeamMemory({ id: 'agent-x', name: 'X' }, 'hi');

@@ -243,6 +243,21 @@ async def _call_in_session(session, name, arguments):
     return "\n".join(texts)
 
 
+# The spawned MCP server must read and write the CANONICAL mem20 store
+# (/root/.mem20/store — the same path the live mcp-server.service
+# uses). Without this the server falls back to whatever the spawner's
+# environment implies (a per-user ~/.mem20/store or a temp dir), so the
+# endpoint's team-brain writes landed in a store nobody else reads and
+# the teamz user could not write the temp store at all (teamz #26,
+# Nov 28, 2026: the first live store silently went nowhere).
+SERVER_ENV = {
+    **os.environ,
+    "PYTHONUNBUFFERED": "1",
+    "MEM20_HEALTH_DISABLE": "1",
+    "MEM20_STORE_PATH": "/root/.mem20/store",
+}
+
+
 async def call_tool(name, arguments):
     """Call one mem20 tool over a fresh MCP session; returns result text."""
     from mcp import ClientSession
@@ -251,7 +266,7 @@ async def call_tool(name, arguments):
     params = StdioServerParameters(
         command=VENV_PYTHON,
         args=[LAUNCHER],
-        env={**os.environ, "PYTHONUNBUFFERED": "1", "MEM20_HEALTH_DISABLE": "1"},
+        env=SERVER_ENV,
         cwd=REPO_ROOT,
     )
     async with stdio_client(params) as (read, write):
@@ -310,7 +325,7 @@ async def cmd_batch(calls):
     params = StdioServerParameters(
         command=VENV_PYTHON,
         args=[LAUNCHER],
-        env={**os.environ, "PYTHONUNBUFFERED": "1", "MEM20_HEALTH_DISABLE": "1"},
+        env=SERVER_ENV,
         cwd=REPO_ROOT,
     )
     results = []

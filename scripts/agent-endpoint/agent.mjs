@@ -2117,10 +2117,13 @@ async function runBridgeBatch(calls) {
 function recallText(result) {
   if (!result || !result.ok) return '';
   const text = String(result.result ?? '').trim();
-  // A recall against a namespace that does not exist yet (or the agent
-  // has no access to) comes back as prose, not a failure — treat it as
-  // "nothing stored" and let the store step create the namespace.
-  if (/does not exist|Access denied/i.test(text)) return '';
+  // A recall against a namespace that does not exist yet, an empty
+  // namespace, or a missing self-model comes back as prose, not a
+  // failure — "No memories found", "No self-model found", "Access
+  // denied", "Error: ...". None of that is a memory; treat it as
+  // "nothing stored" (and never inject it into the prompt).
+  if (/^(error|access denied|no memories found|no self-model found)/i.test(text)) return '';
+  if (/does not exist/i.test(text)) return '';
   return text;
 }
 
@@ -2196,8 +2199,13 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
   }
   try {
     const results = await runBridgeBatch(calls);
-    const ok = results.filter((r) => r.ok).length;
-    log(`team brain: store agent=${agentId} ok=${ok}/${results.length}`);
+    // The bridge marks a call ok when the MCP call itself did not
+    // throw — but the memory tools return failures as plain text
+    // ("Error storing ...", "Access denied ..."). A store only counts
+    // when the tool said so: the store/create tools answer "✅ ...".
+    const stored = results.filter((r) => r.ok && /^\s*✅/.test(String(r.result ?? ''))).length;
+    const failed = results.filter((r) => !r.ok || /^Error|Access denied/i.test(String(r.result ?? '').trim()));
+    log(`team brain: store agent=${agentId} stored=${stored}/${results.length}${failed.length ? ` failed=${failed.length}` : ''}`);
   } catch (err) {
     log(`team brain: store failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
   }
