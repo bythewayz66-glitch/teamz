@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
-// Kill-on-limit (Jesse, Nov 28, 2026): a run that hits the 25-iteration
-// tool limit, or a hard provider quota wall (402/429), is killed
-// immediately — fail fast, record the failure, free the slot. No
-// multi-hour retries. These tests exercise runToolLoop directly (the
-// shared loop inside scripts/agent-endpoint/agent.mjs); the /chat
-// handler turns hitIterationLimit into a 502 kill and a quota-wall
-// throw into a 429 + rate-limit event for rescue. No network, no live
-// providers: propose is stubbed, and the only tool used is the
+// Partial output on limit (Jesse, Nov 28, 2026 — teamz #28): a run that
+// hits the iteration tool limit is NOT killed — the loop returns its
+// partial output (the last tool observation) and the /chat handler hands
+// it back as a 200 reply marked partial, so the stage completes with it
+// and the next stage continues from it. Only a hard provider quota wall
+// (402/429) is killed immediately — fail fast, record the failure, free
+// the slot. No multi-hour retries. These tests exercise runToolLoop
+// directly (the shared loop inside scripts/agent-endpoint/agent.mjs);
+// the /chat handler turns hitIterationLimit into the partial 200 and a
+// quota-wall throw into a 429 + rate-limit event for rescue. No network,
+// no live providers: propose is stubbed, and the only tool used is the
 // built-in 'unknown tool' path (no repo, no state).
 // agent.mjs ships no types; the dynamic import is untyped on purpose.
 // @ts-ignore — no declaration file for the endpoint module
@@ -16,7 +19,7 @@ const { runToolLoop } = await import('../../scripts/agent-endpoint/agent.mjs');
 const toolAction = (tool: string) => JSON.stringify({ action: 'tool', tool, args: 'x' });
 const finalAction = (text: string) => JSON.stringify({ action: 'final', final: text });
 
-describe('runToolLoop — kill-on-limit', () => {
+describe('runToolLoop — partial output on limit (teamz #28)', () => {
   it('flags hitIterationLimit when the loop burns the whole budget without a final', async () => {
     const result = await runToolLoop(
       async () => toolAction('nope'),

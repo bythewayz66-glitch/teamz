@@ -140,7 +140,7 @@ export function buildToolSystemPrompt(agent: Agent, toolNames: string[], maxIter
   // the limit was enforced silently and the agents never knew it, so they
   // could not conserve calls. Tell them the number and to use as few as possible.
   blocks.push(
-    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out the run is killed with no output at all, so a partial "final" answer is always better than one more tool call.`,
+    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out, the run ends with whatever work was done so far, marked partial — so a partial "final" answer is always better than one more tool call.`,
   );
   return blocks.join('\n\n');
 }

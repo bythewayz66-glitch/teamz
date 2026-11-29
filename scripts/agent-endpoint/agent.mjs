@@ -1969,7 +1969,7 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
   // and the agents never knew it, so they could not conserve calls — the
   // 25-call kills. Tell them the number and to use as few calls as possible.
   blocks.push(
-    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out the run is killed with no output at all, so a partial "final" answer is always better than one more tool call.`,
+    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out, the run ends with whatever work was done so far, marked partial — so a partial "final" answer is always better than one more tool call.`,
   );
   return blocks.join('\n\n');
 }
@@ -1986,11 +1986,14 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
  * the runner. If the loop ends without a final because the DEADLINE was
  * reached, the last successful tool observation IS the reply — the tool
  * result always reaches the caller, never an error and never a claim
- * that tools are unavailable. But a loop that ends because it burned
- * the whole iteration budget, or because propose hit a hard provider
- * quota wall (402/429), is KILLED, not answered: see hitIterationLimit
- * and the quota-wall throw below (Jesse, Nov 28, 2026 — fail fast, no
- * multi-hour retries jamming the dispatch slot).
+ * that tools are unavailable. A loop that ends because it burned the
+ * whole iteration budget also returns its partial output — the last tool
+ * observation, marked "[reached the tool limit]" — and the /chat handler
+ * hands it back as a partial reply (teamz #28), so the work is saved
+ * and the next stage continues from it instead of the job retrying
+ * from scratch. Only a hard provider quota wall (402/429) is KILLED,
+ * not answered: see the quota-wall throw below (Jesse, Nov 28, 2026 —
+ * fail fast, no multi-hour retries jamming the dispatch slot).
  */
 export async function runToolLoop(propose, opts = {}) {
   const maxIterations = opts.maxIterations ?? MAX_TOOL_ITERATIONS;
@@ -2064,13 +2067,14 @@ export async function runToolLoop(propose, opts = {}) {
     );
   }
 
-  // Kill-on-limit (Jesse, Nov 28, 2026): the loop ending with no final
-  // because it burned the whole iteration budget is a kill, not a
-  // partial success — the caller (/chat) turns it into a failed reply
-  // instead of handing the last tool observation back as an answer.
-  // A deadline stop is not a limit hit: the budget, not the iteration
-  // cap, ended the run. Computed here, before the fallback below
-  // assigns `final` (so `!final` still means "no final was produced").
+  // Partial output (Jesse, Nov 28, 2026 — teamz #28): the loop ending
+  // with no final because it burned the whole iteration budget is NOT a
+  // kill — the caller (/chat) hands the last tool observation back as a
+  // partial reply so the work is saved and the next stage continues
+  // from it. A deadline stop is not a limit hit: the budget, not the
+  // iteration cap, ended the run. Computed here, before the fallback
+  // below assigns `final` (so `!final` still means "no final was
+  // produced").
   const hitIterationLimit = !final && !stoppedForDeadline;
 
   if (!final) {
@@ -3205,19 +3209,28 @@ const server = createServer(async (req, res) => {
 
     const result = await runToolLoop(propose, { maxIterations: effectiveMaxIterations, deadline });
     if (result.hitIterationLimit) {
-      // Kill-on-limit (Jesse, Nov 28, 2026): the loop burned the whole
-      // iteration budget without finishing, so this is a failed
-      // reply, not a partial success — the truncated tool observation
-      // is never handed back as an answer, and the runner records the
-      // run failed (the job retries on a later tick; the slot is freed
-      // at once). No rate-limit event is recorded: this is not a
-      // provider quota wall, so rescue must not move the agent.
-      const killMessage = `agent hit the ${effectiveMaxIterations}-iteration tool limit without finishing — run killed, no partial output kept`;
+      // Partial output (Jesse, Nov 28, 2026 — teamz #28): the loop burned
+      // the whole iteration budget without finishing, but the work it did
+      // is NOT thrown away. runToolLoop already returns the partial output
+      // (the last tool observation); hand it back as the reply, marked
+      // partial, so the stage completes with it and the next stage
+      // continues from it instead of the job retrying from scratch. No
+      // rate-limit event is recorded: this is not a provider quota wall,
+      // so rescue must not move the agent. (Supersedes the Nov 28
+      // kill-on-limit order, which discarded the partial work with a 502.)
+      const partialMessage = `agent hit the ${effectiveMaxIterations}-iteration tool limit without finishing — returning partial output`;
       log(
-        `reply KILLED agent=${agent?.name ?? '?'} iterations=${result.iterations} ms=${Date.now() - startedAt}: ${killMessage}`,
+        `reply PARTIAL agent=${agent?.name ?? '?'} iterations=${result.iterations} ms=${Date.now() - startedAt}: ${partialMessage}`,
       );
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: killMessage }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          reply: result.text,
+          partial: true,
+          hitIterationLimit: true,
+          iterations: result.iterations,
+        }),
+      );
       return;
     }
     const ms = Date.now() - startedAt;

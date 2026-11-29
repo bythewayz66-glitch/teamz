@@ -609,6 +609,56 @@ describe('usage tracking (Jesse, Nov 26, 2026 — exact daily totals, not estima
   });
 });
 
+describe('partial output on iteration limit (teamz #28)', () => {
+  it('a /chat dispatch that hits the tool limit returns 200 with the partial work, not a 502 kill', async () => {
+    // The model keeps calling a tool and never answers: with maxIterations 2
+    // the loop burns the budget, and the handler must hand back the partial
+    // output (the last tool observation) marked partial — not discard it
+    // with a 502 that makes the job retry from scratch.
+    const payload = JSON.stringify({
+      choices: [{ message: { content: '{"action":"tool","tool":"calculator","args":"1+1"}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+    // Mock only the upstream provider call; localhost calls to the
+    // server under test pass through to the real fetch.
+    const realFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url: string, init?: unknown) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, init as RequestInit);
+      return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { server } = endpoint;
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      expect(port).toBeGreaterThan(0);
+      const res = await fetch(`http://127.0.0.1:${port}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent: { id: 'agent-partial-test', name: 'Partial Test', systemPrompt: 'You are Partial Test.', maxIterations: 2 },
+          messages: [{ role: 'user', content: 'Calculate 1+1, then keep calculating.' }],
+          channel: { id: 'conv-build-room' },
+        }),
+      });
+      // 200 with the partial work — never a 502 that discards it.
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.partial).toBe(true);
+      expect(body.hitIterationLimit).toBe(true);
+      expect(body.reply).toContain('[reached the tool limit]');
+      expect(body.reply).toContain('calculator');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      vi.unstubAllGlobals();
+    }
+    // Pollinations enforces a 50s gap between upstream calls in-process
+    // (callWithSpacing); two propose calls in this dispatch can each wait
+    // out part of that window. The timeout is explicit.
+  }, 180_000);
+});
+
 describe('upstream error replies (Nov 27, 2026 — Pollinations out of credits)', () => {
   const CREDITS_ERROR =
     "The account behind this API key doesn't have enough credits. " +
