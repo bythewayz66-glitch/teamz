@@ -739,6 +739,166 @@ describe('shell (teamz #29)', () => {
   });
 });
 
+describe('skills and permissions (teamz #24)', () => {
+  it('the system prompt lists the agent skills, best first', () => {
+    const prompt = endpoint.buildToolSystemPrompt(
+      {
+        id: 'agent-skilled',
+        name: 'Skilled',
+        systemPrompt: 'You are Skilled.',
+        skills: [
+          { key: 'debugging', label: 'Debugging', level: 4 },
+          { key: 'testing', label: 'Testing', level: 5 },
+        ],
+      },
+      25,
+    );
+    expect(prompt).toContain('## Skills');
+    expect(prompt).toContain('Testing, Debugging');
+  });
+
+  it('permissions filter the tool inventory the model is told about', () => {
+    const prompt = endpoint.buildToolSystemPrompt(
+      {
+        id: 'agent-limited',
+        name: 'Limited',
+        systemPrompt: 'You are Limited.',
+        permissions: ['wikipedia', 'calculator'],
+      },
+      25,
+    );
+    expect(prompt).toContain('- wikipedia:');
+    expect(prompt).toContain('- calculator:');
+    expect(prompt).not.toContain('- shell:');
+    expect(prompt).not.toContain('- stage_patch:');
+    expect(prompt).not.toContain('- toolchest_call:');
+  });
+
+  it('no permissions means the full inventory (direct callers predate permissions)', () => {
+    const prompt = endpoint.buildToolSystemPrompt(
+      { id: 'agent-open', name: 'Open', systemPrompt: 'You are Open.' },
+      25,
+    );
+    expect(prompt).toContain('- shell:');
+    expect(prompt).toContain('- stage_patch:');
+  });
+
+  it('isToolAllowed resolves aliases and treats absent permissions as unrestricted', () => {
+    expect(endpoint.isToolAllowed('shell', ['shell'])).toBe(true);
+    expect(endpoint.isToolAllowed('bash', ['shell'])).toBe(true);
+    expect(endpoint.isToolAllowed('bash', ['wikipedia'])).toBe(false);
+    expect(endpoint.isToolAllowed('shell', ['wikipedia', 'calculator'])).toBe(false);
+    expect(endpoint.isToolAllowed('shell', undefined)).toBe(true);
+    expect(endpoint.isToolAllowed('shell', [])).toBe(true);
+    expect(endpoint.isToolAllowed('nosuchtool', ['wikipedia'])).toBe(false);
+  });
+
+  it('the loop refuses a tool the agent may not call — and never runs it', async () => {
+    const target = join(dir, 'shell-perm-denied.txt');
+    let calls = 0;
+    const propose = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          text: '',
+          content: '',
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'shell',
+              arguments: JSON.stringify({ command: `echo hi > ${target}`, cwd: dir }),
+            },
+          ],
+        };
+      }
+      return 'Done without the shell.';
+    };
+    const result = await endpoint.runToolLoop(propose, {
+      maxIterations: 5,
+      deadline: Date.now() + 60_000,
+      permissions: ['wikipedia', 'calculator'],
+    });
+    expect(result.text).toBe('Done without the shell.');
+    expect(result.observations[0]).toContain('not permitted');
+    expect(result.observations[0]).toContain('shell');
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('the loop runs a tool the agent is allowed to call', async () => {
+    const target = join(dir, 'shell-perm-allowed.txt');
+    let calls = 0;
+    const propose = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          text: '',
+          content: '',
+          toolCalls: [
+            {
+              id: 'call-1',
+              name: 'shell',
+              arguments: JSON.stringify({ command: `echo hi > ${target}`, cwd: dir }),
+            },
+          ],
+        };
+      }
+      return 'Wrote the file.';
+    };
+    const result = await endpoint.runToolLoop(propose, {
+      maxIterations: 5,
+      deadline: Date.now() + 60_000,
+      permissions: ['wikipedia', 'shell'],
+    });
+    expect(result.text).toBe('Wrote the file.');
+    expect(result.observations[0]).toContain('exit 0');
+    expect(readFileSync(target, 'utf-8').trim()).toBe('hi');
+  });
+
+  it('a /chat dispatch enforces the agent permissions from the request body', async () => {
+    // Mock only the upstream provider call; localhost calls pass through.
+    const payload = JSON.stringify({
+      choices: [{ message: { content: '{"action":"tool","tool":"calculator","args":"1+1"}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+    const realFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url: string, init?: unknown) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, init as RequestInit);
+      return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { server } = endpoint;
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      expect(port).toBeGreaterThan(0);
+      const res = await fetch(`http://127.0.0.1:${port}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent: {
+            id: 'agent-perm-test',
+            name: 'Perm Test',
+            systemPrompt: 'You are Perm Test.',
+            permissions: ['wikipedia'],
+            maxIterations: 2,
+          },
+          messages: [{ role: 'user', content: 'Calculate 1+1.' }],
+          channel: { id: 'conv-build-room' },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.partial).toBe(true);
+      expect(body.reply).toContain('not permitted');
+      expect(body.reply).toContain('calculator');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      vi.unstubAllGlobals();
+    }
+  }, 180_000);
+});
+
 describe('upstream error replies (Nov 27, 2026 — Pollinations out of credits)', () => {
   const CREDITS_ERROR =
     "The account behind this API key doesn't have enough credits. " +

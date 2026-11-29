@@ -244,3 +244,52 @@ describe('build-runner-state.mjs — the automation inventory', () => {
     }
   });
 });
+
+describe('skills and permissions (teamz #24)', () => {
+  it('all 107 roster agents carry non-empty skills and permissions from the catalog', () => {
+    const catalog = JSON.parse(readFileSync(join(ROOT, 'skills-catalog.json'), 'utf-8'));
+    const knownSkills = new Set(catalog.skills.map((s: { key: string }) => s.key));
+    const files = ['runner-agents.json', 'new-agents-40.json', 'new-agents-30-batch2.json', 'new-agents-1-website-currency.json'];
+    const agents: Array<{ id: string; skills?: unknown; permissions?: unknown }> = files.flatMap((f) =>
+      JSON.parse(readFileSync(join(ROOT, f), 'utf-8')),
+    );
+    expect(agents).toHaveLength(107);
+    expect(new Set(agents.map((a) => a.id)).size).toBe(107);
+    for (const a of agents) {
+      expect(Array.isArray(a.skills) && (a.skills as unknown[]).length > 0, `${a.id} has skills`).toBe(true);
+      for (const s of a.skills as Array<{ key: string; label: string; level: number }>) {
+        expect(knownSkills.has(s.key), `${a.id} skill ${s.key} is in the catalog`).toBe(true);
+        expect(typeof s.label).toBe('string');
+        expect(s.level).toBeGreaterThanOrEqual(1);
+        expect(s.level).toBeLessThanOrEqual(5);
+      }
+      expect(Array.isArray(a.permissions) && (a.permissions as unknown[]).length > 0, `${a.id} has permissions`).toBe(true);
+      for (const p of a.permissions as string[]) expect(typeof p).toBe('string');
+    }
+  });
+
+  it('build-runner-state carries skills and permissions into the built state', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-roster-skills-'));
+    try {
+      const rosterPath = join(dir, 'roster.json');
+      const inPath = join(dir, 'in.json');
+      const outPath = join(dir, 'out.json');
+      const rosterCopy = JSON.parse(readFileSync(join(ROOT, 'runner-agents.json'), 'utf-8'));
+      writeFileSync(rosterPath, JSON.stringify(rosterCopy));
+      writeFileSync(inPath, JSON.stringify({ version: 1, agents: [], jobs: [], triggers: [], approvals: [], cronJobs: [] }));
+      execFileSync(
+        'node',
+        [join(ROOT, 'scripts/build-runner-state.mjs'), '--agents', rosterPath, '--in', inPath, '--out', outPath],
+        { encoding: 'utf-8' },
+      );
+      const state = JSON.parse(readFileSync(outPath, 'utf-8'));
+      expect(state.agents).toHaveLength(36);
+      for (const a of state.agents) {
+        expect(Array.isArray(a.skills) && a.skills.length > 0, `${a.id} kept skills through the rebuild`).toBe(true);
+        expect(Array.isArray(a.permissions) && a.permissions.length > 0, `${a.id} kept permissions through the rebuild`).toBe(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

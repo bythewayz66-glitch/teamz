@@ -55,7 +55,7 @@ import {
   type GateFlags,
 } from '../src/lib/governance';
 import { handleFor, parseMentions } from '../src/lib/mentions';
-import type { Agent } from '../src/types';
+import type { Agent, AgentSkill } from '../src/types';
 import {
   createCronJob,
   cronIntervalMinutes,
@@ -85,6 +85,20 @@ export interface RunnerAgent {
    */
   provider?: string;
   systemPrompt?: string;
+  /**
+   * Skills (teamz #24, Nov 28, 2026): {key, label, level} per agent,
+   * assigned by scripts/assign-skills-permissions.mjs from
+   * skills-catalog.json. The endpoint renders the top 6 by level into
+   * the agent's system prompt.
+   */
+  skills?: AgentSkill[];
+  /**
+   * Permissions (teamz #24): the tool names this agent may call — an
+   * allowlist the endpoint enforces. Absent or empty means unrestricted
+   * (direct /chat callers and the UI loop, which predate permissions).
+   * Every roster agent carries a non-empty list.
+   */
+  permissions?: string[];
   /**
    * Per-agent tool-iteration budget for the agent endpoint (same knob as
    * mem20crewz Agent `max_iter`). Absent means the workspace default
@@ -232,6 +246,16 @@ export function loadRunnerState(path: string): LoadResult {
         model: typeof a.model === 'string' ? a.model : undefined,
         provider: typeof a.provider === 'string' ? a.provider : undefined,
         systemPrompt: typeof a.systemPrompt === 'string' ? a.systemPrompt : undefined,
+        skills: Array.isArray(a.skills)
+          ? a.skills.filter(
+              (s) =>
+                isRecord(s) &&
+                typeof s.key === 'string' &&
+                typeof s.label === 'string' &&
+                typeof s.level === 'number',
+            )
+          : undefined,
+        permissions: Array.isArray(a.permissions) ? a.permissions.filter((p) => typeof p === 'string') : undefined,
       });
     } else {
       warnings.push('dropped an agent entry without id, name, and endpointUrl');
@@ -347,6 +371,8 @@ export function buildAgentRequest(agent: RunnerAgent, prompt: string, channelId:
       model: agent.model ?? '',
       provider: agent.provider ?? '',
       systemPrompt: agent.systemPrompt ?? '',
+      skills: agent.skills ?? [],
+      permissions: agent.permissions ?? [],
       maxIterations: agent.maxIterations ?? null,
     },
     messages: [{ role: 'user', content: prompt }],

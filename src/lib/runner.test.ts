@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import {
+  buildAgentRequest,
   DISPATCH_TIMEOUT_MS,
   dispatchPromptToAgent,
   emptyRunnerState,
@@ -538,5 +539,55 @@ describe('runner state file', () => {
     expect(loaded.warnings).toEqual([]);
     expect(loaded.state.jobs).toHaveLength(1);
     expect(loaded.state.jobs[0].name).toBe('Nightly repo check');
+  });
+});
+
+describe('skills and permissions (teamz #24)', () => {
+  it('loadRunnerState preserves an agent skills and permissions through disk', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-runner-skills-'));
+    try {
+      const path = join(dir, 'state.json');
+      const state = emptyRunnerState();
+      state.agents = [
+        {
+          id: 'a',
+          name: 'Atlas',
+          endpointUrl: 'http://127.0.0.1:8001/chat',
+          skills: [{ key: 'testing', label: 'Testing', level: 5 }],
+          permissions: ['wikipedia', 'calculator'],
+        },
+      ];
+      saveRunnerState(path, state);
+      const loaded = loadRunnerState(path);
+      expect(loaded.warnings).toEqual([]);
+      expect(loaded.state.agents[0].skills).toEqual([{ key: 'testing', label: 'Testing', level: 5 }]);
+      expect(loaded.state.agents[0].permissions).toEqual(['wikipedia', 'calculator']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('buildAgentRequest sends skills and permissions to the endpoint', () => {
+    const agent: RunnerAgent = {
+      id: 'a',
+      name: 'Atlas',
+      endpointUrl: 'http://127.0.0.1:8001/chat',
+      skills: [{ key: 'testing', label: 'Testing', level: 5 }],
+      permissions: ['wikipedia', 'shell'],
+    };
+    const req = buildAgentRequest(agent, 'hi', 'conv-build-room') as {
+      agent: { skills: unknown; permissions: unknown };
+    };
+    expect(req.agent.skills).toEqual([{ key: 'testing', label: 'Testing', level: 5 }]);
+    expect(req.agent.permissions).toEqual(['wikipedia', 'shell']);
+  });
+
+  it('buildAgentRequest sends empty lists when the agent has none', () => {
+    const agent: RunnerAgent = { id: 'a', name: 'Atlas', endpointUrl: 'http://127.0.0.1:8001/chat' };
+    const req = buildAgentRequest(agent, 'hi', 'conv-build-room') as {
+      agent: { skills: unknown; permissions: unknown };
+    };
+    expect(req.agent.skills).toEqual([]);
+    expect(req.agent.permissions).toEqual([]);
   });
 });

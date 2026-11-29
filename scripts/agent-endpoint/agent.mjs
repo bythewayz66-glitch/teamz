@@ -1932,9 +1932,33 @@ function resolveToolName(name) {
   return undefined;
 }
 
-/** One-line-per-tool inventory, in the shape the model sees in its system prompt. */
-export function inventoryText() {
-  return TOOL_DEFS.map((d) => `- ${d.name}: ${d.description} Args: ${d.usage}`).join('\n');
+/**
+ * One-line-per-tool inventory, in the shape the model sees in its system
+ * prompt. With `allowedNames` (the agent's permissions, teamz #24) only
+ * the permitted tools are listed — the model is never told about a tool
+ * it is not allowed to call. Without it, the full inventory (direct
+ * /chat callers and the UI loop, which predate permissions).
+ */
+export function inventoryText(allowedNames) {
+  const defs = Array.isArray(allowedNames) && allowedNames.length
+    ? TOOL_DEFS.filter((d) => allowedNames.includes(d.name))
+    : TOOL_DEFS;
+  return defs.map((d) => `- ${d.name}: ${d.description} Args: ${d.usage}`).join('\n');
+}
+
+/**
+ * Permissions check (teamz #24, Nov 28, 2026): true when the agent may
+ * call this tool. The name is resolved through aliases first, so "bash"
+ * is checked as "shell". An unknown tool is NOT a permission matter —
+ * it returns false here only when permissions are present; executeTool
+ * reports it as unknown either way. Absent or empty permissions mean
+ * unrestricted.
+ */
+export function isToolAllowed(name, permissions) {
+  if (!Array.isArray(permissions) || permissions.length === 0) return true;
+  const def = resolveToolName(name);
+  if (!def) return false;
+  return permissions.includes(def.name);
 }
 
 /**
@@ -2069,7 +2093,7 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
       .filter(Boolean);
     if (top.length) blocks.push(`## Skills\n${top.join(', ')}`);
   }
-  blocks.push(`## Tools you may call\n${inventoryText()}`);
+  blocks.push(`## Tools you may call\n${inventoryText(agent?.permissions)}`);
   blocks.push(`## How to use tools\n${TOOL_ACTION_CONTRACT}`);
   // Tool-call budget (Jesse, Nov 28, 2026): the limit was enforced silently
   // and the agents never knew it, so they could not conserve calls — the
@@ -2194,6 +2218,19 @@ export async function runToolLoop(propose, opts = {}) {
     }
 
     // action === 'tool'
+    // Permissions (teamz #24): refuse a tool the agent may not call
+    // BEFORE running it — the refusal is an observation, so the model
+    // can react (pick another tool, or answer without it) instead of
+    // the run dying on a tool it was never allowed to use.
+    if (!isToolAllowed(action.tool, opts.permissions)) {
+      const allowed = Array.isArray(opts.permissions) ? opts.permissions.join(', ') : '';
+      const refusal = `[tool ${action.tool}] not permitted for this agent (allowed: ${allowed})`;
+      observations.push(refusal);
+      steps.push({ index: i, action: 'tool', tool: action.tool, output: refusal, ok: false });
+      turns.push({ content, toolCalls: nativeCall ? [nativeCall] : null, observation: refusal });
+      log(`tool loop: iteration ${i} tool=${action.tool} PERMISSION DENIED`);
+      continue;
+    }
     const result = await executeTool(action.tool, action.args);
     const observation = `[tool ${action.tool}] ${result.output.slice(0, 1200)}`;
     observations.push(observation);
@@ -3363,7 +3400,7 @@ const server = createServer(async (req, res) => {
     providerId = typeof agent?.provider === 'string' && agent.provider ? agent.provider : 'pollinations';
     retainedPrompt = (body?.messages ?? []).map((m) => m?.content ?? '').join('\n').slice(0, 4000);
     const prompt = retainedPrompt.slice(0, 120);
-    log(`POST /chat agent=${agent?.name ?? '?'} provider=${providerId} channel=${channelId} prompt="${prompt}"`);
+    log(`POST /chat agent=${agent?.name ?? '?'} provider=${providerId} channel=${channelId} skills=${Array.isArray(agent?.skills) ? agent.skills.length : 0} permissions=${Array.isArray(agent?.permissions) ? agent.permissions.length : 0} prompt="${prompt}"`);
     const baseMessages = toOpenAiMessages(agent, body?.messages);
     if (baseMessages.length < 2) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -3430,7 +3467,11 @@ const server = createServer(async (req, res) => {
       return { text: result.text, content: result.content ?? '', toolCalls: result.toolCalls ?? null };
     };
 
-    const result = await runToolLoop(propose, { maxIterations: effectiveMaxIterations, deadline });
+    const result = await runToolLoop(propose, {
+      maxIterations: effectiveMaxIterations,
+      deadline,
+      permissions: agent?.permissions,
+    });
     if (result.hitIterationLimit) {
       // Partial output (Jesse, Nov 28, 2026 — teamz #28): the loop burned
       // the whole iteration budget without finishing, but the work it did

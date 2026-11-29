@@ -268,6 +268,13 @@ export function buildRunnerState(roster, existing = {}, extras = [], options = {
       ? { provider: a.provider ?? existingProviders.get(a.id) }
       : {}),
     systemPrompt: a.systemPrompt,
+    // Skills + permissions (teamz #24, Nov 28, 2026): assigned by
+    // scripts/assign-skills-permissions.mjs from skills-catalog.json.
+    // Carried through verbatim so a rebuild never silently drops them —
+    // the previous builder's explicit field list is exactly how they
+    // stayed empty after being "done" several times.
+    ...(Array.isArray(a.skills) && a.skills.length ? { skills: a.skills } : {}),
+    ...(Array.isArray(a.permissions) && a.permissions.length ? { permissions: a.permissions } : {}),
   }));
   const jobs = Array.isArray(existing.jobs) ? [...existing.jobs] : [];
   for (const x of extras) {
