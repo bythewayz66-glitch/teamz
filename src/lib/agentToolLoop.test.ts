@@ -86,4 +86,40 @@ describe('runToolLoop — partial output on limit (teamz #28)', () => {
     expect(result.iterations).toBe(0);
     expect(result.text).toBe('I could not produce an answer in the time available.');
   });
+
+  it('dispatches a native tool call directly from toolCalls, with no JSON in the reply text', async () => {
+    // teamz #23: the primary interface. propose returns a structured
+    // reply — empty text, one native calculator call — and the loop
+    // must run the tool from the call itself, then carry the native
+    // turn (call + observation) into the next propose.
+    const seenTurns: unknown[] = [];
+    let calls = 0;
+    const propose = async (_obs: unknown, _prior: unknown, turns: unknown) => {
+      // Snapshot: the loop keeps mutating the same turns array.
+      seenTurns.push(Array.isArray(turns) ? [...turns] : turns);
+      calls += 1;
+      if (calls === 1) {
+        return {
+          text: '',
+          content: '',
+          toolCalls: [{ id: 'call-1', name: 'calculator', arguments: '{"expression": "17 * 23"}' }],
+        };
+      }
+      return 'The answer is 391.';
+    };
+    const result = await runToolLoop(propose, { maxIterations: 5, deadline: Date.now() + 60_000 });
+    expect(result.hitIterationLimit).toBe(false);
+    expect(result.text).toBe('The answer is 391.');
+    expect(result.iterations).toBe(2);
+    // The native call ran and its observation reached the second propose.
+    expect(result.observations[0]).toContain('[tool calculator]');
+    expect(result.observations[0]).toContain('391');
+    // The second propose saw the native turn as structured history.
+    const secondTurns = seenTurns[1] as Array<{ toolCalls: unknown; observation: string }>;
+    expect(secondTurns).toHaveLength(1);
+    expect(secondTurns[0].toolCalls).toEqual([
+      { id: 'call-1', name: 'calculator', arguments: '{"expression": "17 * 23"}' },
+    ]);
+    expect(secondTurns[0].observation).toContain('391');
+  });
 });

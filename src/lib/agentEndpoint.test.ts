@@ -659,6 +659,39 @@ describe('partial output on iteration limit (teamz #28)', () => {
   }, 180_000);
 });
 
+describe('native-first tool calling (teamz #23)', () => {
+  it('the system prompt tells the model to call functions natively, not to emit JSON action blobs', () => {
+    const prompt = endpoint.buildToolSystemPrompt(
+      { id: 'agent-native-prompt', name: 'Native Prompt', systemPrompt: 'You are Native Prompt.' },
+      25,
+    );
+    expect(prompt).not.toContain('Reply ONLY with a JSON object');
+    expect(prompt).toContain('call the function');
+    expect(prompt).toContain('plain text');
+    // The JSON shapes stay, but only as the fallback.
+    expect(prompt).toContain('If function calling is unavailable');
+  });
+
+  it('extractNativeToolCalls normalizes native calls and synthesizes a missing id', () => {
+    expect(
+      endpoint.extractNativeToolCalls({
+        choices: [{ message: { tool_calls: [{ function: { name: 'calculator', arguments: '{"expression": "2+2"}' } }], content: '' } }],
+      }),
+    ).toEqual([{ id: 'call-0', name: 'calculator', arguments: '{"expression": "2+2"}' }]);
+    expect(
+      endpoint.extractNativeToolCalls({
+        choices: [{ message: { tool_calls: [{ id: 'call-abc', function: { name: 'wikipedia', arguments: '{"query": "Paris"}' } }], content: '' } }],
+      }),
+    ).toEqual([{ id: 'call-abc', name: 'wikipedia', arguments: '{"query": "Paris"}' }]);
+    expect(endpoint.extractNativeToolCalls({ choices: [{ message: { content: 'hello' } }] })).toBeNull();
+    expect(
+      endpoint.extractNativeToolCalls({
+        choices: [{ message: { tool_calls: [{ function: { name: '  ', arguments: '{}' } }], content: '' } }],
+      }),
+    ).toBeNull();
+  });
+});
+
 describe('upstream error replies (Nov 27, 2026 — Pollinations out of credits)', () => {
   const CREDITS_ERROR =
     "The account behind this API key doesn't have enough credits. " +

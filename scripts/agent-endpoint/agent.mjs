@@ -29,12 +29,20 @@
  * from the UI. Same design, same contract:
  *
  *   • The system prompt is rebuilt as identity + tool inventory +
- *     strict-JSON action contract (mem20agentz shape):
+ *     native tool-calling instructions (teamz #23): the model calls
+ *     the functions sent in the request and answers in plain text.
+ *     The strict-JSON action contract is only the fallback for
+ *     models that answer in text (mem20agentz shape):
  *       {"action": "tool", "tool": "<name>", "args": "<string>"}
  *       {"action": "final", "final": "<reply to the user>"}
- *   • parseAction regex-extracts the first {...}, JSON-parses it, and
- *     falls back to treating raw text as the final answer — prose is
- *     never an error and a JSON blob is never shown to the user.
+ *   • A native tool call is dispatched directly from the call (name
+ *     + arguments) — no JSON round-trip. parseAction handles the
+ *     text fallback: it regex-extracts the first {...}, JSON-parses
+ *     it, and falls back to treating raw text as the final answer —
+ *     prose is never an error and a JSON blob is never shown to the
+ *     user. The transcript carries real tool-call history (assistant
+ *     tool_calls + `tool` role messages) so the provider's native
+ *     machinery works turn after turn.
  *   • executeTool runs the tool (never throws: unknown tools and
  *     failures come back as observations), the observation is fed back,
  *     and the loop continues, bounded by MAX_TOOL_ITERATIONS (25) and
@@ -50,16 +58,18 @@
  *   • Two model behaviours the first live tests exposed, both handled:
  *     (a) GPT-OSS emits NATIVE tool_calls (finish_reason
  *     "tool_calls", empty content) whenever it feels like it, even
- *     with no `tools` array sent — so the request now sends proper
+ *     with no `tools` array sent — so the request sends proper
  *     OpenAI function definitions (OPENAI_TOOLS), which pins native
- *     calls to the exact names, and extractReplyText converts a
- *     native call into the same strict-JSON action the loop parses.
+ *     calls to the exact names, and the loop dispatches the first
+ *     call directly (extractReplyText still converts a native call
+ *     into the JSON action text for the legacy text path).
  *     (b) In its text replies the model shortens tool names ("wiki"
  *     for "wikipedia") despite the contract — so executeTool accepts
  *     the predictable aliases (TOOL_ALIASES) instead of failing the
  *     turn. The UI (src/api/pollinations.ts) has neither of these
  *     two guards yet: its content-only reader reports "empty reply"
- *     on a native tool call, and its registry has no aliases.
+ *     on a native tool call, and its registry has no aliases — the UI
+ *     loop still runs the JSON text contract (see src/lib/toolLoop.ts).
  *   • Spacing is measured from the last ACTUAL upstream request,
  *     retries included: the anonymous tier counts every request
  *     against its per-IP window, so a retry at the end of call 1
@@ -1872,11 +1882,13 @@ export async function executeTool(name, args) {
 
 /** The contract text sent to the model. Two shapes only. */
 export const TOOL_ACTION_CONTRACT = [
-  'You may use tools. Decide the NEXT action.',
-  'Reply ONLY with a JSON object, one of two shapes:',
+  'You have function tools available in this request. To use a tool, call the function with its arguments — do not write a JSON action object in your reply text.',
+  'Make one tool call per turn. When you can answer, reply in plain text — do not wrap your answer in a JSON object.',
+  'Use the exact tool name from the inventory — do not shorten or invent names ("wiki" is not a tool; "wikipedia" is).',
+  'If function calling is unavailable, fall back to replying with a JSON object, one of two shapes:',
   '  {"action": "tool",   "tool": "<name>", "args": "<string argument>"}',
   '  {"action": "final",  "final": "<your reply to the user>"}',
-  'Choose "final" when you can answer, even partially. Never invent tools: only the tools in the inventory below may be referenced. Use the exact tool name from the inventory — do not shorten or invent names ("wiki" is not a tool; "wikipedia" is). A "final" message should be written as a direct reply to the user.',
+  'Choose "final" when you can answer, even partially. A "final" message should be written as a direct reply to the user.',
 ].join('\n');
 
 /**
@@ -1969,7 +1981,7 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
   // and the agents never knew it, so they could not conserve calls — the
   // 25-call kills. Tell them the number and to use as few calls as possible.
   blocks.push(
-    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out, the run ends with whatever work was done so far, marked partial — so a partial "final" answer is always better than one more tool call.`,
+    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer in plain text. Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out, the run ends with whatever work was done so far, marked partial — so a partial final answer is always better than one more tool call.`,
   );
   return blocks.join('\n\n');
 }
@@ -2000,6 +2012,12 @@ export async function runToolLoop(propose, opts = {}) {
   const deadline = opts.deadline ?? Date.now() + DISPATCH_DEADLINE_MS;
   const observations = [];
   const priorActions = [];
+  // Structured turn history for the transcript builder: each turn keeps
+  // the model's raw content, its native tool calls when it made any,
+  // and the observation that came back. propose renders native turns
+  // as real tool-call history (assistant tool_calls + `tool` role
+  // message) and text turns in the old shape.
+  const turns = [];
   const steps = [];
   let final = '';
   let lastToolObservation = '';
@@ -2014,9 +2032,9 @@ export async function runToolLoop(propose, opts = {}) {
       break;
     }
 
-    let raw;
+    let reply;
     try {
-      raw = await propose(observations, priorActions);
+      reply = await propose(observations, priorActions, turns);
     } catch (err) {
       // A failed propose on the first turn is a real transport error — let
       // the caller surface it as a failed reply. Later failures become
@@ -2047,12 +2065,37 @@ export async function runToolLoop(propose, opts = {}) {
       continue;
     }
 
-    priorActions.push(raw);
-    const action = parseAction(raw);
+    // A propose reply is either a plain string (the legacy shape the
+    // tests and the UI stub use) or { text, content, toolCalls } from
+    // the endpoint's propose. A native tool call is the PRIMARY
+    // interface (teamz #23): dispatch it directly from the call, no
+    // JSON round-trip through the reply text. The text contract
+    // (parseAction) is only the fallback for models that answer in
+    // text with a JSON blob or prose.
+    const text = typeof reply === 'string' ? reply : (reply?.text ?? '');
+    const content =
+      typeof reply === 'object' && reply
+        ? typeof reply.content === 'string'
+          ? reply.content
+          : ''
+        : text;
+    const toolCalls =
+      typeof reply === 'object' && reply && Array.isArray(reply.toolCalls) ? reply.toolCalls : null;
+    priorActions.push(text);
+    let action;
+    let nativeCall = null;
+    if (toolCalls && toolCalls.length > 0) {
+      nativeCall = toolCalls[0];
+      action = { action: 'tool', tool: nativeCall.name, args: extractToolArgs(nativeCall.arguments, nativeCall.name) };
+      log(`tool loop: iteration ${i} NATIVE call tool=${nativeCall.name}`);
+    } else {
+      action = parseAction(text);
+    }
 
     if (action.action === 'final') {
       final = action.final || lastToolObservation || (observations.length ? observations[observations.length - 1] : '');
       steps.push({ index: i, action: 'final', output: final, ok: true });
+      turns.push({ content, toolCalls: null, observation: null });
       break;
     }
 
@@ -2062,6 +2105,7 @@ export async function runToolLoop(propose, opts = {}) {
     observations.push(observation);
     if (result.ok) lastToolObservation = observation;
     steps.push({ index: i, action: 'tool', tool: action.tool, output: result.output, ok: result.ok });
+    turns.push({ content, toolCalls: nativeCall ? [nativeCall] : null, observation });
     log(
       `tool loop: iteration ${i} tool=${action.tool} args="${String(action.args).slice(0, 80)}" ok=${result.ok} out="${result.output.slice(0, 160).replace(/\n/g, ' ')}"`,
     );
@@ -2152,17 +2196,18 @@ export function isUpstreamErrorReply(text) {
 /**
  * Pull the model's reply out of a chat-completions payload.
  *
- * GPT-OSS (openai-fast) also emits NATIVE tool calls: when the system
- * prompt describes tools, the model may answer with
- * message.tool_calls (finish_reason "tool_calls") and an EMPTY content
- * string — it does this even though no `tools` array was sent in the
- * request. A content-only reader reports "empty reply" and the loop
- * never runs, which is exactly the failure this endpoint first hit.
- * Convert the first native tool call into the same strict-JSON action
- * text the loop already parses, so both shapes feed the same loop.
- * The model's `reasoning` field is deliberately NOT used as a reply:
- * it holds chain-of-thought ("We need to use calculator."), not an
- * answer, and surfacing it would read as a claim instead of a result.
+ * A native tool call is the PRIMARY interface (teamz #23): the model
+ * calls a function from the `tools` definitions sent with the request,
+ * and the loop dispatches it directly from the call (see
+ * extractNativeToolCalls) — no JSON round-trip through the reply text.
+ * extractReplyText is the text fallback: when the model answers in
+ * prose (with or without a JSON action blob), this returns the content
+ * for parseAction to read. When the model emits a native call it also
+ * converts the first call into the same strict-JSON action text, so
+ * the legacy text path still works. The model's `reasoning` field is
+ * deliberately NOT used as a reply: it holds chain-of-thought ("We
+ * need to use calculator."), not an answer, and surfacing it would
+ * read as a claim instead of a result.
  */
 export function extractReplyText(payload) {
   const message = payload?.choices?.[0]?.message;
@@ -2178,6 +2223,32 @@ export function extractReplyText(payload) {
   const content = message.content;
   if (typeof content === 'string' && content.trim()) return content;
   return '';
+}
+
+/**
+ * Pull the model's NATIVE tool calls out of a chat-completions payload
+ * (teamz #23): the primary interface. Returns the calls normalized to
+ * [{ id, name, arguments }] — arguments kept as the raw JSON string the
+ * provider sent — or null when the model made no native call. A call
+ * without an id gets one synthesized (`call-<index>`): the transcript
+ * builder needs an id for the `tool` role message, and some providers
+ * and test fixtures omit it. Only calls with a non-empty function name
+ * are kept; a nameless call is not dispatchable.
+ */
+export function extractNativeToolCalls(payload) {
+  const message = payload?.choices?.[0]?.message;
+  if (!message || typeof message !== 'object') return null;
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const out = [];
+  for (let i = 0; i < calls.length; i++) {
+    const fn = calls[i]?.function ?? {};
+    const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+    if (!name) continue;
+    const id = typeof calls[i]?.id === 'string' && calls[i].id.trim() ? calls[i].id.trim() : `call-${i}`;
+    const args = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {});
+    out.push({ id, name, arguments: args });
+  }
+  return out.length ? out : null;
 }
 
 /**
@@ -2723,7 +2794,14 @@ async function callPollinations(openAiMessages, deadline) {
           log(`pollinations attempt ${attempt} failed: ${lastError.message}`);
           throw lastError;
         }
-        if (reply) return { text: reply, usage: extractUsage(payload) };
+        if (reply) {
+          return {
+            text: reply,
+            usage: extractUsage(payload),
+            toolCalls: extractNativeToolCalls(payload),
+            content: typeof payload.choices[0].message.content === 'string' ? payload.choices[0].message.content : '',
+          };
+        }
         throw new Error('Pollinations returned an empty reply');
       }
       lastError = new Error(`Pollinations ${res.status}: ${text.slice(0, 240)}`);
@@ -2806,7 +2884,14 @@ async function callGenericProvider(provider, openAiMessages, deadline) {
         // instead of handing the error text back as an answer.
         throw new Error(`${provider.id} 402: ${reply.slice(0, 240)}`);
       }
-      if (reply) return { text: reply, usage: extractUsage(payload) };
+      if (reply) {
+        return {
+          text: reply,
+          usage: extractUsage(payload),
+          toolCalls: extractNativeToolCalls(payload),
+          content: typeof payload.choices[0].message.content === 'string' ? payload.choices[0].message.content : '',
+        };
+      }
       throw new Error(`${provider.id} returned an empty reply`);
     }
     // Include the URL in the error: a 404 here usually means the registry's
@@ -2833,8 +2918,10 @@ async function callGenericProvider(provider, openAiMessages, deadline) {
  * client above; every other provider goes through the generic
  * OpenAI-compatible client. Per-provider spacing is enforced by
  * callWithSpacing, so one provider's limit never throttles another.
- * Returns { text, usage } — the reply plus the call's token counts
- * (zeros when the provider omits usage).
+ * Returns { text, usage, toolCalls, content } — the reply text, the
+ * call's token counts (zeros when the provider omits usage), the
+ * model's native tool calls when it made any (teamz #23), and the
+ * message's raw content string.
  */
 async function callUpstream(providerId, openAiMessages, deadline) {
   const registry = loadRegistry();
@@ -3181,30 +3268,56 @@ const server = createServer(async (req, res) => {
     const effectiveMaxIterations = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
     const toolSystemPrompt = buildToolSystemPrompt(agent, effectiveMaxIterations);
 
-    // One propose call = one upstream LLM call. The loop transcript
-    // (earlier JSON actions as assistant turns, tool observations as
-    // user turns) is rebuilt on top of the original conversation.
-    // Routed by the agent's assigned provider (callUpstream), not
-    // hardcoded to Pollinations. Each call's token usage is recorded
-    // into the daily aggregate (best-effort; a failed record never
-    // breaks the dispatch) and summed here for the reply log line.
-    // The loop itself still only sees the reply text.
+    // One propose call = one upstream LLM call. The loop transcript is
+    // rebuilt on top of the original conversation. Native turns
+    // (teamz #23) are rendered as real tool-call history — the
+    // assistant message carrying its tool_calls, then a `tool` role
+    // message with the observation — so the provider's native
+    // machinery works turn after turn. Text turns keep the old shape
+    // (assistant content, tool observation as a user turn) for the
+    // JSON-fallback path. Routed by the agent's assigned provider
+    // (callUpstream), not hardcoded to Pollinations. Each call's token
+    // usage is recorded into the daily aggregate (best-effort; a failed
+    // record never breaks the dispatch) and summed here for the reply
+    // log line.
     const dispatchUsage = { prompt: 0, completion: 0, total: 0, calls: 0 };
-    const propose = async (observations, priorActions) => {
+    const propose = async (observations, priorActions, turns) => {
       const msgs = [{ role: 'system', content: toolSystemPrompt }];
       for (const m of baseMessages.slice(1)) msgs.push(m);
-      for (let i = 0; i < priorActions.length; i++) {
-        msgs.push({ role: 'assistant', content: priorActions[i] });
-        if (i < observations.length) msgs.push({ role: 'user', content: observations[i] });
+      if (Array.isArray(turns) && turns.length) {
+        for (const turn of turns) {
+          if (turn.toolCalls?.length) {
+            msgs.push({
+              role: 'assistant',
+              content: turn.content || '',
+              tool_calls: turn.toolCalls.map((c) => ({
+                id: c.id,
+                type: 'function',
+                function: { name: c.name, arguments: c.arguments },
+              })),
+            });
+            if (turn.observation != null) {
+              msgs.push({ role: 'tool', tool_call_id: turn.toolCalls[0].id, content: turn.observation });
+            }
+          } else {
+            msgs.push({ role: 'assistant', content: turn.content });
+            if (turn.observation != null) msgs.push({ role: 'user', content: turn.observation });
+          }
+        }
+      } else {
+        for (let i = 0; i < priorActions.length; i++) {
+          msgs.push({ role: 'assistant', content: priorActions[i] });
+          if (i < observations.length) msgs.push({ role: 'user', content: observations[i] });
+        }
       }
       const result = await callUpstream(providerId, msgs, deadline);
-      if (typeof result === 'string') return result;
+      if (typeof result === 'string') return { text: result, content: result, toolCalls: null };
       dispatchUsage.prompt += result.usage.prompt;
       dispatchUsage.completion += result.usage.completion;
       dispatchUsage.total += result.usage.total;
       dispatchUsage.calls += 1;
       recordUsage({ provider: providerId, agentId: agent?.id ?? '', usage: result.usage });
-      return result.text;
+      return { text: result.text, content: result.content ?? '', toolCalls: result.toolCalls ?? null };
     };
 
     const result = await runToolLoop(propose, { maxIterations: effectiveMaxIterations, deadline });
