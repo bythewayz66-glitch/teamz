@@ -89,13 +89,34 @@ describe('team brain (teamz #26)', () => {
     expect(memory.text).toContain('Team memories:');
     expect(memory.text).toContain('The Reviewer approves all releases.');
     const calls = JSON.parse(invocations()[0].stdin).calls;
+    // One self-model get, then one recall per keyword per namespace —
+    // the recall filter is a substring match on the whole query, so a
+    // sentence as the query matches nothing; keywords match.
     expect(calls.map((c: { tool: string }) => c.tool)).toEqual([
       'self_model_get',
       'memory_shared_recall',
       'memory_shared_recall',
+      'memory_shared_recall',
+      'memory_shared_recall',
+      'memory_shared_recall',
+      'memory_shared_recall',
     ]);
     expect(calls[1].arguments.namespace).toBe('mem20agentz:agent-frontend-developer');
+    expect(calls[1].arguments.query).toBe('fix');
     expect(calls[2].arguments.namespace).toBe('mem20agentz:teamz-team');
+    expect(calls[2].arguments.query).toBe('fix');
+    expect(calls[3].arguments.query).toBe('shop');
+    expect(calls[5].arguments.query).toBe('checkout');
+  });
+
+  it('recall keywords strip stopwords, dedupe, and cap at three', () => {
+    expect(endpoint.recallKeywords('What is the gate code? Answer from what you remember.')).toEqual([
+      'gate',
+      'code',
+      'answer',
+    ]);
+    expect(endpoint.recallKeywords('fix fix the shop shop checkout')).toEqual(['fix', 'shop', 'checkout']);
+    expect(endpoint.recallKeywords('hi')).toEqual([]);
   });
 
   it('load reports a self-model when one is stored', async () => {
@@ -111,7 +132,7 @@ describe('team brain (teamz #26)', () => {
       ownRecall: 'No memories found in namespace: mem20agentz:agent-x',
       teamRecall: 'Access denied: namespace does not exist; create it with memory_namespace_create first',
     });
-    const memory = await endpoint.loadTeamMemory({ id: 'agent-x', name: 'X' }, 'hi');
+    const memory = await endpoint.loadTeamMemory({ id: 'agent-x', name: 'X' }, 'check the gate');
     expect(memory.hasSelfModel).toBe(false);
     expect(memory.text).toBe('');
     expect(memory.missingNamespaces).toEqual(['mem20agentz:teamz-team']);
@@ -190,6 +211,15 @@ describe('team brain (teamz #26)', () => {
   it('store with an empty summary calls nothing', async () => {
     writeConfig({});
     await endpoint.storeTeamMemory({ id: 'agent-x', name: 'X' }, { summary: '   ', needsSelfModel: false });
+    expect(invocations()).toHaveLength(0);
+  });
+
+  it('store skips a reply that says the run failed — a failed run must not become a memory', async () => {
+    writeConfig({});
+    await endpoint.storeTeamMemory(
+      { id: 'agent-x', name: 'X' },
+      { summary: "I don't remember the gate code. My shared recall came back empty.", needsSelfModel: false },
+    );
     expect(invocations()).toHaveLength(0);
   });
 });

@@ -2116,7 +2116,7 @@ async function runBridgeBatch(calls) {
 
 function recallText(result) {
   if (!result || !result.ok) return '';
-  const text = String(result.result ?? '').trim();
+  let text = String(result.result ?? '').trim();
   // A recall against a namespace that does not exist yet, an empty
   // namespace, or a missing self-model comes back as prose, not a
   // failure — "No memories found", "No self-model found", "Access
@@ -2124,6 +2124,13 @@ function recallText(result) {
   // "nothing stored" (and never inject it into the prompt).
   if (/^(error|access denied|no memories found|no self-model found)/i.test(text)) return '';
   if (/does not exist/i.test(text)) return '';
+  // The recall always prints its own header line, even when it found
+  // nothing — strip it, and an empty remainder means no memories.
+  text = text
+    .split('\n')
+    .filter((line) => !line.startsWith('**Shared Recall:'))
+    .join('\n')
+    .trim();
   return text;
 }
 
@@ -2132,28 +2139,74 @@ function recallMissingNamespace(result) {
   return /does not exist/i.test(String(result.result ?? ''));
 }
 
+// The memory recall filter is a substring match on the WHOLE query
+// (mem20 mcp/memory_tools.py _memory_shared_recall: `query.lower() in
+// content.lower()`), so a full sentence as the query never matches
+// anything — the first live recall test proved it: the query "What is
+// the gate code? Answer from what you remember." returned empty even
+// though the fact was stored. Load with the query's content words
+// instead (each a substring match on its own), and let the merge sort
+// out which facts matter. The substring filter itself is a mem20 bug
+// filed separately — this works with the recall as it is today.
+const RECALL_STOPWORDS = new Set(
+  'what is the a an and or of to from in on for with by at as it its this that these those do does did can could will would should i you he she we they my your his her our their me him us them be been being have has had am are was were not no yes if then than so such about into over after before between through during under again further once here there when where why how all any both each few more most other some only own same too very just also'.split(' '),
+);
+
+export function recallKeywords(topic) {
+  const words = String(topic ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !RECALL_STOPWORDS.has(w));
+  return [...new Set(words)].slice(0, 3);
+}
+
 export async function loadTeamMemory(agent, topic) {
   const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
   const namespace = teamBrainNamespaceFor(agentId);
   const query = String(topic ?? '').slice(0, 200) || agent?.name || agentId;
+  const keywords = recallKeywords(query);
   try {
-    const results = await runBridgeBatch([
-      { tool: 'self_model_get', arguments: { identity: agentId, k: 1 } },
-      { tool: 'memory_shared_recall', arguments: { namespace, query, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
-      { tool: 'memory_shared_recall', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, query, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
-    ]);
-    const [selfModel, own, team] = results;
+    const calls = [{ tool: 'self_model_get', arguments: { identity: agentId, k: 1 } }];
+    for (const word of keywords) {
+      calls.push(
+        { tool: 'memory_shared_recall', arguments: { namespace, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
+        { tool: 'memory_shared_recall', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
+      );
+    }
+    const results = await runBridgeBatch(calls);
+    const [selfModel, ...recalls] = results;
     const hasSelfModel = Boolean(recallText(selfModel));
     const missingNamespaces = [];
-    if (recallMissingNamespace(own)) missingNamespaces.push(namespace);
-    if (recallMissingNamespace(team)) missingNamespaces.push(TEAM_BRAIN_TEAM_NAMESPACE);
+    if (recalls.some((r, i) => i % 2 === 0 && recallMissingNamespace(r))) missingNamespaces.push(namespace);
+    if (recalls.some((r, i) => i % 2 === 1 && recallMissingNamespace(r))) missingNamespaces.push(TEAM_BRAIN_TEAM_NAMESPACE);
+    // Merge the keyword recalls, deduped by fact line, own memories
+    // first — the same fact can match several keywords and both
+    // namespaces, and the prompt budget is 1200 chars. Provenance is
+    // kept: the agent needs to know which memories are its own and
+    // which came from the team.
+    const collect = (results) => {
+      const seen = new Set();
+      const facts = [];
+      for (const result of results) {
+        for (const line of recallText(result).split('\n')) {
+          const trimmed = line.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            facts.push(trimmed);
+          }
+        }
+      }
+      return facts;
+    };
+    const ownFacts = collect(recalls.filter((_, i) => i % 2 === 0));
+    const teamFacts = collect(recalls.filter((_, i) => i % 2 === 1));
     const parts = [];
-    const ownText = recallText(own);
-    if (ownText) parts.push(`Your memories:\n${ownText}`);
-    const teamText = recallText(team);
-    if (teamText) parts.push(`Team memories:\n${teamText}`);
+    if (ownFacts.length) parts.push(`Your memories:\n${ownFacts.join('\n')}`);
+    if (teamFacts.length) parts.push(`Team memories:\n${teamFacts.join('\n')}`);
     const text = parts.join('\n\n').slice(0, TEAM_MEMORY_MAX_CHARS);
-    log(`team brain: load agent=${agentId} selfModel=${hasSelfModel} missing=${missingNamespaces.length} chars=${text.length}`);
+    const factCount = ownFacts.length + teamFacts.length;
+    log(`team brain: load agent=${agentId} selfModel=${hasSelfModel} missing=${missingNamespaces.length} keywords=${keywords.join(',')} facts=${factCount} chars=${text.length}`);
     return { text, hasSelfModel, namespace, missingNamespaces };
   } catch (err) {
     log(`team brain: load failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2176,6 +2229,15 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
   const namespace = teamBrainNamespaceFor(agentId);
   const content = String(summary ?? '').trim().slice(0, 500);
   if (!content) return;
+  // Do not store a run that failed: a reply that says the agent could
+  // not do the thing becomes a "memory" that the next run quotes back
+  // as fact — the first live test proved it (a stored "I don't
+  // remember the gate code" outranked the stored answer). A failed run
+  // teaches nothing the brain should keep.
+  if (/i don'?t (remember|know)|i couldn'?t|could not find|no .* found|failed to/i.test(content)) {
+    log(`team brain: store skipped for ${agentId}: reply indicates a failed run`);
+    return;
+  }
   const calls = [];
   for (const ns of missingNamespaces) {
     // The agent's own namespace is owned by the agent; the team
