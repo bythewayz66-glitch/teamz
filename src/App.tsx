@@ -1,3 +1,4 @@
+import { SiteFooter, SiteNav } from './components/SiteNav';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Agent, Seniority } from './types';
 import { useWorkspace } from './store/useWorkspace';
@@ -202,6 +203,8 @@ export default function App() {
   };
 
   return (
+    <div className="site-frame">
+    <SiteNav hasRunner={ops.runner !== null} stale={ops.stale} />
     <div className={`app-shell${sidebarOpen ? ' sidebar-open' : ''}`}>
       <button
         type="button"
@@ -483,6 +486,8 @@ export default function App() {
         conversations={ws.state.conversations}
         onOpenConversation={(id) => openSession(id)}
       />
+    </div>
+    <SiteFooter />
     </div>
   );
 }

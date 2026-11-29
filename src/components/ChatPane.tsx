@@ -734,7 +734,7 @@ function MessageRow({
           className={`bubble${isUser ? ' bubble-user' : ' bubble-agent'}${isPending ? ' is-pending' : ''}${isError ? ' is-error' : ''}`}
           style={
             !isUser && agent
-              ? { borderColor: `${accent}33`, background: `linear-gradient(180deg, ${accent}0f, #151a23 60%)` }
+              ? { borderColor: `${accent}33`, background: `linear-gradient(180deg, ${accent}0f, var(--bubble-agent) 60%)` }
               : undefined
           }
         >
