@@ -2180,20 +2180,47 @@ export async function loadTeamMemory(agent, topic) {
     const missingNamespaces = [];
     if (recalls.some((r, i) => i % 2 === 0 && recallMissingNamespace(r))) missingNamespaces.push(namespace);
     if (recalls.some((r, i) => i % 2 === 1 && recallMissingNamespace(r))) missingNamespaces.push(TEAM_BRAIN_TEAM_NAMESPACE);
-    // Merge the keyword recalls, deduped by fact line, own memories
+    // Merge the keyword recalls, deduped by fact content, own memories
     // first — the same fact can match several keywords and both
     // namespaces, and the prompt budget is 1200 chars. Provenance is
     // kept: the agent needs to know which memories are its own and
-    // which came from the team.
+    // which came from the team. A recall row is a metadata line
+    // (`[ts] topic (pri=..) [MARK]`) followed by the fact's content
+    // (possibly several lines), so parse by blocks, not by lines —
+    // line-splitting turned one fact into metadata noise and the
+    // 1200-char cap cut the answer off. And a stored "I don't
+    // remember" is not a memory, it is the absence of one: drop
+    // failure replies from the load the same way the store refuses to
+    // write them, or the next run quotes the failure back as fact.
+    const parseFacts = (text) => {
+      const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
+      if (!lines.some((line) => /^\[.*\] .* \(pri=.*\) \[.*\]$/.test(line))) {
+        // No metadata lines (a plain-text recall): the whole result is
+        // one fact.
+        return lines.length ? [lines.join(' ')] : [];
+      }
+      const blocks = [];
+      let current = null;
+      for (const line of lines) {
+        if (/^\[.*\] .* \(pri=.*\) \[.*\]$/.test(line)) {
+          if (current) blocks.push(current);
+          current = [];
+        } else if (current) {
+          current.push(line);
+        }
+      }
+      if (current) blocks.push(current);
+      return blocks.map((block) => block.join(' ')).filter(Boolean);
+    };
     const collect = (results) => {
       const seen = new Set();
       const facts = [];
       for (const result of results) {
-        for (const line of recallText(result).split('\n')) {
-          const trimmed = line.trim();
-          if (trimmed && !seen.has(trimmed)) {
-            seen.add(trimmed);
-            facts.push(trimmed);
+        for (const fact of parseFacts(recallText(result))) {
+          if (/i don'?t (remember|know)|i couldn'?t|could not find|no .* found|failed to/i.test(fact)) continue;
+          if (!seen.has(fact)) {
+            seen.add(fact);
+            facts.push(fact);
           }
         }
       }

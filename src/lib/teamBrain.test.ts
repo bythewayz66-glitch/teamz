@@ -109,6 +109,20 @@ describe('team brain (teamz #26)', () => {
     expect(calls[5].arguments.query).toBe('checkout');
   });
 
+  it('load parses recall rows into facts, drops metadata and failure replies', async () => {
+    writeConfig({
+      selfModel: '',
+      ownRecall:
+        "**Shared Recall: 'gate' from mem20agentz:agent-x** (actor: agent-x)\n\n[2026-11-29T06:42:03] namespace_mem20agentz:agent-x (pri=normal) [AGENT-GENERATED]\n   Confirmed: Gate code: ORBIT-3 (remembered)\n\n[2026-11-29T06:43:20] namespace_mem20agentz:agent-x (pri=normal) [AGENT-GENERATED]\n   I don't remember the gate code.\n\n",
+      teamRecall: '',
+    });
+    const memory = await endpoint.loadTeamMemory({ id: 'agent-x', name: 'X' }, 'what is the gate code');
+    expect(memory.text).toContain('Gate code: ORBIT-3');
+    expect(memory.text).not.toContain("I don't remember");
+    expect(memory.text).not.toContain('(pri=normal)');
+    expect(memory.text).not.toContain('Shared Recall:');
+  });
+
   it('recall keywords strip stopwords, dedupe, and cap at three', () => {
     expect(endpoint.recallKeywords('What is the gate code? Answer from what you remember.')).toEqual([
       'gate',
