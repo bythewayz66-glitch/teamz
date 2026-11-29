@@ -144,10 +144,16 @@ describe('restart mid-tick — checkpoint plus orphan reaping', () => {
     for (let i = 1; i <= 11; i++) {
       state = (await processDueWithRhythm(state, new Date(T0 + i * 10 * MIN), deps(early))).state;
     }
-    expect(early.filter((p) => /Design|Build/.test(p))).toHaveLength(0);
+    // No stage ran early: a stage dispatch's prompt carries the
+    // "[runner context:" line buildStagePrompt appends. (The plain
+    // /Design|Build/ regex used to work, but since teamz #30 the cron
+    // prompts also carry the room's recent messages, which quote the
+    // stage's earlier output — the words are present, the stage did
+    // not run.)
+    expect(early.filter((p) => p.includes('[runner context:'))).toHaveLength(0);
     const late: string[] = [];
     state = (await processDueWithRhythm(state, new Date(T0 + ORPHAN_RUN_MAX_AGE_MS + 10 * MIN), deps(late))).state;
-    expect(late.some((p) => /Design|Build/.test(p))).toBe(true);
+    expect(late.some((p) => p.includes('[runner context:'))).toBe(true);
   });
 
   it('boot sweep fails the orphan, keeps the stage, and the job runs on the first tick', async () => {
