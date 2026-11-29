@@ -180,6 +180,9 @@ describe('buildToolSystemPrompt', () => {
     expect(prompt).toContain('calculator');
     expect(prompt).toContain('## How to use tools');
     expect(prompt).toContain(TOOL_ACTION_CONTRACT.split('\n')[0]);
+    expect(prompt).toContain('## Tool-call budget');
+    expect(prompt).toContain('at most 5 tool calls');
+    expect(prompt).toContain('Use as few as possible');
     expect(prompt).not.toContain('weather');
   });
 });

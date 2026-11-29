@@ -120,7 +120,7 @@ const GUARD_MESSAGE =
  * shape of mem20crewz `TaskContext.prompt()`: identity, skills, tools, and
  * the action contract.
  */
-export function buildToolSystemPrompt(agent: Agent, toolNames: string[]): string {
+export function buildToolSystemPrompt(agent: Agent, toolNames: string[], maxIterations: number = MAX_TOOL_ITERATIONS): string {
   const blocks: string[] = [];
   const identity: string[] = [`- name: ${agent.name}`];
   if (agent.origin?.role) identity.push(`- role: ${agent.origin.role}`);
@@ -136,6 +136,12 @@ export function buildToolSystemPrompt(agent: Agent, toolNames: string[]): string
   }
   blocks.push(`## Tools you may call\n${inventoryText(toolNames)}`);
   blocks.push(`## How to use tools\n${TOOL_ACTION_CONTRACT}`);
+  // Tool-call budget (Jesse, Nov 28, 2026): mirror of the endpoint fix —
+  // the limit was enforced silently and the agents never knew it, so they
+  // could not conserve calls. Tell them the number and to use as few as possible.
+  blocks.push(
+    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out the run is killed with no output at all, so a partial "final" answer is always better than one more tool call.`,
+  );
   return blocks.join('\n\n');
 }
 

@@ -1948,7 +1948,7 @@ export function salvageFinalText(text) {
  * action contract. The runner's agent object is minimal (id, name, model,
  * systemPrompt) — role/skills are included only when present.
  */
-export function buildToolSystemPrompt(agent) {
+export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS) {
   const blocks = [];
   const identity = [`- name: ${agent?.name ?? 'Atlas'}`];
   if (agent?.origin?.role) identity.push(`- role: ${agent.origin.role}`);
@@ -1965,6 +1965,12 @@ export function buildToolSystemPrompt(agent) {
   }
   blocks.push(`## Tools you may call\n${inventoryText()}`);
   blocks.push(`## How to use tools\n${TOOL_ACTION_CONTRACT}`);
+  // Tool-call budget (Jesse, Nov 28, 2026): the limit was enforced silently
+  // and the agents never knew it, so they could not conserve calls — the
+  // 25-call kills. Tell them the number and to use as few calls as possible.
+  blocks.push(
+    `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer with "final". Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out the run is killed with no output at all, so a partial "final" answer is always better than one more tool call.`,
+  );
   return blocks.join('\n\n');
 }
 
@@ -3163,7 +3169,13 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'no user message in request' }));
       return;
     }
-    const toolSystemPrompt = buildToolSystemPrompt(agent);
+    // Per-agent iteration budget (Jesse, Nov 28, 2026): the Orchestrator
+    // runs at 50 because the 25 default kept cutting its triage runs off
+    // mid-room-read. Every other agent keeps the 25 default. The budget
+    // is passed into the system prompt so the agent knows it and can
+    // conserve calls (Jesse, Nov 28, 2026).
+    const effectiveMaxIterations = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
+    const toolSystemPrompt = buildToolSystemPrompt(agent, effectiveMaxIterations);
 
     // One propose call = one upstream LLM call. The loop transcript
     // (earlier JSON actions as assistant turns, tool observations as
@@ -3191,10 +3203,6 @@ const server = createServer(async (req, res) => {
       return result.text;
     };
 
-    // Per-agent iteration budget (Jesse, Nov 28, 2026): the Orchestrator
-    // runs at 50 because the 25 default kept cutting its triage runs off
-    // mid-room-read. Every other agent keeps the 25 default.
-    const effectiveMaxIterations = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
     const result = await runToolLoop(propose, { maxIterations: effectiveMaxIterations, deadline });
     if (result.hitIterationLimit) {
       // Kill-on-limit (Jesse, Nov 28, 2026): the loop burned the whole

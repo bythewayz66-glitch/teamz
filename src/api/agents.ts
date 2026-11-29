@@ -386,7 +386,7 @@ async function sendWithTools(
   toolNames: string[],
 ): Promise<string> {
   const settings = getSettings();
-  const systemPrompt = buildToolSystemPrompt(agent, toolNames);
+  const systemPrompt = buildToolSystemPrompt(agent, toolNames, MAX_TOOL_ITERATIONS);
   const ctx = {
     conversationKind: options.conversationKind ?? (options.otherAgents?.length ? 'channel' : 'direct'),
     conversationName: options.conversationName,
