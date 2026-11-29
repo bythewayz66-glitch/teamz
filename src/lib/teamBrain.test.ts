@@ -236,4 +236,56 @@ describe('team brain (teamz #26)', () => {
     );
     expect(invocations()).toHaveLength(0);
   });
+
+  it('usage writes a one-line usage fact to both namespaces with the usage tag', async () => {
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-x', name: 'X' },
+      { iterations: 3, tools: 'wikipedia', tokensIn: 100, tokensOut: 50, ms: 1234, outcome: 'ok', missingNamespaces: [] },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls.map((c: { tool: string }) => c.tool)).toEqual(['memory_shared_store', 'memory_shared_store']);
+    expect(calls[0].arguments.namespace).toBe('mem20agentz:agent-x');
+    expect(calls[1].arguments.namespace).toBe('mem20agentz:teamz-team');
+    expect(calls[0].arguments.tags).toBe('teamz,usage');
+    expect(calls[0].arguments.epistemic_status).toBe('agent_generated');
+    expect(calls[0].arguments.content).toMatch(
+      /^usage \S+ agent=agent-x iterations=3 tools=wikipedia tokens_in=100 tokens_out=50 ms=1234 outcome=ok$/,
+    );
+  });
+
+  it('usage creates missing namespaces first, same as the episodic store', async () => {
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-new', name: 'New' },
+      {
+        iterations: 1,
+        tools: 'none',
+        tokensIn: 10,
+        tokensOut: 5,
+        ms: 100,
+        outcome: 'ok',
+        missingNamespaces: ['mem20agentz:agent-new', 'mem20agentz:teamz-team'],
+      },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls.map((c: { tool: string }) => c.tool)).toEqual([
+      'memory_namespace_create',
+      'memory_namespace_create',
+      'memory_shared_store',
+      'memory_shared_store',
+    ]);
+  });
+
+  it('usage is stored even for a failed outcome — a failed run still spent tokens', async () => {
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-x', name: 'X' },
+      { iterations: 0, tools: 'none', tokensIn: 42, tokensOut: 0, ms: 900, outcome: 'failed', missingNamespaces: [] },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[0].arguments.content).toContain('outcome=failed');
+    expect(calls[0].arguments.content).toContain('tokens_in=42');
+  });
 });

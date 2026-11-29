@@ -2265,6 +2265,40 @@ async function runBridgeBatch(calls) {
   return Array.isArray(payload.results) ? payload.results : [];
 }
 
+function isMcpTransportError(message) {
+  // A failure to REACH the persistent MCP server (not a tool refusing):
+  // the server is down, the session handshake failed, or the request
+  // never got there. A tool that ran and refused (isError) has the
+  // tool's own message and must NOT trigger the fallback — the bridge
+  // would return the same refusal.
+  return /mcp (initialize|tools\/call) failed: HTTP|fetch failed|ECONNREFUSED|socket hang up|terminated|aborted/i.test(
+    String(message ?? ''),
+  );
+}
+
+async function runTeamBrainBatch(calls) {
+  // Team brain batch (teamz #26 load/store, plus the usage write-back):
+  // prefer the persistent MCP server (#27) — one HTTP round-trip per
+  // call (~20-50ms) instead of a fresh server spawn (~20-40s). If the
+  // server is unreachable, the rest of the batch falls back to the
+  // bridge spawn instead of failing the dispatch.
+  const results = [];
+  for (let i = 0; i < calls.length; i++) {
+    try {
+      results.push({ tool: calls[i].tool, ok: true, result: await mcpCallTool(calls[i].tool, calls[i].arguments ?? {}) });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isMcpTransportError(message)) {
+        log(`team brain batch: mcp-http unreachable (${message.slice(0, 120)}), falling back to bridge for ${calls.length - i} calls`);
+        const rest = await runBridgeBatch(calls.slice(i));
+        return [...results, ...rest];
+      }
+      results.push({ tool: calls[i].tool, ok: false, error: message });
+    }
+  }
+  return results;
+}
+
 function recallText(result) {
   if (!result || !result.ok) return '';
   let text = String(result.result ?? '').trim();
@@ -2325,7 +2359,7 @@ export async function loadTeamMemory(agent, topic) {
         { tool: 'memory_shared_recall', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
       );
     }
-    const results = await runBridgeBatch(calls);
+    const results = await runTeamBrainBatch(calls);
     const [selfModel, ...recalls] = results;
     const hasSelfModel = Boolean(recallText(selfModel));
     const missingNamespaces = [];
@@ -2438,7 +2472,7 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
     calls.push({ tool: 'self_model_create', arguments: { identity: agentId, capabilities: model.capabilities, values: model.values, actor: agentId } });
   }
   try {
-    const results = await runBridgeBatch(calls);
+    const results = await runTeamBrainBatch(calls);
     // The bridge marks a call ok when the MCP call itself did not
     // throw — but the memory tools return failures as plain text
     // ("Error storing ...", "Access denied ..."). A store only counts
@@ -2448,6 +2482,41 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
     log(`team brain: store agent=${agentId} stored=${stored}/${results.length}${failed.length ? ` failed=${failed.length}` : ''}`);
   } catch (err) {
     log(`team brain: store failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Usage write-back (Jesse, Nov 29, 2026 — "twice the value"): EVERY
+ * run writes a one-line usage fact to mem20 — the agent's own namespace
+ * and the shared team namespace — so mem20 gets real use stats from
+ * the fleet and we beta-test our own product. A usage line is a
+ * measurement, not a claim about the world, so it is stored for every
+ * outcome (ok, partial, failed) and the failed-run filter does NOT
+ * apply to it: a failed run's cost is still real use data, and a usage
+ * line cannot poison the brain the way a false episodic memory can.
+ */
+export async function storeTeamUsage(agent, { iterations, tools, tokensIn, tokensOut, ms, outcome, missingNamespaces = [] }) {
+  const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
+  const namespace = teamBrainNamespaceFor(agentId);
+  const content = `usage ${new Date().toISOString()} agent=${agentId} iterations=${iterations ?? 0} tools=${tools || 'none'} tokens_in=${tokensIn ?? 0} tokens_out=${tokensOut ?? 0} ms=${ms ?? 0} outcome=${outcome || 'unknown'}`;
+  const calls = [];
+  for (const ns of missingNamespaces) {
+    if (ns === TEAM_BRAIN_TEAM_NAMESPACE) {
+      calls.push({ tool: 'memory_namespace_create', arguments: { namespace: ns, owner: 'teamz', actor: agentId, acl: { '*': 'write' } } });
+    } else {
+      calls.push({ tool: 'memory_namespace_create', arguments: { namespace: ns, owner: agentId, actor: agentId, acl: {} } });
+    }
+  }
+  calls.push(
+    { tool: 'memory_shared_store', arguments: { namespace, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,usage' } },
+    { tool: 'memory_shared_store', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,usage' } },
+  );
+  try {
+    const results = await runTeamBrainBatch(calls);
+    const stored = results.filter((r) => r.ok && /^\s*✅/.test(String(r.result ?? ''))).length;
+    log(`team brain: usage agent=${agentId} stored=${stored}/${results.length} outcome=${outcome || 'unknown'}`);
+  } catch (err) {
+    log(`team brain: usage failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -3888,10 +3957,21 @@ const server = createServer(async (req, res) => {
       permissions: agent?.permissions,
     });
     // Team brain (teamz #26): write the run back after the reply is
-    // sent — fire and forget, never delaying the response. Only runs
-    // that did real tool work are stored, so a bare chat reply does not
-    // become a memory.
-    const writeBack = () => {
+    // sent — fire and forget, never delaying the response. Usage stats
+    // go to mem20 for EVERY run (Jesse, Nov 29, 2026 — "twice the
+    // value": the fleet beta-tests our own product, so mem20 gets real
+    // use stats); the episodic memory only for runs that did real tool
+    // work, so a bare chat reply does not become a memory.
+    const writeBack = (outcome) => {
+      storeTeamUsage(agent, {
+        iterations: result.iterations,
+        tools: result.steps.filter((s) => s.action === 'tool').map((s) => s.tool).join(',') || 'none',
+        tokensIn: dispatchUsage.prompt,
+        tokensOut: dispatchUsage.completion,
+        ms: Date.now() - startedAt,
+        outcome,
+        missingNamespaces: teamMemory.missingNamespaces,
+      });
       const didWork = result.steps.some((s) => s.action === 'tool');
       if (didWork && result.text?.trim()) {
         storeTeamMemory(agent, {
@@ -3924,7 +4004,7 @@ const server = createServer(async (req, res) => {
           iterations: result.iterations,
         }),
       );
-      writeBack();
+      writeBack('partial');
       return;
     }
     const ms = Date.now() - startedAt;
@@ -3932,7 +4012,7 @@ const server = createServer(async (req, res) => {
     log(`reply ok agent=${agent?.name ?? '?'} chars=${result.text.length} iterations=${result.iterations} tools=${toolSteps} tokens=${dispatchUsage.total} in=${dispatchUsage.prompt} out=${dispatchUsage.completion} calls=${dispatchUsage.calls} ms=${ms}`);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ reply: result.text }));
-    writeBack();
+    writeBack('ok');
   } catch (err) {
     const ms = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : String(err);
@@ -3958,6 +4038,24 @@ const server = createServer(async (req, res) => {
     }
     res.writeHead(rateLimited ? 429 : 502, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: message }));
+    // A failed dispatch still spent tokens and time — its usage is real
+    // use data, so it goes to mem20 too (outcome=failed). No episodic
+    // memory: there is no reply to remember. Wrapped because the
+    // failure may predate teamMemory/dispatchUsage, and the write-back
+    // must never break the error reply.
+    try {
+      storeTeamUsage(agent, {
+        iterations: 0,
+        tools: 'none',
+        tokensIn: dispatchUsage.prompt,
+        tokensOut: dispatchUsage.completion,
+        ms,
+        outcome: 'failed',
+        missingNamespaces: teamMemory.missingNamespaces,
+      });
+    } catch {
+      // The usage line is best-effort; the error reply already went out.
+    }
   }
 });
 
