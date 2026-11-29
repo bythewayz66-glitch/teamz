@@ -31,6 +31,17 @@ function liveFleet(): { state: WorkspaceState; runner: RunnerSnapshot } {
     structuredClone(seedState),
     fleet.map((a) => ({ id: a.id, name: a.name, model: 'deepseek-ai/DeepSeek-V4-Flash-0731', provider: 'deepinfra', endpointUrl: 'http://127.0.0.1:8897/chat' })),
   );
+  // Anchor the seed fixture to this file's fixed clock (NOW). Seed messages
+  // and conversations are stamped from the live Date.now(), so once the real
+  // clock runs past NOW they land in the "future" relative to NOW and
+  // buildWarmth takes the "last replied" branch instead of the "last ran"
+  // branch these tests assert. Shifting by NOW - Date.now() keeps every
+  // relative gap intact while putting the whole fixture before NOW.
+  const shift = NOW - Date.now();
+  for (const msgs of Object.values(merged.messages)) {
+    for (const m of msgs) m.createdAt += shift;
+  }
+  for (const c of merged.conversations) c.createdAt += shift;
   const room = [...(merged.messages[BUILD_ROOM_ID] ?? [])];
   const cronJobs: CronJob[] = [];
   fleet.forEach((a, i) => {
