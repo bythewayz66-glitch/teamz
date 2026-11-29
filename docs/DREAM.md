@@ -10,7 +10,7 @@ lives on the agent home.
 
 ## Who is enrolled
 
-Only the **Orchestrator, the Reviewer and the Website Currency Agent**
+Only the **Orchestrator, the Reviewer, the Website Currency Agent and ZcorpsOrchestrator**
 (`DREAM_ENROLLABLE` in `src/lib/dream.ts`). Nobody is enrolled by default: Dream is off
 until someone presses **Switch Dream on** on that agent's home. Every other agent shows
 "not open to this agent yet". Widening this to the fleet is a one-line change, to be made
@@ -59,7 +59,7 @@ report is pinned. This is tested (`src/lib/dream.test.ts`).
   open. Closed tab, no Dream; the gap is recorded as skipped on the next open. State is in
   `localStorage` (`teamz:dream:v1`); a second tab re-reads it before running a slot.
 - **On the runner** (opt-in): `node scripts/build-runner-state.mjs ... --dream` adds a
-  6-hourly `cron-dream-<agent>` job for the three starters (the Website Currency Agent
+  6-hourly `cron-dream-<agent>` job for the four starters (the Website Currency Agent
   needs `--extra-agents`). The runner agent reads the Build Room with `room_read` and
   replies with the same JSON. The home counts the runner's own run list in the same
   format, and pins runner replies that parse as reports. A rebuild keeps an existing Dream
@@ -91,10 +91,10 @@ report is pinned. This is tested (`src/lib/dream.test.ts`).
 
 ## How the gate will be checked live (not claimed by this PR)
 
-Roadmap gate: *three agents complete four consecutive Dreams with reports a human judges
+Roadmap gate: *four agents complete four consecutive Dreams with reports a human judges
 useful or honestly empty; zero missed runs unexplained.*
 
-1. Reviewer approves and deploys. Switch Dream on for the three starters (and, if the runner
+1. Reviewer approves and deploys. Switch Dream on for the four starters (and, if the runner
    path is wanted, rebuild the runner state with `--dream` and restart the runner).
 2. After 24 hours at the default cadence, open each agent's home: the card must show 4
    planned slots, with `ran + skipped + failed = planned` and `missed = 0`. Every skipped

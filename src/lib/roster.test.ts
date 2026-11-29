@@ -38,12 +38,12 @@ const TEAMLY_26 = [
 ];
 
 describe('roster — runner-agents.json is the single source of truth', () => {
-  it('has 32 records: 26 Teamily agents + Reviewer + Orchestrator + Provider Researcher + Keymaster + Atlas + Triage Agent', () => {
-    expect(roster).toHaveLength(32);
+  it('has 36 records: 26 Teamily agents + Reviewer + Orchestrator + Provider Researcher + Keymaster + Atlas + Triage Agent + Scout + Pixel + Sage + ZcorpsOrchestrator', () => {
+    expect(roster).toHaveLength(36);
     const ids = roster.map((a: { id: string }) => a.id);
-    expect(new Set(ids).size).toBe(32);
+    expect(new Set(ids).size).toBe(36);
     for (const id of TEAMLY_26) expect(ids).toContain(id);
-    for (const id of ['agent-reviewer', 'agent-orchestrator', 'agent-provider-researcher', 'agent-keymaster', 'agent-atlas', 'agent-triage']) {
+    for (const id of ['agent-reviewer', 'agent-orchestrator', 'agent-provider-researcher', 'agent-keymaster', 'agent-atlas', 'agent-triage', 'agent-scout', 'agent-pixel', 'agent-sage', 'agent-zcorps-orchestrator']) {
       expect(ids).toContain(id);
     }
   });
@@ -97,11 +97,11 @@ describe('roster — runner-agents.json is the single source of truth', () => {
 });
 
 describe('UI seed — mock.ts matches the roster exactly', () => {
-  it('defines all 35 seed agents: 4 original + 31 new', () => {
-    // The 4 original agents use id constants (AGENT_SCOUT, …); the 31 new
+  it('defines all 36 seed agents: 4 original + 32 new', () => {
+    // The 4 original agents use id constants (AGENT_SCOUT, …); the 32 new
     // agents use literal ids. Both forms count.
     const literalDefs = mockText.match(/id: 'agent-[a-z0-9-]+',/g) ?? [];
-    expect(literalDefs.length).toBe(31);
+    expect(literalDefs.length).toBe(32);
     for (const c of ['AGENT_SCOUT', 'AGENT_ATLAS', 'AGENT_PIXEL', 'AGENT_SAGE']) {
       expect(mockText).toContain(`id: ${c},`);
     }
@@ -114,19 +114,19 @@ describe('UI seed — mock.ts matches the roster exactly', () => {
     }
   });
 
-  it('the Build Room holds all 35 agents', () => {
+  it('the Build Room holds all 36 agents', () => {
     const m = /name: 'Build Room',\s+agentIds: \[([\s\S]*?)\],/.exec(mockText);
     expect(m).not.toBeNull();
     const members = (m![1].match(/'agent-[a-z0-9-]+'/g) ?? []).map((s) => s.replace(/'/g, ''));
-    expect(members).toHaveLength(31);
-    // Plus the 4 original agents, listed by constant — Atlas is one of
-    // them, so it appears as AGENT_ATLAS, not as the literal id.
+    expect(members).toHaveLength(32);
+    // Plus the 4 original agents, listed by constant — Atlas, Scout, Pixel
+    // and Sage appear as AGENT_ATLAS etc., not as literal ids.
     for (const c of ['AGENT_SCOUT', 'AGENT_ATLAS', 'AGENT_PIXEL', 'AGENT_SAGE']) {
       expect(m![1]).toContain(c);
     }
-    expect(new Set(members).size).toBe(31);
+    expect(new Set(members).size).toBe(32);
     for (const a of roster) {
-      if (a.id === 'agent-atlas') continue;
+      if (['agent-atlas', 'agent-scout', 'agent-pixel', 'agent-sage'].includes(a.id)) continue;
       expect(members).toContain(a.id);
     }
   });
@@ -137,9 +137,17 @@ describe('UI seed — mock.ts matches the roster exactly', () => {
   });
 
   it('every new agent has skills and the tool set', () => {
+    // The 4 original agents are defined by id constant (AGENT_SCOUT, …);
+    // every other roster agent uses its literal id.
+    const ORIGINAL_IDS: Record<string, string> = {
+      'agent-scout': 'AGENT_SCOUT',
+      'agent-atlas': 'AGENT_ATLAS',
+      'agent-pixel': 'AGENT_PIXEL',
+      'agent-sage': 'AGENT_SAGE',
+    };
     for (const a of roster) {
-      if (a.id === 'agent-atlas') continue; // the original seed Atlas predates the tool set
-      const idx = mockText.indexOf(`id: '${a.id}'`);
+      const ref = ORIGINAL_IDS[a.id] ?? `'${a.id}'`;
+      const idx = mockText.indexOf(`id: ${ref}`);
       expect(idx).toBeGreaterThan(-1);
       const block = mockText.slice(idx, idx + 6000);
       expect(block).toContain('skills:');
@@ -149,7 +157,7 @@ describe('UI seed — mock.ts matches the roster exactly', () => {
 });
 
 describe('build-runner-state.mjs — the automation inventory', () => {
-  it('builds 32 agents and 29 cron jobs and preserves existing product jobs', () => {
+  it('builds 36 agents and 29 cron jobs and preserves existing product jobs', () => {
     const dir = mkdtempSync(join(tmpdir(), 'teamz-roster-'));
     try {
       const inPath = join(dir, 'in.json');
@@ -170,10 +178,10 @@ describe('build-runner-state.mjs — the automation inventory', () => {
         [join(ROOT, 'scripts/build-runner-state.mjs'), '--agents', join(ROOT, 'runner-agents.json'), '--in', inPath, '--out', outPath],
         { encoding: 'utf-8' },
       );
-      expect(out).toContain('32 agents');
+      expect(out).toContain('36 agents');
       expect(out).toContain('29 cron jobs');
       const state = JSON.parse(readFileSync(outPath, 'utf-8'));
-      expect(state.agents).toHaveLength(32);
+      expect(state.agents).toHaveLength(36);
       expect(state.cronJobs).toHaveLength(29);
       expect(state.jobs).toHaveLength(1);
       expect(state.jobs[0].id).toBe('job-nightly-repo-check');
@@ -204,7 +212,7 @@ describe('build-runner-state.mjs — the automation inventory', () => {
       const inPath = join(dir, 'in.json');
       const outPath = join(dir, 'out.json');
       const rosterPath = join(dir, 'roster.json');
-      // All 32 roster agents now carry deepinfra (Jesse, Nov 28, 2026), so
+      // All 36 roster agents now carry deepinfra (Jesse, Nov 28, 2026), so
       // no roster agent can exercise the "roster has none" branch as-is.
       // Exercise it with a roster copy where one agent has no provider.
       const rosterCopy = JSON.parse(readFileSync(join(ROOT, 'runner-agents.json'), 'utf-8'));

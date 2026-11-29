@@ -227,8 +227,8 @@ export function mergeRunnerAgents(prev: WorkspaceState, serverAgents: RunnerAgen
   }
   // The Build Room must hold the whole live fleet. The Orchestrator assigns
   // work there by @mention, and an agent that is not in the room never sees
-  // the assignment in the UI. The seed only lists 35 agents; the runner
-  // carries 106 — Jesse had to join them all by hand (Nov 28, 2026).
+  // the assignment in the UI. The seed only lists 36 agents; the runner
+  // carries 107 — Jesse had to join them all by hand (Nov 28, 2026).
   // Bring the room up to the full fleet on every sync.
   const roomIdx = prev.conversations.findIndex(
     (c) => c.id === 'conv-build-room' && c.kind === 'channel',

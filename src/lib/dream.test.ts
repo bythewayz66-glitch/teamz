@@ -113,8 +113,8 @@ describe('cadence', () => {
 });
 
 describe('enrolment', () => {
-  it('only the three starter agents can be enrolled', () => {
-    expect(['agent-orchestrator', 'agent-reviewer', 'agent-website-currency-agent'].every(isDreamEnrollable)).toBe(true);
+  it('only the four starter agents can be enrolled', () => {
+    expect(['agent-orchestrator', 'agent-reviewer', 'agent-website-currency-agent', 'agent-zcorps-orchestrator'].every(isDreamEnrollable)).toBe(true);
     expect(isDreamEnrollable('agent-daily-planner')).toBe(false);
     expect(() => enableDream(EMPTY_DREAM, 'agent-daily-planner', NOW)).toThrow(/starter agents/);
   });

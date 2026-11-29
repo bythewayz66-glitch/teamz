@@ -40,7 +40,7 @@ export const DREAM_CADENCES: Array<{ label: string; cron: string }> = [
  * Only these agents may be enrolled. Fleet-wide rollout is a later decision,
  * made after their Dreams prove stable; widening it is a one-line change here.
  */
-export const DREAM_ENROLLABLE = ['agent-orchestrator', 'agent-reviewer', 'agent-website-currency-agent'] as const;
+export const DREAM_ENROLLABLE = ['agent-orchestrator', 'agent-reviewer', 'agent-website-currency-agent', 'agent-zcorps-orchestrator'] as const;
 export const isDreamEnrollable = (agentId: string): boolean => (DREAM_ENROLLABLE as readonly string[]).includes(agentId);
 
 /** The runner-side cron job id for an agent's Dream (see build-runner-state.mjs --dream). */

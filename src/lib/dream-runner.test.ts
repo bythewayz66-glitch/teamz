@@ -29,7 +29,7 @@ describe('build-runner-state --dream', () => {
     }
   });
 
-  it('adds exactly the three starter Dream jobs; the state loads with zero warnings and each is due on its first slot', () => {
+  it('adds exactly the enrolled Dream jobs; the state loads with zero warnings and each is due on its first slot', () => {
     const dir = mkdtempSync(join(tmpdir(), 'teamz-dr1-'));
     try {
       writeFileSync(join(dir, 'e.json'), '{}');
@@ -62,8 +62,51 @@ describe('build-runner-state --dream', () => {
       writeFileSync(o1, JSON.stringify(s1));
       const o2 = build(dir, 'o2.json', o1, [...WC, '--dream']);
       const s2 = JSON.parse(readFileSync(o2, 'utf-8'));
-      expect(s2.cronJobs.filter((j: { id: string }) => j.id.startsWith('cron-dream-'))).toHaveLength(3);
+      expect(s2.cronJobs.filter((j: { id: string }) => j.id.startsWith('cron-dream-'))).toHaveLength(DREAM_ENROLLABLE.length);
       const kept = s2.cronJobs.find((j: { id: string }) => j.id === 'cron-dream-orchestrator');
+      expect(kept.runs).toEqual([{ ts: 1_700_000_000_000, ok: true, detail: 'ran' }]);
+      expect(kept.lastRunAt).toBe(1_700_000_000_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a live cron the builder does not generate, with its run history and disabled state intact', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-dr2b-'));
+    try {
+      const pixel = {
+        id: 'cron-daily-pixel',
+        name: 'Daily: Pixel mem20 visual/UX check',
+        schedule: '0 8 * * *',
+        type: 'prompt',
+        target: 'Check the mem20 visual/UX state.',
+        enabled: false,
+        agentId: 'agent-pixel',
+        channelId: 'conv-build-room',
+        lastRunAt: 1_700_000_000_000,
+        runs: [{ ts: 1_700_000_000_000, ok: true, detail: 'ran' }],
+      };
+      writeFileSync(join(dir, 'e.json'), JSON.stringify({ cronJobs: [pixel] }));
+      const loaded = loadRunnerState(build(dir, 'o.json', join(dir, 'e.json'), WC));
+      const kept = loaded.state.cronJobs.find((j) => j.id === 'cron-daily-pixel');
+      expect(kept).toMatchObject({ enabled: false, lastRunAt: 1_700_000_000_000, runs: [{ ts: 1_700_000_000_000, ok: true, detail: 'ran' }] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a regenerated cron’s run history across a rebuild', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-dr2c-'));
+    try {
+      writeFileSync(join(dir, 'e.json'), '{}');
+      const o1 = build(dir, 'o1.json', join(dir, 'e.json'), WC);
+      const s1 = JSON.parse(readFileSync(o1, 'utf-8'));
+      const orch = s1.cronJobs.find((j: { id: string }) => j.id === 'cron-orchestrator-15m');
+      orch.lastRunAt = 1_700_000_000_000;
+      orch.runs = [{ ts: 1_700_000_000_000, ok: true, detail: 'ran' }];
+      writeFileSync(o1, JSON.stringify(s1));
+      const s2 = JSON.parse(readFileSync(build(dir, 'o2.json', o1, WC), 'utf-8'));
+      const kept = s2.cronJobs.find((j: { id: string }) => j.id === 'cron-orchestrator-15m');
       expect(kept.runs).toEqual([{ ts: 1_700_000_000_000, ok: true, detail: 'ran' }]);
       expect(kept.lastRunAt).toBe(1_700_000_000_000);
     } finally {

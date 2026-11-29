@@ -160,12 +160,12 @@ function buildCronJobs(agents) {
 }
 
 /**
- * Dream (roadmap Phase 2): a 6-hourly self-review for the three starter
+ * Dream (roadmap Phase 2): a 6-hourly self-review for the four starter
  * agents only. Opt-in via --dream; the fleet is deliberately not enrolled.
  * The reply must be one strict JSON report; the Teamz UI pins replies that
  * parse and the runner's own run record counts planned/ran/failed.
  */
-export const DREAM_AGENT_IDS = ['agent-orchestrator', 'agent-reviewer', 'agent-website-currency-agent'];
+export const DREAM_AGENT_IDS = ['agent-orchestrator', 'agent-reviewer', 'agent-website-currency-agent', 'agent-zcorps-orchestrator'];
 export const DREAM_SCHEDULE = '0 */6 * * *';
 export const DREAM_TARGET =
   'Dream: a scheduled self-review of your own recent work. Call room_read with {"what": "room"} and look only at what you said and did, and what was assigned to you, since your last Dream (about six hours ago). ' +
@@ -275,13 +275,31 @@ export function buildRunnerState(roster, existing = {}, extras = [], options = {
     const job = firstJobToProductJob(x);
     if (!jobs.some((j) => j && j.id === job.id)) jobs.push(job);
   }
+  // Cron jobs: the builder regenerates the hourly / fixed / Dream crons from
+  // the roster, but a rebuild must never silently drop live work or erase
+  // its record. A regenerated cron keeps its previous run history, and a
+  // human-disabled cron stays disabled; every other existing cron (created
+  // by automation or by hand, e.g. cron-daily-pixel) is carried over whole.
+  const existingCronJobs = Array.isArray(existing.cronJobs) ? existing.cronJobs : [];
+  const generatedCronJobs = [...buildCronJobs(agents), ...(options.dream ? buildDreamCronJobs(agents, existingCronJobs) : [])];
+  const generatedCronIds = new Set(generatedCronJobs.map((j) => j.id));
+  const previousCrons = new Map(existingCronJobs.filter((j) => j && typeof j.id === 'string').map((j) => [j.id, j]));
+  for (const j of generatedCronJobs) {
+    const prev = previousCrons.get(j.id);
+    if (!prev) continue;
+    if (typeof prev.lastRunAt === 'number') j.lastRunAt = prev.lastRunAt;
+    if (Array.isArray(prev.runs)) j.runs = prev.runs;
+    if (prev.enabled === false) j.enabled = false;
+  }
+  const keptCronJobs = existingCronJobs.filter((j) => j && typeof j.id === 'string' && !generatedCronIds.has(j.id));
+  const cronJobs = [...generatedCronJobs, ...keptCronJobs];
   return {
     version: 1,
     agents,
     jobs,
     triggers: Array.isArray(existing.triggers) ? existing.triggers : [],
     approvals: Array.isArray(existing.approvals) ? existing.approvals : [],
-    cronJobs: [...buildCronJobs(agents), ...(options.dream ? buildDreamCronJobs(agents, existing.cronJobs) : [])],
+    cronJobs,
     channelMessages: Array.isArray(existing.channelMessages) ? existing.channelMessages : [],
     rateLimitRescues: Array.isArray(existing.rateLimitRescues) ? existing.rateLimitRescues : [],
   };
@@ -304,9 +322,11 @@ function main() {
   const state = buildRunnerState(roster, existing, extras, { dream: args.includes('--dream') });
   const outPath = get('--out');
   writeFileSync(outPath, JSON.stringify(state, null, 2) + '\n', 'utf-8');
+  const generatedCronCount = Object.keys(HOURLY_TASKS).length + 3 + (args.includes('--dream') ? DREAM_AGENT_IDS.length : 0);
+  const keptCronCount = state.cronJobs.length - generatedCronCount;
   console.log(
     `built ${outPath}: ${state.agents.length} agents, ${state.cronJobs.length} cron jobs ` +
-      `(${Object.keys(HOURLY_TASKS).length} hourly + orchestrator + provider researcher + keymaster${args.includes('--dream') ? ` + ${DREAM_AGENT_IDS.length} dream` : ''}), ` +
+      `(${Object.keys(HOURLY_TASKS).length} hourly + orchestrator + provider researcher + keymaster${args.includes('--dream') ? ` + ${DREAM_AGENT_IDS.length} dream` : ''}${keptCronCount > 0 ? ` + ${keptCronCount} kept` : ''}), ` +
       `${state.jobs.length} product jobs preserved, ${state.approvals.length} approvals preserved`,
   );
 }
