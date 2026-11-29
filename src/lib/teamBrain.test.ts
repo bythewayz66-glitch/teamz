@@ -40,6 +40,9 @@ process.stdin.on('end', () => {
     if (call.tool === 'memory_recall_graph') return { tool: call.tool, ok: true, result: config.graphRecall ?? '' };
     if (call.tool === 'memory_list_simulated') return { tool: call.tool, ok: true, result: config.simulatedList ?? '' };
     if (call.tool === 'memory_get_pinned_block') return { tool: call.tool, ok: true, result: config.pinnedBlock ?? '' };
+    if (call.tool === 'memory_store') return { tool: call.tool, ok: true, result: 'Stored in mem20 memory: [teamz:agent-x] ok' };
+    if (call.tool === 'memory_simulate_store') return { tool: call.tool, ok: true, result: 'Stored SIMULATED fact (partition=simulated, id=x). It is NOT in grounded memory' };
+    if (call.tool === 'self_model_create') return { tool: call.tool, ok: true, result: 'Self-model recorded\\nIdentity: agent-x' };
     return { tool: call.tool, ok: true, result: '✅ ok' };
   });
   console.log(JSON.stringify({ results }));
@@ -430,6 +433,17 @@ describe('memory-method diversity (teamz #33)', () => {
     const calls = JSON.parse(invocations()[0].stdin).calls;
     expect(calls[1].tool).toBe('memory_get_pinned_block');
     expect(calls[1].arguments.block_id).toBe('teamz-latest:agent-gov');
+  });
+
+  it('isStoreSuccess counts every mem20 store family, not just the ✅ ones', () => {
+    expect(endpoint.isStoreSuccess('✅ Namespace created')).toBe(true);
+    expect(endpoint.isStoreSuccess('✅ Pinned: teamz-latest:agent-x (True)')).toBe(true);
+    expect(endpoint.isStoreSuccess('Stored in mem20 memory: [teamz:agent-x] Did a thing.')).toBe(true);
+    expect(endpoint.isStoreSuccess('Stored SIMULATED fact (partition=simulated, id=x). It is NOT in grounded memory')).toBe(true);
+    expect(endpoint.isStoreSuccess('Self-model recorded\nIdentity: agent-x')).toBe(true);
+    expect(endpoint.isStoreSuccess('Error storing memory: access denied')).toBe(false);
+    expect(endpoint.isStoreSuccess('Access denied: namespace does not exist')).toBe(false);
+    expect(endpoint.isStoreSuccess('')).toBe(false);
   });
 
   it('usage for a non-namespaces method writes only to the team namespace', async () => {

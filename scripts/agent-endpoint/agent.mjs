@@ -2373,6 +2373,17 @@ function recallMissingNamespace(result) {
   return /does not exist/i.test(String(result.result ?? ''));
 }
 
+// Whether a mem20 store-family tool's reply means the write landed.
+// The shared-store tools answer "✅ ...", but the other families have
+// their own success prose (verified live): memory_store "Stored in
+// mem20 memory: ...", memory_simulate_store "Stored SIMULATED fact
+// ...", self_model_create "Self-model recorded". Anything else that
+// is not an error is not counted — a failure is plain text starting
+// with "Error" or "Access denied".
+export function isStoreSuccess(text) {
+  return /^\s*(✅|Stored in mem20 memory:|Stored SIMULATED fact|Self-model recorded)/i.test(String(text ?? '').trim());
+}
+
 // The memory recall filter is a substring match on the WHOLE query
 // (mem20 mcp/memory_tools.py _memory_shared_recall: `query.lower() in
 // content.lower()`), so a full sentence as the query never matches
@@ -2585,8 +2596,15 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
     // The bridge marks a call ok when the MCP call itself did not
     // throw — but the memory tools return failures as plain text
     // ("Error storing ...", "Access denied ..."). A store only counts
-    // when the tool said so: the store/create tools answer "✅ ...".
-    const stored = results.filter((r) => r.ok && /^\s*✅/.test(String(r.result ?? ''))).length;
+    // when the tool said so. The shared-store tools answer "✅ ...",
+    // but the other families have their own success prose, verified
+    // live against the mem20 tools: memory_store answers "Stored in
+    // mem20 memory: ...", memory_simulate_store answers "Stored
+    // SIMULATED fact ...", self_model_create answers "Self-model
+    // recorded". Counting only ✅ undercounted every non-namespace
+    // store (a ledger dispatch logged stored=1/3 while its fact was
+    // in fact stored and readable back).
+    const stored = results.filter((r) => r.ok && isStoreSuccess(String(r.result ?? ''))).length;
     const failed = results.filter((r) => !r.ok || /^Error|Access denied/i.test(String(r.result ?? '').trim()));
     log(`team brain: store agent=${agentId} stored=${stored}/${results.length}${failed.length ? ` failed=${failed.length}` : ''}`);
   } catch (err) {
@@ -2630,7 +2648,7 @@ export async function storeTeamUsage(agent, { iterations, tools, tokensIn, token
   );
   try {
     const results = await runTeamBrainBatch(calls);
-    const stored = results.filter((r) => r.ok && /^\s*✅/.test(String(r.result ?? ''))).length;
+    const stored = results.filter((r) => r.ok && isStoreSuccess(String(r.result ?? ''))).length;
     log(`team brain: usage agent=${agentId} stored=${stored}/${results.length} outcome=${outcome || 'unknown'}`);
   } catch (err) {
     log(`team brain: usage failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
