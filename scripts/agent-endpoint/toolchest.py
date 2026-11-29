@@ -18,6 +18,13 @@ Subcommands:
         from stdin ({} when empty). Prints the result as JSON to stdout
         ({"tool": name, "result": <text, truncated to 8000 chars>}).
         Exits non-zero with the error on stderr on failure.
+    toolchest.py batch
+        Run several mem20 tool calls on ONE MCP session (teamz #26: the
+        team brain loads a self-model + two recalls at dispatch and stores
+        two memories after the run — one spawn per direction instead of one
+        per call). Reads stdin JSON {"calls": [{"tool", "arguments"}]} and
+        prints {"results": [{"tool", "ok", "result"|"error"}, ...]}. A
+        refused or failed call never aborts the rest.
 
 Safety: destructive tools are refused before any MCP call — a tool whose
 name contains delete/remove/destroy/spend/publish/release/sell/charge/
@@ -219,6 +226,23 @@ def search_catalog(catalog, query, domain):
     return [item[3] for item in scored[:MAX_SEARCH_RESULTS]]
 
 
+async def _call_in_session(session, name, arguments):
+    """Call one tool on an already-open MCP session; returns result text."""
+    result = await session.call_tool(name, arguments=arguments)
+    payload = result.model_dump(mode="json")
+    if payload.get("isError"):
+        texts = []
+        for block in payload.get("content") or []:
+            if isinstance(block, dict) and block.get("text"):
+                texts.append(block["text"])
+        raise RuntimeError("\n".join(texts) or f"mem20 tool {name} returned an error")
+    texts = []
+    for block in payload.get("content") or []:
+        if isinstance(block, dict) and block.get("text"):
+            texts.append(block["text"])
+    return "\n".join(texts)
+
+
 async def call_tool(name, arguments):
     """Call one mem20 tool over a fresh MCP session; returns result text."""
     from mcp import ClientSession
@@ -233,19 +257,7 @@ async def call_tool(name, arguments):
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write, read_timeout_seconds=300) as session:
             await session.initialize()
-            result = await session.call_tool(name, arguments=arguments)
-            payload = result.model_dump(mode="json")
-            if payload.get("isError"):
-                texts = []
-                for block in payload.get("content") or []:
-                    if isinstance(block, dict) and block.get("text"):
-                        texts.append(block["text"])
-                raise RuntimeError("\n".join(texts) or f"mem20 tool {name} returned an error")
-            texts = []
-            for block in payload.get("content") or []:
-                if isinstance(block, dict) and block.get("text"):
-                    texts.append(block["text"])
-            return "\n".join(texts)
+            return await _call_in_session(session, name, arguments)
 
 
 async def cmd_search(query, domain):
@@ -278,10 +290,62 @@ async def cmd_call(name, arguments):
     return 0
 
 
+async def cmd_batch(calls):
+    """Run several mem20 tool calls on ONE MCP session.
+
+    The team brain (teamz #26) loads a self-model + two namespace
+    recalls at dispatch and stores two memories after the run. Without
+    batching that would be one ~20-40s server spawn per call; batched it
+    is one spawn for the whole direction. Reads stdin JSON:
+    {"calls": [{"tool": name, "arguments": {...}}, ...]} and prints
+    {"results": [{"tool", "ok", "result"|"error"}, ...]}. A refused or
+    failed call is reported per call and never aborts the rest.
+    """
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    if not isinstance(calls, list):
+        print("toolchest: batch needs {\"calls\": [...]}", file=sys.stderr)
+        return 2
+    params = StdioServerParameters(
+        command=VENV_PYTHON,
+        args=[LAUNCHER],
+        env={**os.environ, "PYTHONUNBUFFERED": "1", "MEM20_HEALTH_DISABLE": "1"},
+        cwd=REPO_ROOT,
+    )
+    results = []
+    try:
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write, read_timeout_seconds=300) as session:
+                await session.initialize()
+                for call in calls:
+                    name = call.get("tool", "") if isinstance(call, dict) else ""
+                    arguments = call.get("arguments") or {} if isinstance(call, dict) else {}
+                    if not isinstance(arguments, dict):
+                        results.append({"tool": name, "ok": False, "error": "arguments must be a JSON object"})
+                        continue
+                    if is_destructive(name):
+                        results.append({"tool": name, "ok": False, "error": f"toolchest: refused {name} — destructive"})
+                        continue
+                    try:
+                        text = await _call_in_session(session, name, arguments)
+                    except Exception as exc:
+                        results.append({"tool": name, "ok": False, "error": str(exc)})
+                        continue
+                    if len(text) > MAX_RESULT_CHARS:
+                        text = text[:MAX_RESULT_CHARS] + "\n…[truncated to 8000 chars]"
+                    results.append({"tool": name, "ok": True, "result": text})
+    except Exception as exc:
+        print(f"toolchest: batch failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"results": results}, ensure_ascii=False))
+    return 0
+
+
 async def main(argv):
-    if len(argv) < 2 or argv[1] not in ("search", "call"):
+    if len(argv) < 2 or argv[1] not in ("search", "call", "batch"):
         print(
-            "usage: toolchest.py search <query> [domain] | toolchest.py call <tool>",
+            "usage: toolchest.py search <query> [domain] | toolchest.py call <tool> | toolchest.py batch",
             file=sys.stderr,
         )
         return 2
@@ -293,6 +357,17 @@ async def main(argv):
         except Exception as exc:
             print(f"toolchest: search failed: {exc}", file=sys.stderr)
             return 1
+    if argv[1] == "batch":
+        raw = sys.stdin.read()
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            print("toolchest: batch stdin must be one JSON object", file=sys.stderr)
+            return 2
+        if not isinstance(payload, dict) or not isinstance(payload.get("calls"), list):
+            print("toolchest: batch needs {\"calls\": [...]}", file=sys.stderr)
+            return 2
+        return await cmd_batch(payload["calls"])
     name = argv[2] if len(argv) > 2 else ""
     if not name:
         print("toolchest: call needs a tool name", file=sys.stderr)

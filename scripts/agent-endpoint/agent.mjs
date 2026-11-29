@@ -2078,7 +2078,132 @@ export function salvageFinalText(text) {
  * action contract. The runner's agent object is minimal (id, name, model,
  * systemPrompt) — role/skills are included only when present.
  */
-export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS) {
+/**
+ * Team brain (teamz #26, Nov 28, 2026): every agent has a self-model in
+ * mem20 plus memories in its own namespace, and the fleet shares one team
+ * namespace. Loaded at dispatch, written back after each run — through
+ * the real mem20 memory tools, one bridge batch per direction so the
+ * load costs one MCP spawn, not one per tool (the persistent server,
+ * teamz #27, will cut even that). Best-effort throughout: a failed load
+ * or store is logged and never fails a dispatch.
+ *
+ * Namespaces follow the mem20agentz naming rule (`mem20agentz:<name>`).
+ * The agent's own namespace is owned by the agent (owner gets admin
+ * automatically); the team namespace is owned by `teamz` with a
+ * wildcard write ACL so every agent can read and write it.
+ */
+export const TEAM_BRAIN_TEAM_NAMESPACE = 'mem20agentz:teamz-team';
+const TEAM_MEMORY_MAX_CHARS = 1200;
+const TEAM_MEMORY_RECALL_K = 5;
+
+export function teamBrainNamespaceFor(agentId) {
+  return `mem20agentz:${String(agentId ?? '').replace(/\s+/g, '-')}`;
+}
+
+async function runBridgeBatch(calls) {
+  const res = await runBridge(['batch'], JSON.stringify({ calls }));
+  if (res.code !== 0) {
+    throw new Error(`team brain batch failed: ${res.stderr.trim().slice(0, 200) || 'bridge exited non-zero'}`);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(res.stdout);
+  } catch {
+    throw new Error('team brain batch failed: the bridge returned non-JSON output');
+  }
+  return Array.isArray(payload.results) ? payload.results : [];
+}
+
+function recallText(result) {
+  if (!result || !result.ok) return '';
+  const text = String(result.result ?? '').trim();
+  // A recall against a namespace that does not exist yet (or the agent
+  // has no access to) comes back as prose, not a failure — treat it as
+  // "nothing stored" and let the store step create the namespace.
+  if (/does not exist|Access denied/i.test(text)) return '';
+  return text;
+}
+
+function recallMissingNamespace(result) {
+  if (!result || !result.ok) return false;
+  return /does not exist/i.test(String(result.result ?? ''));
+}
+
+export async function loadTeamMemory(agent, topic) {
+  const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
+  const namespace = teamBrainNamespaceFor(agentId);
+  const query = String(topic ?? '').slice(0, 200) || agent?.name || agentId;
+  try {
+    const results = await runBridgeBatch([
+      { tool: 'self_model_get', arguments: { identity: agentId, k: 1 } },
+      { tool: 'memory_shared_recall', arguments: { namespace, query, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
+      { tool: 'memory_shared_recall', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, query, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
+    ]);
+    const [selfModel, own, team] = results;
+    const hasSelfModel = Boolean(recallText(selfModel));
+    const missingNamespaces = [];
+    if (recallMissingNamespace(own)) missingNamespaces.push(namespace);
+    if (recallMissingNamespace(team)) missingNamespaces.push(TEAM_BRAIN_TEAM_NAMESPACE);
+    const parts = [];
+    const ownText = recallText(own);
+    if (ownText) parts.push(`Your memories:\n${ownText}`);
+    const teamText = recallText(team);
+    if (teamText) parts.push(`Team memories:\n${teamText}`);
+    const text = parts.join('\n\n').slice(0, TEAM_MEMORY_MAX_CHARS);
+    log(`team brain: load agent=${agentId} selfModel=${hasSelfModel} missing=${missingNamespaces.length} chars=${text.length}`);
+    return { text, hasSelfModel, namespace, missingNamespaces };
+  } catch (err) {
+    log(`team brain: load failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
+    return { text: '', hasSelfModel: false, namespace, missingNamespaces: [] };
+  }
+}
+
+export function selfModelFor(agent) {
+  const capabilities = Array.isArray(agent?.skills)
+    ? agent.skills.map((s) => s.label ?? s.key).filter(Boolean)
+    : [];
+  return {
+    capabilities,
+    values: ['verify first, then act', 'report blockers plainly', 'never present a guess as a memory'],
+  };
+}
+
+export async function storeTeamMemory(agent, { summary, needsSelfModel, missingNamespaces = [] }) {
+  const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
+  const namespace = teamBrainNamespaceFor(agentId);
+  const content = String(summary ?? '').trim().slice(0, 500);
+  if (!content) return;
+  const calls = [];
+  for (const ns of missingNamespaces) {
+    // The agent's own namespace is owned by the agent; the team
+    // namespace is owned by `teamz` with a wildcard write ACL so the
+    // whole fleet shares it. Creating an existing namespace is refused
+    // (not the owner) — that only happens when the load's signal was
+    // stale, and the batch carries on regardless.
+    if (ns === TEAM_BRAIN_TEAM_NAMESPACE) {
+      calls.push({ tool: 'memory_namespace_create', arguments: { namespace: ns, owner: 'teamz', actor: agentId, acl: { '*': 'write' } } });
+    } else {
+      calls.push({ tool: 'memory_namespace_create', arguments: { namespace: ns, owner: agentId, actor: agentId, acl: {} } });
+    }
+  }
+  calls.push(
+    { tool: 'memory_shared_store', arguments: { namespace, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,episodic' } },
+    { tool: 'memory_shared_store', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,episodic' } },
+  );
+  if (needsSelfModel) {
+    const model = selfModelFor(agent);
+    calls.push({ tool: 'self_model_create', arguments: { identity: agentId, capabilities: model.capabilities, values: model.values, actor: agentId } });
+  }
+  try {
+    const results = await runBridgeBatch(calls);
+    const ok = results.filter((r) => r.ok).length;
+    log(`team brain: store agent=${agentId} ok=${ok}/${results.length}`);
+  } catch (err) {
+    log(`team brain: store failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS, extraBlocks = []) {
   const blocks = [];
   const identity = [`- name: ${agent?.name ?? 'Atlas'}`];
   if (agent?.origin?.role) identity.push(`- role: ${agent.origin.role}`);
@@ -2116,6 +2241,8 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
       `## Shell\nYou have a shell: 30s per command, about 4000 chars of output. Use it for what the other tools cannot do — gh and git, reading or writing files, running tests, checking live state on this server. A non-zero exit is information: read the error and fix the command. gh is authenticated as the teamz user.`,
     );
   }
+  // Team brain (teamz #26): the memory loaded for this dispatch, if any.
+  for (const extra of extraBlocks) if (extra) blocks.push(extra);
   return blocks.join('\n\n');
 }
 
@@ -3428,7 +3555,15 @@ const server = createServer(async (req, res) => {
     // is passed into the system prompt so the agent knows it and can
     // conserve calls (Jesse, Nov 28, 2026).
     const effectiveMaxIterations = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
-    const toolSystemPrompt = buildToolSystemPrompt(agent, effectiveMaxIterations);
+    // Team brain (teamz #26): load the agent's self-model + memories
+    // before the loop, so the run starts warm. Best-effort — a failed
+    // load leaves the prompt unchanged.
+    const teamMemory = await loadTeamMemory(agent, retainedPrompt);
+    const toolSystemPrompt = buildToolSystemPrompt(
+      agent,
+      effectiveMaxIterations,
+      teamMemory.text ? [`## Team memory\n${teamMemory.text}`] : [],
+    );
 
     // One propose call = one upstream LLM call. The loop transcript is
     // rebuilt on top of the original conversation. Native turns
@@ -3487,6 +3622,20 @@ const server = createServer(async (req, res) => {
       deadline,
       permissions: agent?.permissions,
     });
+    // Team brain (teamz #26): write the run back after the reply is
+    // sent — fire and forget, never delaying the response. Only runs
+    // that did real tool work are stored, so a bare chat reply does not
+    // become a memory.
+    const writeBack = () => {
+      const didWork = result.steps.some((s) => s.action === 'tool');
+      if (didWork && result.text?.trim()) {
+        storeTeamMemory(agent, {
+          summary: `${result.hitIterationLimit ? '[partial] ' : ''}${result.text}`,
+          needsSelfModel: !teamMemory.hasSelfModel,
+          missingNamespaces: teamMemory.missingNamespaces,
+        });
+      }
+    };
     if (result.hitIterationLimit) {
       // Partial output (Jesse, Nov 28, 2026 — teamz #28): the loop burned
       // the whole iteration budget without finishing, but the work it did
@@ -3510,6 +3659,7 @@ const server = createServer(async (req, res) => {
           iterations: result.iterations,
         }),
       );
+      writeBack();
       return;
     }
     const ms = Date.now() - startedAt;
@@ -3517,6 +3667,7 @@ const server = createServer(async (req, res) => {
     log(`reply ok agent=${agent?.name ?? '?'} chars=${result.text.length} iterations=${result.iterations} tools=${toolSteps} tokens=${dispatchUsage.total} in=${dispatchUsage.prompt} out=${dispatchUsage.completion} calls=${dispatchUsage.calls} ms=${ms}`);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ reply: result.text }));
+    writeBack();
   } catch (err) {
     const ms = Date.now() - startedAt;
     const message = err instanceof Error ? err.message : String(err);
