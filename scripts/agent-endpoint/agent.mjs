@@ -2217,6 +2217,16 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
   if (agent?.origin?.role) identity.push(`- role: ${agent.origin.role}`);
   if (agent?.systemPrompt?.trim()) identity.push(`- instructions: ${agent.systemPrompt.trim()}`);
   blocks.push(`## Agent identity\n${identity.join('\n')}`);
+  // Team brain (teamz #26): the memory loaded for this dispatch goes
+  // FIRST, right after the identity — a cheap model skims an 11k-char
+  // prompt and misses a block buried at the end. Verified live: with
+  // the block last, the agent ignored 315 chars of injected memory,
+  // searched the repo instead, and hallucinated that its recall "came
+  // back empty". The header says plainly that these are verified facts
+  // to use first, not background.
+  for (const extra of extraBlocks) {
+    if (extra) blocks.push(extra.replace('## Team memory', '## Team memory — verified facts, use these first'));
+  }
   if (Array.isArray(agent?.skills) && agent.skills.length) {
     const top = agent.skills
       .slice()
@@ -2250,7 +2260,8 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
     );
   }
   // Team brain (teamz #26): the memory loaded for this dispatch, if any.
-  for (const extra of extraBlocks) if (extra) blocks.push(extra);
+  // (Inserted right after the identity block above, not here — a cheap
+  // model misses a block buried at the end of an 11k-char prompt.)
   return blocks.join('\n\n');
 }
 
@@ -3570,7 +3581,11 @@ const server = createServer(async (req, res) => {
     const toolSystemPrompt = buildToolSystemPrompt(
       agent,
       effectiveMaxIterations,
-      teamMemory.text ? [`## Team memory\n${teamMemory.text}`] : [],
+      teamMemory.text
+        ? [
+            `## Team memory\nThese are facts the team already verified and stored in mem20. Use them directly instead of searching again — if they answer the question, answer from them and say so. Do not contradict them without new evidence.\n\n${teamMemory.text}`,
+          ]
+        : [],
     );
 
     // One propose call = one upstream LLM call. The loop transcript is

@@ -124,14 +124,17 @@ describe('team brain (teamz #26)', () => {
     expect(memory.hasSelfModel).toBe(false);
   });
 
-  it('the system prompt carries the loaded team memory', () => {
+  it('the system prompt carries the loaded team memory, right after the identity', () => {
     const prompt = endpoint.buildToolSystemPrompt(
       { id: 'agent-x', name: 'X', systemPrompt: 'You are X.' },
       25,
       ['## Team memory\nYour memories:\nYou fixed the shop checkout.'],
     );
-    expect(prompt).toContain('## Team memory');
+    expect(prompt).toContain('## Team memory — verified facts, use these first');
     expect(prompt).toContain('You fixed the shop checkout.');
+    // First, not buried at the end: a cheap model skims an 11k-char
+    // prompt and misses a block that comes after the tool inventory.
+    expect(prompt.indexOf('## Team memory')).toBeLessThan(prompt.indexOf('## Tools you may call'));
   });
 
   it('store writes the run to both namespaces and seeds a missing self-model', async () => {
