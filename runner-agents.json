@@ -33,7 +33,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-daily-planner",
@@ -69,7 +70,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "namespaces"
   },
   {
     "id": "agent-research-assistant",
@@ -105,7 +107,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-writing-assistant",
@@ -142,7 +145,8 @@
       "toolchest_search",
       "toolchest_call",
       "stage_patch"
-    ]
+    ],
+    "memoryMethod": "ledger"
   },
   {
     "id": "agent-code-reviewer",
@@ -180,7 +184,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-qa-tester",
@@ -218,7 +223,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-bug-analysis-agent",
@@ -256,7 +262,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-frontend-developer",
@@ -299,7 +306,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-backend-architect",
@@ -342,7 +350,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-data-engineer",
@@ -385,7 +394,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-ai-engineer",
@@ -428,7 +438,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-prompt-engineer",
@@ -466,7 +477,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-minimal-change-engineer",
@@ -504,7 +516,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-git-workflow-master",
@@ -547,7 +560,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-codebase-onboarding-engineer",
@@ -590,7 +604,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-technical-writer",
@@ -632,7 +647,8 @@
       "toolchest_search",
       "toolchest_call",
       "stage_patch"
-    ]
+    ],
+    "memoryMethod": "ledger"
   },
   {
     "id": "agent-application-security-engineer",
@@ -675,7 +691,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "graph"
   },
   {
     "id": "agent-product-researcher",
@@ -711,7 +728,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-analytics-reporter",
@@ -747,7 +765,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-reading-companion",
@@ -783,7 +802,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "namespaces"
   },
   {
     "id": "agent-reality-checker",
@@ -819,7 +839,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-content-creator",
@@ -856,7 +877,8 @@
       "toolchest_search",
       "toolchest_call",
       "stage_patch"
-    ]
+    ],
+    "memoryMethod": "ledger"
   },
   {
     "id": "agent-meeting-notes-specialist",
@@ -892,7 +914,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "namespaces"
   },
   {
     "id": "agent-ceo-assistant",
@@ -930,7 +953,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-senior-project-manager",
@@ -968,7 +992,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-personal-growth-mentor",
@@ -1004,7 +1029,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "namespaces"
   },
   {
     "id": "agent-reviewer",
@@ -1047,7 +1073,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-orchestrator",
@@ -1094,7 +1121,8 @@
       "create_automation",
       "add_provider",
       "reassign_agent"
-    ]
+    ],
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-provider-researcher",
@@ -1130,7 +1158,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-keymaster",
@@ -1168,7 +1197,8 @@
       "toolchest_call",
       "add_provider",
       "reassign_agent"
-    ]
+    ],
+    "memoryMethod": "pinned"
   },
   {
     "id": "agent-atlas",
@@ -1206,7 +1236,8 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-triage",
@@ -1242,7 +1273,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "namespaces"
   },
   {
     "id": "agent-scout",
@@ -1278,7 +1310,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   },
   {
     "id": "agent-pixel",
@@ -1315,7 +1348,8 @@
       "toolchest_search",
       "toolchest_call",
       "stage_patch"
-    ]
+    ],
+    "memoryMethod": "ledger"
   },
   {
     "id": "agent-sage",
@@ -1351,7 +1385,8 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "pinned"
   },
   {
     "id": "agent-zcorps-orchestrator",
@@ -1389,6 +1424,7 @@
       "toolchest_call",
       "stage_patch",
       "shell"
-    ]
+    ],
+    "memoryMethod": "self-model"
   }
 ]

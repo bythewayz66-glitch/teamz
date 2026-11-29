@@ -100,6 +100,15 @@ export interface RunnerAgent {
    */
   permissions?: string[];
   /**
+   * Memory method (teamz #33, Nov 29, 2026): which of mem20's
+   * storage/retrieval methods this agent uses for its own episodic
+   * records — namespaces, ledger, self-model, semantic, graph,
+   * simulated, or pinned — assigned per profile by
+   * scripts/assign-skills-permissions.mjs. Absent or unknown means the
+   * endpoint falls back to 'namespaces' (the #26 behavior).
+   */
+  memoryMethod?: string;
+  /**
    * Per-agent tool-iteration budget for the agent endpoint (same knob as
    * mem20crewz Agent `max_iter`). Absent means the workspace default
    * (MAX_TOOL_ITERATIONS). Set only for agents Jesse explicitly raises —
@@ -256,6 +265,11 @@ export function loadRunnerState(path: string): LoadResult {
             )
           : undefined,
         permissions: Array.isArray(a.permissions) ? a.permissions.filter((p) => typeof p === 'string') : undefined,
+        memoryMethod:
+          typeof a.memoryMethod === 'string' &&
+          ['namespaces', 'ledger', 'self-model', 'semantic', 'graph', 'simulated', 'pinned'].includes(a.memoryMethod)
+            ? a.memoryMethod
+            : undefined,
       });
     } else {
       warnings.push('dropped an agent entry without id, name, and endpointUrl');
@@ -373,6 +387,7 @@ export function buildAgentRequest(agent: RunnerAgent, prompt: string, channelId:
       systemPrompt: agent.systemPrompt ?? '',
       skills: agent.skills ?? [],
       permissions: agent.permissions ?? [],
+      memoryMethod: agent.memoryMethod ?? 'namespaces',
       maxIterations: agent.maxIterations ?? null,
     },
     messages: [{ role: 'user', content: prompt }],

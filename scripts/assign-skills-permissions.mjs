@@ -27,22 +27,32 @@ const BUILDER = [...MAKER, 'shell'];
 const OPERATOR = [...STANDARD, 'create_automation', 'add_provider', 'reassign_agent'];
 const ALL = [...BUILDER, 'create_automation', 'add_provider', 'reassign_agent'];
 
-// profile: skills as [key, level] pairs, tools as a permission list.
+// profile: skills as [key, level] pairs, tools as a permission list,
+// memory as the mem20 storage/retrieval method this profile's agents
+// use for their own episodic records (teamz #33, Nov 29, 2026 —
+// Jesse: different agents, different methods, so mem20's corpus gets
+// diverse records). The shared team namespace is written by ALL agents
+// regardless of method — the diversity lives in the per-agent record.
+// Valid methods: namespaces (shared namespace), ledger (topic recall),
+// self-model (identity + reflection), semantic (vector), graph
+// (graph retrieval), simulated (TTL'd sandbox records, promoted when
+// verified), pinned (durable reference blocks). Hybrid recall is the
+// fallback for every group, not an assigned method.
 const PROFILES = {
-  orchestrator: { skills: [['orchestration', 5], ['triage', 5], ['project-mgmt', 4], ['review', 4]], tools: ALL },
-  reviewer: { skills: [['review', 5], ['code-review', 4], ['ethics', 4], ['fact-checking', 4]], tools: BUILDER },
-  triage: { skills: [['triage', 5], ['orchestration', 4], ['review', 3]], tools: STANDARD },
-  keymaster: { skills: [['security', 5], ['research', 3], ['devops', 3]], tools: [...STANDARD, 'add_provider', 'reassign_agent'] },
-  engineer: { skills: [['debugging', 4], ['code-review', 4], ['testing', 4]], tools: BUILDER },
-  researcher: { skills: [['research', 5], ['fact-checking', 4], ['data-analysis', 3]], tools: STANDARD },
-  writer: { skills: [['writing', 5], ['editing', 4], ['research', 3]], tools: MAKER },
-  business: { skills: [['marketing', 4], ['research', 4], ['writing', 3]], tools: STANDARD },
-  support: { skills: [['customer-success', 5], ['writing', 4], ['research', 3]], tools: STANDARD },
-  governance: { skills: [['compliance', 5], ['review', 4], ['ethics', 4]], tools: STANDARD },
-  leadership: { skills: [['project-mgmt', 5], ['orchestration', 4], ['writing', 3]], tools: BUILDER },
-  assistant: { skills: [['research', 4], ['writing', 4], ['project-mgmt', 3]], tools: STANDARD },
-  mem20: { skills: [['memory-curation', 5], ['fact-checking', 4], ['documentation', 4]], tools: STANDARD },
-  prompt: { skills: [['prompt-engineering', 5], ['model-eval', 4], ['testing', 3]], tools: BUILDER },
+  orchestrator: { skills: [['orchestration', 5], ['triage', 5], ['project-mgmt', 4], ['review', 4]], tools: ALL, memory: 'self-model' },
+  reviewer: { skills: [['review', 5], ['code-review', 4], ['ethics', 4], ['fact-checking', 4]], tools: BUILDER, memory: 'self-model' },
+  triage: { skills: [['triage', 5], ['orchestration', 4], ['review', 3]], tools: STANDARD, memory: 'namespaces' },
+  keymaster: { skills: [['security', 5], ['research', 3], ['devops', 3]], tools: [...STANDARD, 'add_provider', 'reassign_agent'], memory: 'pinned' },
+  engineer: { skills: [['debugging', 4], ['code-review', 4], ['testing', 4]], tools: BUILDER, memory: 'graph' },
+  researcher: { skills: [['research', 5], ['fact-checking', 4], ['data-analysis', 3]], tools: STANDARD, memory: 'semantic' },
+  writer: { skills: [['writing', 5], ['editing', 4], ['research', 3]], tools: MAKER, memory: 'ledger' },
+  business: { skills: [['marketing', 4], ['research', 4], ['writing', 3]], tools: STANDARD, memory: 'simulated' },
+  support: { skills: [['customer-success', 5], ['writing', 4], ['research', 3]], tools: STANDARD, memory: 'ledger' },
+  governance: { skills: [['compliance', 5], ['review', 4], ['ethics', 4]], tools: STANDARD, memory: 'pinned' },
+  leadership: { skills: [['project-mgmt', 5], ['orchestration', 4], ['writing', 3]], tools: BUILDER, memory: 'self-model' },
+  assistant: { skills: [['research', 4], ['writing', 4], ['project-mgmt', 3]], tools: STANDARD, memory: 'namespaces' },
+  mem20: { skills: [['memory-curation', 5], ['fact-checking', 4], ['documentation', 4]], tools: STANDARD, memory: 'graph' },
+  prompt: { skills: [['prompt-engineering', 5], ['model-eval', 4], ['testing', 3]], tools: BUILDER, memory: 'semantic' },
 };
 
 // Specialty skill per keyword, layered on the base profile's skills.
@@ -141,8 +151,10 @@ function skillsFor(agent, profileName) {
 }
 
 const FILES = ['runner-agents.json', 'new-agents-40.json', 'new-agents-30-batch2.json', 'new-agents-1-website-currency.json'];
+const MEMORY_METHODS = ['namespaces', 'ledger', 'self-model', 'semantic', 'graph', 'simulated', 'pinned'];
 let total = 0;
 const byProfile = {};
+const byMethod = {};
 const rows = [];
 for (const file of FILES) {
   const agents = JSON.parse(readFileSync(new URL(`../${file}`, import.meta.url), 'utf-8'));
@@ -150,12 +162,16 @@ for (const file of FILES) {
     const profileName = profileFor(agent);
     const skills = skillsFor(agent, profileName);
     const tools = PROFILES[profileName].tools;
+    const memoryMethod = PROFILES[profileName].memory;
+    if (!MEMORY_METHODS.includes(memoryMethod)) throw new Error(`profile ${profileName} has unknown memory method ${memoryMethod}`);
     total += 1;
     byProfile[profileName] = (byProfile[profileName] ?? 0) + 1;
-    rows.push({ id: agent.id, profile: profileName, skills: skills.map((s) => `${s.key}:${s.level}`).join(','), tools: tools.length });
+    byMethod[memoryMethod] = (byMethod[memoryMethod] ?? 0) + 1;
+    rows.push({ id: agent.id, profile: profileName, skills: skills.map((s) => `${s.key}:${s.level}`).join(','), tools: tools.length, memoryMethod });
     if (!DRY_RUN) {
       agent.skills = skills;
       agent.permissions = tools;
+      agent.memoryMethod = memoryMethod;
     }
   }
   if (!DRY_RUN) writeFileSync(new URL(`../${file}`, import.meta.url), JSON.stringify(agents, null, 2) + '\n', 'utf-8');
@@ -163,7 +179,8 @@ for (const file of FILES) {
 
 console.log(`agents: ${total}`);
 console.log('by profile:', JSON.stringify(byProfile));
-for (const r of rows) console.log(`  ${r.id} [${r.profile}] skills=${r.skills} tools=${r.tools}`);
-const bad = rows.filter((r) => !r.skills || r.tools === 0);
+console.log('by memory method:', JSON.stringify(byMethod));
+for (const r of rows) console.log(`  ${r.id} [${r.profile}] skills=${r.skills} tools=${r.tools} memory=${r.memoryMethod}`);
+const bad = rows.filter((r) => !r.skills || r.tools === 0 || !r.memoryMethod);
 if (bad.length) { console.error(`UNASSIGNED: ${bad.length}`); process.exit(1); }
 console.log(DRY_RUN ? 'dry run only — no files written' : `wrote ${FILES.length} roster files`);

@@ -272,9 +272,13 @@ export function buildRunnerState(roster, existing = {}, extras = [], options = {
     // scripts/assign-skills-permissions.mjs from skills-catalog.json.
     // Carried through verbatim so a rebuild never silently drops them —
     // the previous builder's explicit field list is exactly how they
-    // stayed empty after being "done" several times.
+    // stayed empty after being "done" several times. Same for the
+    // memory method (teamz #33): an agent whose method is stripped
+    // silently falls back to 'namespaces' at the endpoint, which would
+    // quietly undo the diversity assignment.
     ...(Array.isArray(a.skills) && a.skills.length ? { skills: a.skills } : {}),
     ...(Array.isArray(a.permissions) && a.permissions.length ? { permissions: a.permissions } : {}),
+    ...(typeof a.memoryMethod === 'string' && a.memoryMethod ? { memoryMethod: a.memoryMethod } : {}),
   }));
   const jobs = Array.isArray(existing.jobs) ? [...existing.jobs] : [];
   for (const x of extras) {

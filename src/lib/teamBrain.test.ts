@@ -35,6 +35,11 @@ process.stdin.on('end', () => {
       const text = ns.includes('teamz-team') ? (config.teamRecall ?? '') : (config.ownRecall ?? '');
       return { tool: call.tool, ok: true, result: text };
     }
+    if (call.tool === 'memory_recall') return { tool: call.tool, ok: true, result: config.ledgerRecall ?? '' };
+    if (call.tool === 'memory_recall_semantic') return { tool: call.tool, ok: true, result: config.semanticRecall ?? '' };
+    if (call.tool === 'memory_recall_graph') return { tool: call.tool, ok: true, result: config.graphRecall ?? '' };
+    if (call.tool === 'memory_list_simulated') return { tool: call.tool, ok: true, result: config.simulatedList ?? '' };
+    if (call.tool === 'memory_get_pinned_block') return { tool: call.tool, ok: true, result: config.pinnedBlock ?? '' };
     return { tool: call.tool, ok: true, result: '✅ ok' };
   });
   console.log(JSON.stringify({ results }));
@@ -89,7 +94,8 @@ describe('team brain (teamz #26)', () => {
     expect(memory.text).toContain('Team memories:');
     expect(memory.text).toContain('The Reviewer approves all releases.');
     const calls = JSON.parse(invocations()[0].stdin).calls;
-    // One self-model get, then one recall per keyword per namespace —
+    // One self-model get, then one recall per keyword for the agent's
+    // own record, then one per keyword for the shared team namespace —
     // the recall filter is a substring match on the whole query, so a
     // sentence as the query matches nothing; keywords match.
     expect(calls.map((c: { tool: string }) => c.tool)).toEqual([
@@ -103,10 +109,10 @@ describe('team brain (teamz #26)', () => {
     ]);
     expect(calls[1].arguments.namespace).toBe('mem20agentz:agent-frontend-developer');
     expect(calls[1].arguments.query).toBe('fix');
-    expect(calls[2].arguments.namespace).toBe('mem20agentz:teamz-team');
-    expect(calls[2].arguments.query).toBe('fix');
-    expect(calls[3].arguments.query).toBe('shop');
-    expect(calls[5].arguments.query).toBe('checkout');
+    expect(calls[2].arguments.query).toBe('shop');
+    expect(calls[3].arguments.query).toBe('checkout');
+    expect(calls[4].arguments.namespace).toBe('mem20agentz:teamz-team');
+    expect(calls[4].arguments.query).toBe('fix');
   });
 
   it('load parses recall rows into facts, drops metadata and failure replies', async () => {
@@ -287,5 +293,155 @@ describe('team brain (teamz #26)', () => {
     expect(calls).toHaveLength(2);
     expect(calls[0].arguments.content).toContain('outcome=failed');
     expect(calls[0].arguments.content).toContain('tokens_in=42');
+  });
+});
+
+describe('memory-method diversity (teamz #33)', () => {
+  it('memoryMethodFor defaults to namespaces when absent or unknown', () => {
+    expect(endpoint.memoryMethodFor({ id: 'agent-x' })).toBe('namespaces');
+    expect(endpoint.memoryMethodFor({ id: 'agent-x', memoryMethod: 'graph' })).toBe('graph');
+    expect(endpoint.memoryMethodFor({ id: 'agent-x', memoryMethod: 'not-a-method' })).toBe('namespaces');
+    expect(endpoint.MEMORY_METHODS).toEqual(['namespaces', 'ledger', 'self-model', 'semantic', 'graph', 'simulated', 'pinned']);
+  });
+
+  it('ledger store writes the run to the agent ledger category, plus the shared team namespace', async () => {
+    writeConfig({});
+    await endpoint.storeTeamMemory(
+      { id: 'agent-writer', name: 'Writer', memoryMethod: 'ledger' },
+      { summary: 'Wrote the launch post.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls.map((c: { tool: string }) => c.tool)).toEqual(['memory_store', 'memory_shared_store']);
+    expect(calls[0].arguments).toEqual({
+      content: 'Wrote the launch post.',
+      epistemic_status: 'agent_generated',
+      category: 'teamz:agent-writer',
+      tags: 'teamz,agent-writer',
+    });
+    expect(calls[1].arguments.namespace).toBe('mem20agentz:teamz-team');
+  });
+
+  it('simulated store writes a sandbox record under the agent topic, plus the team namespace', async () => {
+    writeConfig({});
+    await endpoint.storeTeamMemory(
+      { id: 'agent-biz', name: 'Biz', memoryMethod: 'simulated' },
+      { summary: 'Hypothesis: the $18k tier sells first.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls.map((c: { tool: string }) => c.tool)).toEqual(['memory_simulate_store', 'memory_shared_store']);
+    expect(calls[0].arguments.topic).toBe('teamz:agent-biz');
+    expect(calls[0].arguments.epistemic_status).toBe('agent_generated');
+  });
+
+  it('pinned store writes the latest run as the agent runbook block, plus the team namespace', async () => {
+    writeConfig({});
+    await endpoint.storeTeamMemory(
+      { id: 'agent-gov', name: 'Gov', memoryMethod: 'pinned' },
+      { summary: 'Checked the release gate; it holds.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls.map((c: { tool: string }) => c.tool)).toEqual(['memory_pin_block', 'memory_shared_store']);
+    expect(calls[0].arguments.block_id).toBe('teamz-latest:agent-gov');
+    expect(calls[0].arguments.content).toBe('Checked the release gate; it holds.');
+  });
+
+  it('graph and semantic stores write through the ledger — those methods are read-only', async () => {
+    writeConfig({});
+    await endpoint.storeTeamMemory(
+      { id: 'agent-eng', name: 'Eng', memoryMethod: 'graph' },
+      { summary: 'Fixed the runner tick.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    let calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[0].tool).toBe('memory_store');
+    expect(calls[0].arguments.category).toBe('teamz:agent-eng');
+    writeConfig({});
+    await endpoint.storeTeamMemory(
+      { id: 'agent-res', name: 'Res', memoryMethod: 'semantic' },
+      { summary: 'Found the pricing page.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[0].tool).toBe('memory_store');
+    expect(calls[0].arguments.category).toBe('teamz:agent-res');
+  });
+
+  it('ledger load recalls the agent category, not its namespace', async () => {
+    writeConfig({
+      selfModel: '',
+      ledgerRecall: 'Drafted the pricing announcement on Nov 29.',
+      teamRecall: 'The Reviewer approves all releases.',
+    });
+    const memory = await endpoint.loadTeamMemory(
+      { id: 'agent-writer', name: 'Writer', memoryMethod: 'ledger' },
+      'pricing announcement',
+    );
+    expect(memory.text).toContain('Drafted the pricing announcement on Nov 29.');
+    expect(memory.text).toContain('Team memories:');
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[0].tool).toBe('self_model_get');
+    expect(calls[1].tool).toBe('memory_recall');
+    expect(calls[1].arguments.category).toBe('teamz:agent-writer');
+    expect(calls.slice(2).every((c: { tool: string }) => c.tool === 'memory_shared_recall')).toBe(true);
+    expect(calls.slice(2).every((c: { arguments: { namespace: string } }) => c.arguments.namespace === 'mem20agentz:teamz-team')).toBe(true);
+  });
+
+  it('self-model load injects the identity block as the agent record', async () => {
+    writeConfig({
+      selfModel: 'Identity: agent-lead — capabilities: project management, orchestration.',
+      teamRecall: '',
+    });
+    const memory = await endpoint.loadTeamMemory(
+      { id: 'agent-lead', name: 'Lead', memoryMethod: 'self-model' },
+      'hi',
+    );
+    expect(memory.hasSelfModel).toBe(true);
+    expect(memory.text).toContain('Your self-model:');
+    expect(memory.text).toContain('capabilities: project management, orchestration.');
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls.map((c: { tool: string }) => c.tool)).toEqual(['self_model_get']);
+  });
+
+  it('simulated load keeps only the agent own-topic rows from the sandbox list', async () => {
+    writeConfig({
+      selfModel: '',
+      simulatedList: 'teamz:agent-biz Hypothesis: the $18k tier sells first.\nteamz:agent-other Some other agent idea.',
+      teamRecall: '',
+    });
+    const memory = await endpoint.loadTeamMemory(
+      { id: 'agent-biz', name: 'Biz', memoryMethod: 'simulated' },
+      'pricing',
+    );
+    expect(memory.text).toContain('Hypothesis: the $18k tier sells first.');
+    expect(memory.text).not.toContain('Some other agent idea.');
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[1].tool).toBe('memory_list_simulated');
+  });
+
+  it('pinned load reads the agent latest-run block', async () => {
+    writeConfig({
+      selfModel: '',
+      pinnedBlock: 'Checked the release gate; it holds.',
+      teamRecall: '',
+    });
+    const memory = await endpoint.loadTeamMemory(
+      { id: 'agent-gov', name: 'Gov', memoryMethod: 'pinned' },
+      'release gate',
+    );
+    expect(memory.text).toContain('Checked the release gate; it holds.');
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[1].tool).toBe('memory_get_pinned_block');
+    expect(calls[1].arguments.block_id).toBe('teamz-latest:agent-gov');
+  });
+
+  it('usage for a non-namespaces method writes only to the team namespace', async () => {
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-eng', name: 'Eng', memoryMethod: 'graph' },
+      { iterations: 2, tools: 'calculator', tokensIn: 80, tokensOut: 20, ms: 500, outcome: 'ok', missingNamespaces: [] },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0].tool).toBe('memory_shared_store');
+    expect(calls[0].arguments.namespace).toBe('mem20agentz:teamz-team');
+    expect(calls[0].arguments.tags).toBe('teamz,usage');
   });
 });

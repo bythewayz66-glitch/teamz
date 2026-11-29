@@ -37,6 +37,7 @@
       "room_read",
       "toolchest_search",
       "toolchest_call"
-    ]
+    ],
+    "memoryMethod": "semantic"
   }
 ]

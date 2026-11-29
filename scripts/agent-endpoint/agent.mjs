@@ -2251,6 +2251,55 @@ export function teamBrainNamespaceFor(agentId) {
   return `mem20agentz:${String(agentId ?? '').replace(/\s+/g, '-')}`;
 }
 
+/**
+ * Memory-method diversity (teamz #33, Nov 29, 2026 — Jesse: different
+ * agents use different mem20 storage/retrieval methods so the corpus
+ * gets diverse records). The method is assigned per profile by
+ * scripts/assign-skills-permissions.mjs and carried through the runner
+ * state into the /chat request. The SHARED team namespace is written
+ * by every agent regardless of method — the diversity lives in the
+ * per-agent record. Hybrid recall is the fallback for every group,
+ * not an assigned method, and working memory is an in-run aid, not a
+ * storage method. Unknown or absent method falls back to 'namespaces'
+ * (the #26 behavior) so old state records keep working.
+ *
+ * Per-agent store by method (the team's shared-namespace store is
+ * always in addition to this):
+ * - namespaces: memory_shared_store in the agent's own namespace.
+ * - ledger: memory_store under category `teamz:<agent-id>` — read back
+ *   with memory_recall on that category (the handler ignores the
+ *   query text and returns the category's facts, which sidesteps the
+ *   shared-recall substring bug, mem20 #475).
+ * - self-model: the identity itself is the record (self_model_create
+ *   seed + self_model_get on load, injected into the prompt); the
+ *   episodic facts land in the ledger like the ledger group, because
+ *   there is no MCP tool that stores a reflection.
+ * - semantic: memory_store (category `teamz:<agent-id>`) — the method
+ *   is read-only (memory_recall_semantic), so it writes via the
+ *   ledger and reads back by vector similarity.
+ * - graph: memory_store (category `teamz:<agent-id>`) — the graph
+ *   index builds incrementally on remember(), so the ledger write
+ *   feeds the graph; read back with memory_recall_graph.
+ * - simulated: memory_simulate_store under topic `teamz:<agent-id>` —
+ *   a TTL'd sandbox record, read back with memory_list_simulated and
+ *   filtered to the agent's topic; the agent promotes verified ones
+ *   with memory_promote through its own tool calls.
+ * - pinned: memory_pin_block `teamz-latest:<agent-id>` — the agent's
+ *   latest run summary, always at hand as a durable reference.
+ */
+export const MEMORY_METHODS = ['namespaces', 'ledger', 'self-model', 'semantic', 'graph', 'simulated', 'pinned'];
+
+export function memoryMethodFor(agent) {
+  const method = typeof agent?.memoryMethod === 'string' ? agent.memoryMethod : '';
+  return MEMORY_METHODS.includes(method) ? method : 'namespaces';
+}
+
+// The ledger category / simulated topic an agent's own episodic facts
+// live under when its method writes through the grounded-fact ledger.
+export function teamBrainLedgerTopicFor(agentId) {
+  return `teamz:${agentId}`;
+}
+
 async function runBridgeBatch(calls) {
   const res = await runBridge(['batch'], JSON.stringify({ calls }));
   if (res.code !== 0) {
@@ -2349,22 +2398,45 @@ export function recallKeywords(topic) {
 export async function loadTeamMemory(agent, topic) {
   const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
   const namespace = teamBrainNamespaceFor(agentId);
+  const method = memoryMethodFor(agent);
   const query = String(topic ?? '').slice(0, 200) || agent?.name || agentId;
   const keywords = recallKeywords(query);
+  const ledgerTopic = teamBrainLedgerTopicFor(agentId);
   try {
-    const calls = [{ tool: 'self_model_get', arguments: { identity: agentId, k: 1 } }];
-    for (const word of keywords) {
-      calls.push(
-        { tool: 'memory_shared_recall', arguments: { namespace, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
-        { tool: 'memory_shared_recall', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K } },
-      );
+    // The agent's OWN record comes back through its assigned method
+    // (#33); the shared team namespace is recalled by every agent the
+    // same way, per keyword. The self-model group reads its own record
+    // from self_model_get itself — no extra call — and the simulated
+    // group lists its sandbox records and filters to its own topic.
+    const ownCalls = [];
+    if (method === 'namespaces') {
+      for (const word of keywords) {
+        ownCalls.push({ tool: 'memory_shared_recall', arguments: { namespace, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K } });
+      }
+    } else if (method === 'ledger') {
+      ownCalls.push({ tool: 'memory_recall', arguments: { query: keywords[0] || query, category: ledgerTopic, limit: TEAM_MEMORY_RECALL_K } });
+    } else if (method === 'semantic') {
+      ownCalls.push({ tool: 'memory_recall_semantic', arguments: { query, k: TEAM_MEMORY_RECALL_K, topic: ledgerTopic } });
+    } else if (method === 'graph') {
+      ownCalls.push({ tool: 'memory_recall_graph', arguments: { entity: keywords[0] || agentId, hops: 2, max_results: TEAM_MEMORY_RECALL_K, topic: ledgerTopic } });
+    } else if (method === 'simulated') {
+      ownCalls.push({ tool: 'memory_list_simulated', arguments: {} });
+    } else if (method === 'pinned') {
+      ownCalls.push({ tool: 'memory_get_pinned_block', arguments: { block_id: `teamz-latest:${agentId}` } });
     }
+    const teamCalls = keywords.map((word) => ({
+      tool: 'memory_shared_recall',
+      arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, query: word, actor: agentId, k: TEAM_MEMORY_RECALL_K },
+    }));
+    const calls = [{ tool: 'self_model_get', arguments: { identity: agentId, k: 1 } }, ...ownCalls, ...teamCalls];
     const results = await runTeamBrainBatch(calls);
-    const [selfModel, ...recalls] = results;
+    const [selfModel, ...rest] = results;
+    const ownResults = rest.slice(0, ownCalls.length);
+    const teamResults = rest.slice(ownCalls.length);
     const hasSelfModel = Boolean(recallText(selfModel));
     const missingNamespaces = [];
-    if (recalls.some((r, i) => i % 2 === 0 && recallMissingNamespace(r))) missingNamespaces.push(namespace);
-    if (recalls.some((r, i) => i % 2 === 1 && recallMissingNamespace(r))) missingNamespaces.push(TEAM_BRAIN_TEAM_NAMESPACE);
+    if (method === 'namespaces' && ownResults.some((r) => recallMissingNamespace(r))) missingNamespaces.push(namespace);
+    if (teamResults.some((r) => recallMissingNamespace(r))) missingNamespaces.push(TEAM_BRAIN_TEAM_NAMESPACE);
     // Merge the keyword recalls, deduped by fact content, own memories
     // first — the same fact can match several keywords and both
     // namespaces, and the prompt budget is 1200 chars. Provenance is
@@ -2411,14 +2483,34 @@ export async function loadTeamMemory(agent, topic) {
       }
       return facts;
     };
-    const ownFacts = collect(recalls.filter((_, i) => i % 2 === 0));
-    const teamFacts = collect(recalls.filter((_, i) => i % 2 === 1));
+    // The simulated list is every agent's sandbox at once, so keep
+    // only the rows that belong to this agent's topic; every other
+    // method's own recall is already scoped to this agent. The
+    // self-model group gets its identity block injected as its own
+    // record — before #33 the self-model was loaded only to decide
+    // whether to seed it, and its content never reached the prompt.
+    let ownResultsForFacts = ownResults;
+    if (method === 'simulated') {
+      const ownText = ownResults.map((r) => recallText(r)).join('\n');
+      const mine = ownText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.toLowerCase().includes(ledgerTopic.toLowerCase()))
+        .map((line) => line.replace(new RegExp(ledgerTopic.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '').trim())
+        .filter(Boolean)
+        .join('\n');
+      ownResultsForFacts = [{ ok: true, result: mine }];
+    }
+    const ownFacts = method === 'self-model' && hasSelfModel ? collect([{ ok: true, result: recallText(selfModel) }]) : collect(ownResultsForFacts);
+    const teamFacts = collect(teamResults);
     const parts = [];
-    if (ownFacts.length) parts.push(`Your memories:\n${ownFacts.join('\n')}`);
+    if (ownFacts.length) {
+      parts.push(method === 'self-model' ? `Your self-model:\n${ownFacts.join('\n')}` : `Your memories:\n${ownFacts.join('\n')}`);
+    }
     if (teamFacts.length) parts.push(`Team memories:\n${teamFacts.join('\n')}`);
     const text = parts.join('\n\n').slice(0, TEAM_MEMORY_MAX_CHARS);
     const factCount = ownFacts.length + teamFacts.length;
-    log(`team brain: load agent=${agentId} selfModel=${hasSelfModel} missing=${missingNamespaces.length} keywords=${keywords.join(',')} facts=${factCount} chars=${text.length}`);
+    log(`team brain: load agent=${agentId} method=${method} selfModel=${hasSelfModel} missing=${missingNamespaces.length} keywords=${keywords.join(',')} facts=${factCount} chars=${text.length}`);
     return { text, hasSelfModel, namespace, missingNamespaces };
   } catch (err) {
     log(`team brain: load failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -2463,8 +2555,25 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
       calls.push({ tool: 'memory_namespace_create', arguments: { namespace: ns, owner: agentId, actor: agentId, acl: {} } });
     }
   }
+  // The agent's OWN record goes through its assigned method (#33);
+  // the shared team-namespace store is the same for every agent, so
+  // the fleet's common record stays one record even as the per-agent
+  // records diversify. The ledger/semantic/graph/self-model groups all
+  // write their episodic facts through memory_store under the agent's
+  // own category (semantic and graph are read-only methods; the graph
+  // index builds incrementally on remember()).
+  const method = memoryMethodFor(agent);
+  const ledgerTopic = teamBrainLedgerTopicFor(agentId);
+  if (method === 'namespaces') {
+    calls.push({ tool: 'memory_shared_store', arguments: { namespace, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,episodic' } });
+  } else if (method === 'simulated') {
+    calls.push({ tool: 'memory_simulate_store', arguments: { topic: ledgerTopic, content, tags: `teamz,${agentId}`, epistemic_status: 'agent_generated' } });
+  } else if (method === 'pinned') {
+    calls.push({ tool: 'memory_pin_block', arguments: { block_id: `teamz-latest:${agentId}`, content, reason: 'Latest run summary' } });
+  } else {
+    calls.push({ tool: 'memory_store', arguments: { content, epistemic_status: 'agent_generated', category: ledgerTopic, tags: `teamz,${agentId}` } });
+  }
   calls.push(
-    { tool: 'memory_shared_store', arguments: { namespace, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,episodic' } },
     { tool: 'memory_shared_store', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,episodic' } },
   );
   if (needsSelfModel) {
@@ -2507,8 +2616,16 @@ export async function storeTeamUsage(agent, { iterations, tools, tokensIn, token
       calls.push({ tool: 'memory_namespace_create', arguments: { namespace: ns, owner: agentId, actor: agentId, acl: {} } });
     }
   }
+  // The usage line is a uniform measurement, so it stays in the shared
+  // namespaces for every method — but the per-agent copy only goes to
+  // the agent's own namespace for the 'namespaces' group (#33). The
+  // other methods' own namespaces would only ever hold usage lines,
+  // and the team namespace already carries the agent's stats with the
+  // actor field identifying it.
+  if (memoryMethodFor(agent) === 'namespaces') {
+    calls.push({ tool: 'memory_shared_store', arguments: { namespace, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,usage' } });
+  }
   calls.push(
-    { tool: 'memory_shared_store', arguments: { namespace, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,usage' } },
     { tool: 'memory_shared_store', arguments: { namespace: TEAM_BRAIN_TEAM_NAMESPACE, content, epistemic_status: 'agent_generated', actor: agentId, tags: 'teamz,usage' } },
   );
   try {
