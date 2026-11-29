@@ -692,6 +692,53 @@ describe('native-first tool calling (teamz #23)', () => {
   });
 });
 
+describe('shell (teamz #29)', () => {
+  it('runs a command and returns its output with the exit code', async () => {
+    const res = await endpoint.executeTool('shell', JSON.stringify({ command: 'echo hello', cwd: dir }));
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('exit 0');
+    expect(res.output).toContain('hello');
+  });
+
+  it('a non-zero exit is an observation, not an error', async () => {
+    const res = await endpoint.executeTool('shell', JSON.stringify({ command: 'echo nope >&2; exit 3', cwd: dir }));
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('exit 3');
+    expect(res.output).toContain('nope');
+  });
+
+  it('the shell PATH includes /usr/local/bin (where gh lives)', async () => {
+    const res = await endpoint.executeTool('shell', JSON.stringify({ command: 'echo $PATH', cwd: dir }));
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('/usr/local/bin');
+  });
+
+  it('bad args come back as a failure, not a crash', async () => {
+    const res = await endpoint.executeTool('shell', 'not json');
+    expect(res.ok).toBe(false);
+    const res2 = await endpoint.executeTool('shell', JSON.stringify({ command: '   ' }));
+    expect(res2.ok).toBe(false);
+  });
+
+  it('a long command is killed on timeout with partial output kept', async () => {
+    const start = Date.now();
+    const out = await endpoint.runShell(JSON.stringify({ command: 'sleep 5; echo done', cwd: dir }), { timeoutMs: 500 });
+    expect(Date.now() - start).toBeLessThan(4000);
+    expect(out).toContain('timed-out');
+    expect(out).not.toContain('done');
+  });
+
+  it('shell is declared as a native tool with object args', () => {
+    expect(endpoint.OPENAI_TOOLS.some((t: { function: { name: string } }) => t.function.name === 'shell')).toBe(true);
+    const prompt = endpoint.buildToolSystemPrompt(
+      { id: 'agent-shell-prompt', name: 'Shell Prompt', systemPrompt: 'You are Shell Prompt.' },
+      25,
+    );
+    expect(prompt).toContain('shell:');
+    expect(prompt).toContain('gh');
+  });
+});
+
 describe('upstream error replies (Nov 27, 2026 — Pollinations out of credits)', () => {
   const CREDITS_ERROR =
     "The account behind this API key doesn't have enough credits. " +

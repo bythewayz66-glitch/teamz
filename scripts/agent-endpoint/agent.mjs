@@ -1076,6 +1076,88 @@ export function runStagePatch(args) {
   return `patch staged for job ${jobId}: ${resolved.rel} (${removed} line(s) → ${added} line(s)). It is NOT in the repo yet — the governed push step commits and pushes it only after the Reviewer approves the push. Reply with a one-paragraph summary of the change for the record.`;
 }
 
+/* --- Shell: the basic tool Jesse asked for first (teamz #29, Nov 28, 2026).
+ * Agents run a command as the teamz user — gh, file reads/writes, git —
+ * so they can route around blockers instead of stopping. Three guards:
+ *  • Clean env: the endpoint's own environment holds provider keys, so
+ *    the child gets only PATH (with /usr/local/bin, where gh lives),
+ *    HOME, USER and LANG — never the parent env.
+ *  • Bounded: 30s timeout (killed, partial output kept) and ~4000 chars
+ *    of output, so one command can never flood the context.
+ *  • Non-zero exit is an observation, not an error: the model sees the
+ *    exit code and the stderr and can fix its command and retry.
+ * -------------------------------------------------------------------------- */
+
+const SHELL_TIMEOUT_MS = 30_000;
+const SHELL_OUTPUT_MAX = 4000;
+const SHELL_BUFFER_MAX = 64 * 1024;
+const SHELL_HOME = '/var/lib/teamz-runner';
+const SHELL_ENV = {
+  PATH: '/usr/local/bin:/usr/bin:/bin',
+  HOME: SHELL_HOME,
+  USER: 'teamz',
+  LANG: 'C.UTF-8',
+};
+
+export function runShell(args, opts = {}) {
+  let input;
+  try {
+    input = JSON.parse(args);
+  } catch {
+    throw new Error('shell needs a JSON object like {"command": "gh repo view bythewayz66-glitch/teamz --json nameWithOwner"}');
+  }
+  const command = typeof input?.command === 'string' ? input.command.trim() : '';
+  if (!command) throw new Error('shell needs a "command" string');
+  const cwd = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : SHELL_HOME;
+  const timeoutMs = opts.timeoutMs ?? SHELL_TIMEOUT_MS;
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let child;
+    try {
+      child = spawn('sh', ['-c', command], { cwd, env: SHELL_ENV });
+    } catch (err) {
+      resolve(`shell failed to start: ${err.message}`);
+      return;
+    }
+    const finish = (code, timedOut) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      let out = stdout;
+      if (stderr) out += (out ? '\n--- stderr ---\n' : '') + stderr;
+      if (out.length > SHELL_OUTPUT_MAX) {
+        out = out.slice(0, SHELL_OUTPUT_MAX) + `\n[output truncated at ${SHELL_OUTPUT_MAX} chars]`;
+      }
+      const head = timedOut ? `exit timed-out (killed after ${timeoutMs}ms)` : `exit ${code}`;
+      resolve(`${head}\n${out}`.trimEnd());
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      finish(null, true);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    const onData = (target) => (d) => {
+      if (target === 'out') stdout += d;
+      else stderr += d;
+      if (stdout.length + stderr.length > SHELL_BUFFER_MAX) {
+        try { child.kill('SIGKILL'); } catch { /* already gone */ }
+        finish(null, true);
+      }
+    };
+    child.stdout.on('data', onData('out'));
+    child.stderr.on('data', onData('err'));
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(`shell failed to start: ${err.message}`);
+    });
+    child.on('close', (code) => finish(code, false));
+  });
+}
+
 function log(message) {
   const line = `${new Date().toISOString()} ${message}`;
   console.log(line);
@@ -1790,6 +1872,16 @@ const TOOL_DEFS = [
     usage: 'a JSON object, e.g. {"tool": "memory_status", "arguments": {}}',
     run: async (args) => runToolchestCall(args),
   },
+  {
+    name: 'shell',
+    description:
+      'Run a shell command as the teamz user (gh, file reads/writes, git, tests) — the basic tool for routing around blockers instead of stopping. ' +
+      '30s timeout (killed, partial output kept) and ~4000 chars of output. A non-zero exit is an observation, not an error: the exit code and stderr come back so you can fix the command and retry. ' +
+      'Clean environment: no secrets are passed to the shell, but gh is authenticated for the teamz repos. ' +
+      'Args must be a JSON object: {"command" (the shell command), "cwd" (optional working directory, default /var/lib/teamz-runner)}.',
+    usage: 'a JSON object, e.g. {"command": "gh repo view bythewayz66-glitch/teamz --json nameWithOwner"} or {"command": "echo hello > /tmp/note.txt && cat /tmp/note.txt"}',
+    run: async (args) => runShell(args),
+  },
 ];
 
 export const TOOL_NAMES = TOOL_DEFS.map((d) => d.name);
@@ -1827,6 +1919,8 @@ const TOOL_ALIASES = {
   searchtools: 'toolchest_search',
   toolchestcall: 'toolchest_call',
   calltool: 'toolchest_call',
+  bash: 'shell',
+  exec: 'shell',
 };
 
 function resolveToolName(name) {
@@ -2266,6 +2360,7 @@ const OBJECT_ARG_TOOLS = new Set([
   'add_provider',
   'reassign_agent',
   'fetch_url',
+  'shell',
 ]);
 
 /**
@@ -2689,6 +2784,21 @@ export const OPENAI_TOOLS = [
         type: 'object',
         properties: {
           args: { type: 'string', description: 'The JSON object for the call' },
+        },
+        required: ['args'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'shell',
+      description:
+        'Run a shell command as the teamz user (gh, file reads/writes, git, tests). 30s timeout and ~4000 chars of output. A non-zero exit comes back with its exit code and stderr so you can fix the command and retry. Args is a JSON object with command (the shell command) and optional cwd.',
+      parameters: {
+        type: 'object',
+        properties: {
+          args: { type: 'string', description: 'The JSON object for the command' },
         },
         required: ['args'],
       },
