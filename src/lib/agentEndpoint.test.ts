@@ -899,6 +899,55 @@ describe('skills and permissions (teamz #24)', () => {
   }, 180_000);
 });
 
+describe('operational prompt blocks (teamz #25)', () => {
+  const builderAgent = {
+    id: 'agent-builder',
+    name: 'Builder',
+    systemPrompt: 'You are Builder.',
+    permissions: ['wikipedia', 'toolchest_call', 'stage_patch', 'shell'],
+  };
+  const standardAgent = {
+    id: 'agent-standard',
+    name: 'Standard',
+    systemPrompt: 'You are Standard.',
+    permissions: ['wikipedia', 'toolchest_call'],
+  };
+
+  it('a builder-tier agent gets the blocker, memory, and shell blocks', () => {
+    const prompt = endpoint.buildToolSystemPrompt(builderAgent, 25);
+    expect(prompt).toContain('## When you are blocked');
+    expect(prompt).toContain('Never retry the same failing call more than once');
+    expect(prompt).toContain('report the blocker plainly');
+    expect(prompt).toContain('## Memory');
+    expect(prompt).toContain('toolchest_search, query "memory"');
+    expect(prompt).toContain('Never present a guess as a memory');
+    expect(prompt).toContain('## Shell');
+    expect(prompt).toContain('30s per command');
+    expect(prompt).toContain('gh is authenticated as the teamz user');
+  });
+
+  it('an agent without shell permission gets the blocker and memory blocks but no shell block', () => {
+    const prompt = endpoint.buildToolSystemPrompt(standardAgent, 25);
+    expect(prompt).toContain('## When you are blocked');
+    expect(prompt).toContain('## Memory');
+    expect(prompt).not.toContain('## Shell');
+  });
+
+  it('an agent with no permissions listed (unrestricted) gets the shell block', () => {
+    const prompt = endpoint.buildToolSystemPrompt({ id: 'x', name: 'X', systemPrompt: 'You are X.' }, 25);
+    expect(prompt).toContain('## Shell');
+  });
+
+  it('the three blocks stay tight — under 1200 chars together', () => {
+    const withBlocks = endpoint.buildToolSystemPrompt(builderAgent, 25);
+    // The same agent, measured against the prompt shape before #25, is
+    // not available; bound the blocks directly by their marker text.
+    const start = withBlocks.indexOf('## When you are blocked');
+    const blocks = withBlocks.slice(start);
+    expect(blocks.length).toBeLessThan(1200);
+  });
+});
+
 describe('upstream error replies (Nov 27, 2026 — Pollinations out of credits)', () => {
   const CREDITS_ERROR =
     "The account behind this API key doesn't have enough credits. " +

@@ -2101,6 +2101,21 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
   blocks.push(
     `## Tool-call budget\nYou have at most ${maxIterations} tool calls in this run. Use as few as possible: verify first with one read, then act once, then answer in plain text. Do not re-check what you already know, do not retry a failed call more than once, and do not explore. If the budget runs out, the run ends with whatever work was done so far, marked partial — so a partial final answer is always better than one more tool call.`,
   );
+  // Operational blocks (teamz #25, Nov 28, 2026): the role prompts are
+  // thin by design, so the operational instructions live here — one
+  // place, every agent, every dispatch. Kept tight on purpose: the
+  // Orchestrator's composed prompt is already ~10.5k chars.
+  blocks.push(
+    `## When you are blocked\nA failed call, a missing file, or an error is information, not a dead end. Read the error, then try ONE different route: a different tool, the shell, or reading the file or repo first. Never retry the same failing call more than once. If two routes fail, stop and report the blocker plainly — what you tried, the exact error, and what would unblock it — instead of guessing, stalling, or starting over.`,
+  );
+  blocks.push(
+    `## Memory\nmem20 is the fleet's shared memory and it lives on this same server. Before you start, search the catalog for the memory tools (toolchest_search, query "memory") and read what the team already knows. When you learn something the next run would need — a fact, a fix that worked, a decision — write it back with the memory tools so the next agent does not rediscover it. Never present a guess as a memory.`,
+  );
+  if (isToolAllowed('shell', agent?.permissions)) {
+    blocks.push(
+      `## Shell\nYou have a shell: 30s per command, about 4000 chars of output. Use it for what the other tools cannot do — gh and git, reading or writing files, running tests, checking live state on this server. A non-zero exit is information: read the error and fix the command. gh is authenticated as the teamz user.`,
+    );
+  }
   return blocks.join('\n\n');
 }
 
