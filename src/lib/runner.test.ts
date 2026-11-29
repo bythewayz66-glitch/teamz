@@ -13,7 +13,9 @@ import {
   loadRunnerState,
   parseAgentReply,
   processDue,
+  roomContextBlock,
   saveRunnerState,
+  withRoomContext,
   type CommandResult,
   type RunnerAgent,
   type RunnerState,
@@ -589,5 +591,77 @@ describe('skills and permissions (teamz #24)', () => {
     };
     expect(req.agent.skills).toEqual([]);
     expect(req.agent.permissions).toEqual([]);
+  });
+});
+
+describe('room context in the dispatch prompt (teamz #30)', () => {
+  const messages = [
+    { channelId: 'conv-build-room', kind: 'assignment', agentName: 'Orchestrator', text: 'Build the shop page.' },
+    { channelId: 'conv-other', kind: 'chat', agentName: 'Someone', text: 'Not this room.' },
+    { channelId: 'conv-build-room', kind: 'triage', agentName: 'Triage', text: 'Denied work needs a new home.' },
+  ];
+
+  it('roomContextBlock keeps only this channel, most recent last, excerpted', () => {
+    expect(roomContextBlock(messages, 'conv-build-room')).toBe(
+      '[assignment] Orchestrator: Build the shop page.\n[triage] Triage: Denied work needs a new home.',
+    );
+    expect(roomContextBlock(messages, 'conv-other')).toBe('[chat] Someone: Not this room.');
+    expect(roomContextBlock([], 'conv-build-room')).toBe('');
+    expect(roomContextBlock(messages, 'conv-build-room', 1)).toBe('[triage] Triage: Denied work needs a new home.');
+    const long = [{ channelId: 'conv-build-room', kind: 'chat', agentName: 'A', text: 'x'.repeat(200) }];
+    expect(roomContextBlock(long, 'conv-build-room')).toBe(`[chat] A: ${'x'.repeat(130)}…`);
+  });
+
+  it('withRoomContext appends the block only for Build Room prompts without their own context', () => {
+    const withRoom = withRoomContext('Triage the room.', 'conv-build-room', messages);
+    expect(withRoom).toContain('Recent Build Room messages (as of this dispatch');
+    expect(withRoom).toContain('[assignment] Orchestrator: Build the shop page.');
+    expect(withRoom).toContain('for denied work and gate items, call room_read');
+    // Other channels: untouched.
+    expect(withRoomContext('Triage the room.', 'conv-other', messages)).toBe('Triage the room.');
+    // A product stage already carries its own context: untouched.
+    expect(
+      withRoomContext('Stage "build": Build it.\n\n[runner context: job id "j", stage "build", channel "conv-build-room"]', 'conv-build-room', messages),
+    ).not.toContain('Recent Build Room messages');
+    // A Reviewer prompt already carries reviewContext: untouched.
+    expect(withRoomContext('REVIEW REQUEST — decide this stage.', 'conv-build-room', messages)).toBe(
+      'REVIEW REQUEST — decide this stage.',
+    );
+    // An empty room: untouched.
+    expect(withRoomContext('Triage the room.', 'conv-build-room', [])).toBe('Triage the room.');
+  });
+
+  it('a due Build Room cron dispatch carries the room block; a stage dispatch does not', async () => {
+    const state = emptyRunnerState();
+    state.agents = [{ id: 'agent-atlas', name: 'Atlas', endpointUrl: 'http://127.0.0.1:9/chat', model: 'test', systemPrompt: '' }];
+    state.channelMessages = messages as never;
+    state.cronJobs = [
+      {
+        id: 'cron-triage',
+        name: 'triage',
+        schedule: '*/15 * * * *',
+        type: 'prompt',
+        target: 'Triage the room.',
+        agentId: 'agent-atlas',
+        channelId: 'conv-build-room',
+        enabled: true,
+        lastRunAt: null,
+        runs: [],
+      } as never,
+    ];
+    const prompts: string[] = [];
+    await processDue(state, new Date(2026, 10, 25, 7, 0), {
+      dispatchPrompt: async (_agent, prompt) => {
+        prompts.push(prompt);
+        return 'done';
+      },
+      executeCommand: async () => {
+        throw new Error('no commands here');
+      },
+      log: () => {},
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Recent Build Room messages (as of this dispatch');
+    expect(prompts[0]).toContain('[assignment] Orchestrator: Build the shop page.');
   });
 });

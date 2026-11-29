@@ -1171,6 +1171,19 @@ describe('native tool calls (Nov 27, 2026 — nemotron Triage could not repo_rea
   }, 15_000);
 });
 
+describe('context accounting (teamz #30)', () => {
+  it('dispatchContextSizes measures each section of what a dispatch sends', () => {
+    const sizes = endpoint.dispatchContextSizes({
+      systemPrompt: 'x'.repeat(100),
+      memoryText: 'y'.repeat(50),
+      prompt: 'z'.repeat(200),
+      toolsChars: 6147,
+    });
+    expect(sizes).toEqual({ system: 100, memory: 50, prompt: 200, tools: 6147, total: 100 + 200 + 6147 });
+    expect(endpoint.dispatchContextSizes({})).toEqual({ system: 0, memory: 0, prompt: 0, tools: 0, total: 0 });
+  });
+});
+
 describe('free-API prompt cap (Jesse, Nov 28, 2026 — Pollinations 413, fleet-wide)', () => {
   const { truncateForFreeTier, FREE_PROMPT_CHAR_LIMIT, OPENAI_TOOLS } = endpoint;
   const toolsChars = JSON.stringify(OPENAI_TOOLS).length;

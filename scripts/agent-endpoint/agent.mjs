@@ -2622,10 +2622,14 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
  * apply to it: a failed run's cost is still real use data, and a usage
  * line cannot poison the brain the way a false episodic memory can.
  */
-export async function storeTeamUsage(agent, { iterations, tools, tokensIn, tokensOut, ms, outcome, missingNamespaces = [] }) {
+export async function storeTeamUsage(agent, { iterations, tools, tokensIn, tokensOut, ms, outcome, missingNamespaces = [], sysChars = 0, promptChars = 0 }) {
   const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
   const namespace = teamBrainNamespaceFor(agentId);
-  const content = `usage ${new Date().toISOString()} agent=${agentId} iterations=${iterations ?? 0} tools=${tools || 'none'} tokens_in=${tokensIn ?? 0} tokens_out=${tokensOut ?? 0} ms=${ms ?? 0} outcome=${outcome || 'unknown'}`;
+  // The composed sizes ride along (teamz #30): sys_chars is the
+  // system prompt the dispatch sent, prompt_chars the user prompt —
+  // the measurement a drop in tokens per dispatch is judged against.
+  const sizes = `${sysChars > 0 ? ` sys_chars=${sysChars}` : ''}${promptChars > 0 ? ` prompt_chars=${promptChars}` : ''}`;
+  const content = `usage ${new Date().toISOString()} agent=${agentId} iterations=${iterations ?? 0} tools=${tools || 'none'} tokens_in=${tokensIn ?? 0} tokens_out=${tokensOut ?? 0} ms=${ms ?? 0} outcome=${outcome || 'unknown'}${sizes}`;
   const calls = [];
   for (const ns of missingNamespaces) {
     if (ns === TEAM_BRAIN_TEAM_NAMESPACE) {
@@ -3462,6 +3466,26 @@ export const OPENAI_TOOLS = [
 const FREE_PROMPT_CHAR_LIMIT = 14_000;
 export { FREE_PROMPT_CHAR_LIMIT };
 
+/**
+ * Context accounting (teamz #30, Nov 29, 2026 — "the context
+ * problem"): the sizes, in characters, of what one dispatch actually
+ * sends — the composed system prompt, the team-memory block inside
+ * it, the user prompt, and the tool schemas. Logged per dispatch and
+ * stored in the usage fact, so a drop in tokens per dispatch is
+ * measurable instead of asserted. The system prompt dominates: the
+ * Orchestrator's runs ~11.7k chars, and the tool schemas add ~6.1k
+ * on top of that — which is why the room-context block (runner side,
+ * ~1k chars once) pays for itself against a single room_read turn
+ * that would re-send the whole transcript.
+ */
+export function dispatchContextSizes({ systemPrompt = '', memoryText = '', prompt = '', toolsChars = 0 } = {}) {
+  const system = String(systemPrompt ?? '').length;
+  const memory = String(memoryText ?? '').length;
+  const promptChars = String(prompt ?? '').length;
+  const tools = Number(toolsChars) || 0;
+  return { system, memory, prompt: promptChars, tools, total: system + promptChars + tools };
+}
+
 export function truncateForFreeTier(messages) {
   const toolsChars = JSON.stringify(OPENAI_TOOLS).length;
   const budget = FREE_PROMPT_CHAR_LIMIT - toolsChars;
@@ -4033,6 +4057,18 @@ const server = createServer(async (req, res) => {
           ]
         : [],
     );
+    // Context accounting (teamz #30): what this dispatch sends, by
+    // section — the measurement the drop is judged against. The sizes
+    // ride along in the usage fact stored in mem20.
+    const contextSizes = dispatchContextSizes({
+      systemPrompt: toolSystemPrompt,
+      memoryText: teamMemory.text,
+      prompt: retainedPrompt,
+      toolsChars: JSON.stringify(OPENAI_TOOLS).length,
+    });
+    log(
+      `context: agent=${agent?.name ?? '?'} system=${contextSizes.system} memory=${contextSizes.memory} prompt=${contextSizes.prompt} tools=${contextSizes.tools} total=${contextSizes.total}`,
+    );
 
     // One propose call = one upstream LLM call. The loop transcript is
     // rebuilt on top of the original conversation. Native turns
@@ -4106,6 +4142,8 @@ const server = createServer(async (req, res) => {
         ms: Date.now() - startedAt,
         outcome,
         missingNamespaces: teamMemory.missingNamespaces,
+        sysChars: contextSizes.system,
+        promptChars: contextSizes.prompt,
       });
       const didWork = result.steps.some((s) => s.action === 'tool');
       if (didWork && result.text?.trim()) {

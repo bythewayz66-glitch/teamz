@@ -396,6 +396,66 @@ export function buildAgentRequest(agent: RunnerAgent, prompt: string, channelId:
   };
 }
 
+/** The Build Room channel — where the fleet works together and Jesse watches. */
+export const BUILD_ROOM_CHANNEL_ID = 'conv-build-room';
+
+/**
+ * The recent messages of a channel, in the same compact shape the
+ * endpoint's room_read tool returns for `what: "room"` — one line per
+ * message, excerpted, most recent last. Pure: the runner already holds
+ * these messages in state, so composing them into the prompt is
+ * retrieval, not a re-read.
+ */
+export function roomContextBlock(
+  channelMessages: Array<{ channelId?: string; kind?: string; agentName?: string; text?: string }>,
+  channelId: string,
+  maxMessages = 8,
+): string {
+  const recent = (Array.isArray(channelMessages) ? channelMessages : [])
+    .filter((m) => m?.channelId === channelId)
+    .slice(-maxMessages);
+  if (recent.length === 0) return '';
+  const excerpt = (text: string, n = 130): string => {
+    const line = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return line.length > n ? `${line.slice(0, n)}…` : line;
+  };
+  return recent.map((m) => `[${m.kind ?? 'message'}] ${m.agentName ?? '?'}: ${excerpt(m.text ?? '')}`).join('\n');
+}
+
+/**
+ * Context composition (teamz #30, Nov 29, 2026 — "the context
+ * problem"): a Build Room dispatch starts with the room's recent
+ * messages already in its prompt, so the agent does not spend its
+ * first tool calls re-reading the room to learn what is happening.
+ * The live log showed room_read as the fleet's #1 tool call (41
+ * calls, one dispatch calling it four times in a row) — the agent
+ * re-pays the briefing cost on every dispatch because it starts
+ * cold. The block costs ~1k chars once in the prompt and saves a
+ * tool turn that would re-send the whole ~12k-char transcript.
+ *
+ * Skipped when the prompt already carries its own context: product
+ * stages (buildStagePrompt quotes upstream outputs + a "[runner
+ * context:" line) and Reviewer prompts (stageReviewPrompt carries
+ * reviewContext). The block is only the recent messages — denied
+ * work and gate items still need room_read, and the block says so.
+ */
+export function withRoomContext(
+  prompt: string,
+  channelId: string,
+  channelMessages: Array<{ channelId?: string; kind?: string; agentName?: string; text?: string }>,
+): string {
+  if (channelId !== BUILD_ROOM_CHANNEL_ID) return prompt;
+  if (prompt.includes('[runner context:')) return prompt;
+  if (prompt.startsWith('REVIEW REQUEST')) return prompt;
+  const block = roomContextBlock(channelMessages, channelId);
+  if (!block) return prompt;
+  return (
+    `${prompt}\n\n` +
+    `Recent Build Room messages (as of this dispatch — use these instead of re-reading the room; ` +
+    `for denied work and gate items, call room_read):\n${block}`
+  );
+}
+
 /** Pull the reply text out of an agent's response, same shapes as `parseReply`. */
 export function parseAgentReply(payload: unknown): string {
   if (typeof payload === 'string') return payload;
@@ -1703,7 +1763,10 @@ export async function processDue(
   const dispatch = async (agent: RunnerAgent, prompt: string, channelId: string): Promise<string> => {
     const slot = await acquireDispatchSlot(minGapMs, deps.log, agent.name);
     try {
-      return await deps.dispatchPrompt(agent, prompt, channelId);
+      // Context composition (teamz #30): a Build Room dispatch carries
+      // the room's recent messages in its prompt — retrieval from state
+      // the runner already holds, not a re-read the agent pays for.
+      return await deps.dispatchPrompt(agent, withRoomContext(prompt, channelId, state.channelMessages), channelId);
     } finally {
       releaseDispatchSlot(slot);
       // Checkpoint after EVERY dispatch: the dispatch's own state

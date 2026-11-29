@@ -446,6 +446,17 @@ describe('memory-method diversity (teamz #33)', () => {
     expect(endpoint.isStoreSuccess('')).toBe(false);
   });
 
+  it('usage carries the composed sizes when given (teamz #30 accounting)', async () => {
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-x', name: 'X' },
+      { iterations: 1, tools: 'none', tokensIn: 100, tokensOut: 20, ms: 500, outcome: 'ok', missingNamespaces: [], sysChars: 11725, promptChars: 800 },
+    );
+    const calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[0].arguments.content).toContain('sys_chars=11725');
+    expect(calls[0].arguments.content).toContain('prompt_chars=800');
+  });
+
   it('usage for a non-namespaces method writes only to the team namespace', async () => {
     writeConfig({});
     await endpoint.storeTeamUsage(
