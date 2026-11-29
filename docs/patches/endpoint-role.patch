@@ -1,0 +1,20 @@
+diff --git a/scripts/agent-endpoint/agent.mjs b/scripts/agent-endpoint/agent.mjs
+index 3e38983..4210f6f 100644
+--- a/scripts/agent-endpoint/agent.mjs
++++ b/scripts/agent-endpoint/agent.mjs
+@@ -167,6 +167,7 @@ import { isIP } from 'node:net';
+ import { dirname, resolve } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { spawn } from 'node:child_process';
++import { roleLine } from './role-line.mjs';
+ 
+ const PORT = Number(process.env.PORT ?? 8897);
+ // 0.0.0.0: jnet1 is tailnet-only (no public IP), and the Teamz UI on
+@@ -2903,6 +2904,7 @@ function readRunnerState() {
+           model: a?.model ?? '',
+           provider: a?.provider ?? 'pollinations',
+           endpointUrl: a?.endpointUrl ?? '',
++          role: roleLine(a?.systemPrompt),
+         }))
+       : [],
+     channelMessages: Array.isArray(state?.channelMessages)
