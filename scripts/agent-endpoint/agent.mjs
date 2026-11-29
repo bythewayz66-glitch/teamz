@@ -779,6 +779,125 @@ function runBridge(argv, stdinText) {
   });
 }
 
+/**
+ * Persistent MCP server (teamz #27, Nov 29, 2026): the live mem20 MCP
+ * server speaks streamable HTTP on :8082, and the probe proved it
+ * (initialize 149ms, tools/list 70ms, tools/call 24ms, 527 tools —
+ * 469ms total, vs ~20-40s per toolchest spawn). The endpoint talks to
+ * it directly and keeps the session + tool catalog cached in-process;
+ * the bridge stays as the fallback when the HTTP path fails, so a dead
+ * mcp-server degrades to slow instead of breaking the toolchest.
+ */
+const MEM20_MCP_HTTP = process.env.MEM20_MCP_HTTP ?? 'http://127.0.0.1:8082';
+const MCP_PROTOCOL_VERSION = '2025-03-26';
+const MCP_TOOLS_TTL_MS = 3_600_000;
+const MCP_HTTP_TIMEOUT_MS = 10_000;
+
+const mcpHttpState = { sessionId: null, tools: null, toolsAt: 0 };
+
+function mcpParseBody(text) {
+  // A response is plain JSON, or SSE: one or more `data: {...}` lines.
+  const lines = String(text ?? '').split('\n').filter((l) => l.startsWith('data:'));
+  const json = lines.length ? lines.map((l) => l.slice(5).trim()).join('\n') : String(text ?? '');
+  return JSON.parse(json);
+}
+
+async function mcpHttpPost(body, sessionId) {
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+  if (sessionId) headers['mcp-session-id'] = sessionId;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), MCP_HTTP_TIMEOUT_MS);
+  const started = Date.now();
+  try {
+    const res = await fetch(MEM20_MCP_HTTP, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
+    return { status: res.status, ms: Date.now() - started, sessionId: res.headers.get('mcp-session-id'), text: await res.text() };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function mcpInitialize() {
+  const res = await mcpHttpPost({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'teamz-endpoint', version: '1.0.0' } },
+  });
+  if (res.status !== 200 || !res.sessionId) {
+    throw new Error(`mcp initialize failed: HTTP ${res.status}`);
+  }
+  mcpHttpState.sessionId = res.sessionId;
+  await mcpHttpPost({ jsonrpc: '2.0', method: 'notifications/initialized' }, res.sessionId);
+  return res.sessionId;
+}
+
+async function mcpRequest(method, params, id) {
+  if (!mcpHttpState.sessionId) await mcpInitialize();
+  let res = await mcpHttpPost({ jsonrpc: '2.0', id, method, params }, mcpHttpState.sessionId);
+  if (res.status === 400 || res.status === 404) {
+    // The session expired (or the server restarted): re-initialize
+    // once and retry, instead of failing the dispatch.
+    mcpHttpState.sessionId = null;
+    await mcpInitialize();
+    res = await mcpHttpPost({ jsonrpc: '2.0', id, method, params }, mcpHttpState.sessionId);
+  }
+  if (res.status !== 200) throw new Error(`mcp ${method} failed: HTTP ${res.status}`);
+  return mcpParseBody(res.text);
+}
+
+function mcpDomainFor(name) {
+  // Same fallback the bridge uses when surface.json is unavailable:
+  // the first word of the tool name.
+  return name.includes('_') ? name.split('_', 1)[0] : 'other';
+}
+
+export async function mcpListTools() {
+  const now = Date.now();
+  if (mcpHttpState.tools && now - mcpHttpState.toolsAt < MCP_TOOLS_TTL_MS) return mcpHttpState.tools;
+  const body = await mcpRequest('tools/list', {}, 2);
+  const tools = (body.result?.tools ?? []).map((t) => {
+    const props = t.inputSchema?.properties ?? {};
+    return {
+      name: t.name,
+      domain: mcpDomainFor(t.name),
+      description: (t.description ?? '').slice(0, 120),
+      args: Object.keys(props).sort(),
+    };
+  });
+  mcpHttpState.tools = tools;
+  mcpHttpState.toolsAt = now;
+  return tools;
+}
+
+export async function mcpCallTool(name, args) {
+  const body = await mcpRequest('tools/call', { name, arguments: args ?? {} }, 3);
+  if (body.result?.isError) {
+    const texts = (body.result.content ?? []).map((c) => c.text ?? '').filter(Boolean);
+    throw new Error(texts.join('\n') || `mem20 tool ${name} returned an error`);
+  }
+  return (body.result?.content ?? []).map((c) => c.text ?? '').join('\n');
+}
+
+function searchMcpTools(catalog, query, domain) {
+  // Same ranking as the bridge's search_catalog: name matches above
+  // description-only matches, then alphabetical, top 10.
+  const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const wanted = String(domain || '').trim().toLowerCase();
+  const scored = [];
+  for (const tool of catalog) {
+    if (wanted && tool.domain.toLowerCase() !== wanted) continue;
+    const name = tool.name.toLowerCase();
+    const desc = (tool.description ?? '').toLowerCase();
+    const hay = `${name} ${desc}`;
+    if (words.length && !words.every((w) => hay.includes(w))) continue;
+    const nameHits = words.filter((w) => name.includes(w)).length;
+    const descHits = words.filter((w) => desc.includes(w)).length;
+    scored.push([-nameHits, -descHits, tool.name, tool]);
+  }
+  scored.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]));
+  return scored.slice(0, 10).map((s) => s[3]);
+}
+
 export async function runToolchestSearch(args) {
   let input;
   try {
@@ -790,6 +909,25 @@ export async function runToolchestSearch(args) {
   const domain = typeof input.domain === 'string' ? input.domain.trim() : '';
   if (!query && !domain) {
     throw new Error('toolchest_search needs a JSON object like {"query": "memory"} — pass a keyword, a domain, or both');
+  }
+  const started = Date.now();
+  try {
+    const catalog = await mcpListTools();
+    const tools = searchMcpTools(catalog, query, domain);
+    if (tools.length === 0) {
+      return `No mem20 tools match ${JSON.stringify(query || domain)} (${catalog.length} tools in the catalog). Try a different keyword or domain.`;
+    }
+    const lines = tools.map((t) => {
+      const desc = String(t.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      const argList = Array.isArray(t.args) && t.args.length ? ` [args: ${t.args.join(', ')}]` : '';
+      return `- ${t.name} (${t.domain})${argList}: ${desc}`;
+    });
+    log(`toolchest_search via mcp-http: ${tools.length} hits ms=${Date.now() - started}`);
+    return `${tools.length} of ${catalog.length} mem20 tools matching ${JSON.stringify(query || domain)}:\n${lines.join('\n')}`;
+  } catch (err) {
+    // The persistent server is down or unreachable: fall back to the
+    // bridge (a fresh spawn, slow) instead of failing the dispatch.
+    log(`toolchest_search mcp-http failed, falling back to bridge: ${err instanceof Error ? err.message : String(err)}`);
   }
   const res = await runBridge(['search', query, domain], '');
   if (res.code !== 0) {
@@ -831,6 +969,19 @@ export async function runToolchestCall(args) {
     throw new Error(`toolchest_call refused: ${tool} is a destructive action (delete, remove, destroy, spend, publish, release, sell, charge, refund) or publishes outside mem20 — not available through the toolchest`);
   }
   const toolArgs = input.arguments && typeof input.arguments === 'object' && !Array.isArray(input.arguments) ? input.arguments : {};
+  const started = Date.now();
+  try {
+    const result = await mcpCallTool(tool, toolArgs);
+    log(`toolchest_call via mcp-http: ${tool} ms=${Date.now() - started}`);
+    return `${tool}:\n${result}`;
+  } catch (err) {
+    // The persistent server is down or unreachable: fall back to the
+    // bridge (a fresh spawn, slow) instead of failing the dispatch.
+    // A tool the server itself refused (isError) is also retried here
+    // — the bridge returns the same refusal as text, so the agent sees
+    // the same answer either way.
+    log(`toolchest_call mcp-http failed for ${tool}, falling back to bridge: ${err instanceof Error ? err.message : String(err)}`);
+  }
   const res = await runBridge(['call', tool], JSON.stringify(toolArgs));
   if (res.code === 2) {
     // The bridge refused it (its own destructive check).
@@ -3093,16 +3244,18 @@ export const OPENAI_TOOLS = [
   },
 ];
 
-// Free Pollinations Classic API prompt cap (Jesse, Nov 28, 2026): the
-// free tier rejects prompts over 16,000 characters (messages + tools)
-// with a 413, and a 413 kills the whole dispatch — which the runner then
-// retries, burning a full set of calls for nothing. That is a large part
-// of why the fleet has been burning calls for two days. Enforce a
-// 10,000-character cap so a long room_read dump can never 413. The
-// system prompt and the most recent message are always kept; older middle
-// messages are dropped (oldest first) and any single over-long message is
-// truncated in place with a marker.
-const FREE_PROMPT_CHAR_LIMIT = 10_000;
+// Free Pollinations Classic API prompt cap (Jesse, Nov 28, 2026, raised
+// Nov 29, 2026): the free tier rejects prompts over 16,000 characters
+// (messages + tools) with a 413, and a 413 kills the whole dispatch —
+// which the runner then retries, burning a full set of calls for
+// nothing. That is a large part of why the fleet has been burning calls
+// for two days. Enforce a 14,000-character cap (Jesse Nov 29: "we
+// actually have 16k for the prompt limit, i said 10k to keep it loose,
+// so go ahead and raise the limit to 14000") so a long room_read dump
+// can never 413. The system prompt and the most recent message are
+// always kept; older middle messages are dropped (oldest first) and
+// any single over-long message is truncated in place with a marker.
+const FREE_PROMPT_CHAR_LIMIT = 14_000;
 export { FREE_PROMPT_CHAR_LIMIT };
 
 export function truncateForFreeTier(messages) {
@@ -3119,7 +3272,7 @@ export function truncateForFreeTier(messages) {
   // A single message whose content alone busts the budget gets cut down.
   for (const m of kept) {
     if (typeof m.content === 'string' && JSON.stringify(m).length > budget) {
-      m.content = m.content.slice(0, Math.max(0, budget - 200)) + '\n…[truncated to fit the free-API 10k prompt cap]';
+      m.content = m.content.slice(0, Math.max(0, budget - 200)) + '\n…[truncated to fit the free-API 14k prompt cap]';
     }
   }
   // Drop the oldest middle messages (system first + last message stay)
@@ -3132,10 +3285,10 @@ export function truncateForFreeTier(messages) {
   let size = sizeOf(out);
   if (size > budget && out.length > 1 && typeof out[out.length - 1].content === 'string') {
     const last = out[out.length - 1];
-    last.content = last.content.slice(0, Math.max(0, last.content.length - (size - budget) - 200)) + '\n…[truncated to fit the free-API 10k prompt cap]';
+    last.content = last.content.slice(0, Math.max(0, last.content.length - (size - budget) - 200)) + '\n…[truncated to fit the free-API 14k prompt cap]';
     size = sizeOf(out);
   }
-  log(`free-API prompt cap: ${before} chars over the 10k limit — truncated to ${size + toolsChars} chars (system prompt + latest kept)`);
+  log(`free-API prompt cap: ${before} chars over the 14k limit — truncated to ${size + toolsChars} chars (system prompt + latest kept)`);
   return out;
 }
 
