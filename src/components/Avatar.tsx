@@ -34,7 +34,7 @@ interface AvatarProps {
 
 export function AgentAvatar({ agent, size = 38, showStatus, ring = true, title }: AvatarProps) {
   const shape = shapeDef(agent.avatarShape);
-  const face = `radial-gradient(120% 120% at 30% 20%, ${agent.accent}33, #141922 70%)`;
+  const face = `radial-gradient(120% 120% at 30% 20%, ${agent.accent}33, var(--bg-panel) 70%)`;
   if (shape.clip) {
     return (
       <span
