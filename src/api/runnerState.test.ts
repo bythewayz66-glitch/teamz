@@ -167,6 +167,54 @@ describe('fetchRunnerState', () => {
     expect(s.jobs).toEqual([]);
   });
 
+  it('normalises the server runner approval queue, dropping malformed rows', async () => {
+    stubWindow();
+    stubFetch({
+      ok: true,
+      runner: {
+        jobs: [],
+        triggers: [],
+        cronJobs: [],
+        approvals: [
+          {
+            id: 'appr-1',
+            jobId: 'job-push-path-verify',
+            jobName: 'Push-path verification',
+            stage: 'upgrade',
+            reason: 'Stage "upgrade" needs a decision.',
+            requestedAt: 1795687200000,
+            status: 'pending',
+            decidedAt: null,
+            consumedAt: null,
+          },
+          {
+            id: 'appr-2',
+            jobId: 'job-x',
+            jobName: 'X',
+            stage: 'release',
+            reason: '',
+            requestedAt: 1795687000000,
+            status: 'approved',
+            decidedAt: 1795687100000,
+            consumedAt: null,
+            decidedBy: 'reviewer',
+          },
+          { id: 'appr-bad', jobName: 'No status', stage: 'upgrade' },
+          'not an object',
+        ],
+        agents: [],
+        channelMessages: [],
+      },
+    });
+    const s = await fetchRunnerState();
+    expect(s.approvals).toHaveLength(2);
+    expect(s.approvals[0].id).toBe('appr-1');
+    expect(s.approvals[0].status).toBe('pending');
+    expect(s.approvals[0].jobName).toBe('Push-path verification');
+    expect(s.approvals[1].status).toBe('approved');
+    expect(s.approvals[1].decidedBy).toBe('reviewer');
+  });
+
   it('tolerates a payload with no runner key at all', async () => {
     stubWindow();
     stubFetch({ ok: true });

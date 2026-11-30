@@ -42,6 +42,16 @@ The work was real; the screen was a photograph of a demo.
   (dist + serve_teamz.py + teamz-ui.service), then verify live in a
   real browser: no "runner not reached" banner, 107 agents, 163 jobs,
   19 approvals, today's real usage.
+- **Follow-up the browser check caught (same morning)**: the
+  Approvals queue still read "Nothing waiting" while the runner held
+  19 — the queue only ever read this tab's localStorage approvals,
+  never the server's. `runnerState.ts` now normalises the server's
+  approval records to `ApprovalRequest`s, and `JobsPanel` merges the
+  runner's pending requests into the queue, read-only and marked
+  "(server runner)" — they are decided by the Reviewer, not from this
+  tab, and there is no public write path to the runner. The waiting
+  count is local + server. Tests 798 passed (one new approvals
+  normalisation case).
 
 ## 2026-11-29 — Truth-check: agents prove "done" to mem20, not to themselves
 

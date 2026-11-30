@@ -19,6 +19,8 @@
  */
 
 import type { CronJob } from '../lib/scheduler';
+import type { ApprovalRequest, ApprovalStatus } from '../lib/governance';
+import type { JobStage } from '../lib/jobs';
 
 export interface RunnerJobSummary {
   id: string;
@@ -73,7 +75,8 @@ export interface RunnerStateSummary {
   jobs: RunnerJobSummary[];
   triggers: unknown[];
   cronJobs: CronJob[];
-  approvals: unknown[];
+  /** The server runner's approval queue, normalised to ApprovalRequests. */
+  approvals: ApprovalRequest[];
   agents: RunnerAgentSummary[];
   channelMessages: RunnerChannelMessage[];
   fetchedAt: number;
@@ -172,6 +175,44 @@ function normalizeChannelMessage(raw: unknown): RunnerChannelMessage | null {
   };
 }
 
+const APPROVAL_STATUSES: readonly ApprovalStatus[] = ['pending', 'approved', 'denied'];
+
+/**
+ * The server's approval records carry the same fields as the UI's
+ * ApprovalRequest. Normalise defensively: anything without a string
+ * id/job/stage or a known status is dropped rather than rendered
+ * half-formed. A missing requestedAt must never hide a waiting
+ * approval, so it defaults to 0 (sorts first).
+ */
+function normalizeApproval(raw: unknown): ApprovalRequest | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.id !== 'string' ||
+    typeof r.jobId !== 'string' ||
+    typeof r.jobName !== 'string' ||
+    typeof r.stage !== 'string' ||
+    typeof r.status !== 'string' ||
+    !(APPROVAL_STATUSES as readonly string[]).includes(r.status)
+  ) {
+    return null;
+  }
+  const numOrNull = (v: unknown): number | null => (typeof v === 'number' ? v : null);
+  return {
+    id: r.id,
+    jobId: r.jobId,
+    jobName: r.jobName,
+    stage: r.stage as JobStage,
+    reason: typeof r.reason === 'string' ? r.reason : '',
+    requestedAt: typeof r.requestedAt === 'number' ? r.requestedAt : 0,
+    status: r.status as ApprovalStatus,
+    decidedAt: numOrNull(r.decidedAt),
+    consumedAt: numOrNull(r.consumedAt),
+    ...(r.decidedBy === 'reviewer' ? { decidedBy: 'reviewer' as const } : {}),
+    ...(typeof r.expiredAt === 'number' ? { expiredAt: r.expiredAt } : {}),
+  };
+}
+
 export async function fetchRunnerState(): Promise<RunnerStateSummary> {
   const data =
     (await fetchJson(runnerStateUrl())) ?? (await fetchJson(runnerStateDirectUrl()));
@@ -192,7 +233,11 @@ export async function fetchRunnerState(): Promise<RunnerStateSummary> {
           .map(normalizeCronJob)
           .filter((j): j is CronJob => j !== null)
       : [],
-    approvals: Array.isArray(r.approvals) ? r.approvals : [],
+    approvals: Array.isArray(r.approvals)
+      ? r.approvals
+          .map(normalizeApproval)
+          .filter((a): a is ApprovalRequest => a !== null)
+      : [],
     agents: Array.isArray(r.agents) ? (r.agents as RunnerAgentSummary[]) : [],
     channelMessages: Array.isArray(r.channelMessages)
       ? r.channelMessages

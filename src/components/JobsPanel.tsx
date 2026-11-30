@@ -117,6 +117,20 @@ export function JobsPanel({
     () => autonomy.approvals.filter((a) => a.status !== 'pending').slice(-5).reverse(),
     [autonomy.approvals],
   );
+  // Server runner approvals: the 24/7 runner's queue lives in its own
+  // state, not this tab's localStorage, so the queue above stayed empty
+  // while requests waited on the server (19 on Nov 30, 2026). Merge the
+  // runner's pending requests in, read-only — they are decided by the
+  // Reviewer, not from this tab, and there is no public write path to
+  // the runner. A request this tab already knows keeps its local
+  // buttons; the server copy is dropped.
+  const runnerPending = useMemo(() => {
+    const localIds = new Set(autonomy.approvals.map((a) => a.id));
+    return (runnerState?.approvals ?? [])
+      .filter((a) => a.status === 'pending' && !a.expiredAt && !localIds.has(a.id))
+      .sort((a, b) => a.requestedAt - b.requestedAt);
+  }, [autonomy.approvals, runnerState]);
+  const waitingCount = pending.length + runnerPending.length;
 
   const agentName = (id: string) => agents.find((a) => a.id === id)?.name ?? id;
   const channelName = (id: string) => conversations.find((c) => c.id === id)?.name ?? id;
@@ -345,8 +359,8 @@ export function JobsPanel({
       </div>
 
       <div className="info-block" style={{ marginBottom: 16 }}>
-        <h3>Approvals — Jesse decides {pending.length > 0 && `(${pending.length} waiting)`}</h3>
-        {pending.length === 0 && <p className="muted">Nothing waiting. Release, advertise, sell — and anything that spends money or publishes publicly — will appear here before it can run.</p>}
+        <h3>Approvals — Jesse decides {waitingCount > 0 && `(${waitingCount} waiting)`}</h3>
+        {waitingCount === 0 && <p className="muted">Nothing waiting. Release, advertise, sell — and anything that spends money or publishes publicly — will appear here before it can run.</p>}
         {pending.map((req) => (
           <div key={req.id} style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border, #242f40)' }}>
             <p>
@@ -362,6 +376,19 @@ export function JobsPanel({
                 Deny
               </button>
             </div>
+          </div>
+        ))}
+        {runnerPending.map((req) => (
+          <div key={req.id} style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border, #242f40)' }}>
+            <p>
+              <strong>{req.jobName}</strong> — stage <strong>{req.stage}</strong>{' '}
+              <span className="muted">(server runner)</span>
+            </p>
+            <p className="muted">{req.reason}</p>
+            <p className="muted">
+              Requested {formatRelative(req.requestedAt)} · waiting on the server runner — the Reviewer
+              decides these, not this tab.
+            </p>
           </div>
         ))}
         {decided.length > 0 && (
