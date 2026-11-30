@@ -470,3 +470,90 @@ describe('memory-method diversity (teamz #33)', () => {
     expect(calls[0].arguments.tags).toBe('teamz,usage');
   });
 });
+
+describe('truth-check (verify with mem20)', () => {
+  it('verifyStoredContent matches the stored fact in a recall, whitespace-insensitive', () => {
+    expect(
+      endpoint.verifyStoredContent(
+        "[2026-11-29T06:42:03] namespace_mem20agentz:teamz-team (pri=normal) [AGENT-GENERATED]\n   Fixed the shop checkout; verified live.",
+        'Fixed the shop checkout; verified live.',
+      ),
+    ).toBe(true);
+    expect(endpoint.verifyStoredContent('Something unrelated entirely.', 'Fixed the shop checkout; verified live.')).toBe(false);
+    expect(endpoint.verifyStoredContent('', 'Fixed the shop checkout; verified live.')).toBe(false);
+    // A fingerprint too short to be distinctive proves nothing.
+    expect(endpoint.verifyStoredContent('Did it.', 'Did it.')).toBe(false);
+    // Line breaks in the recall do not hide the fact.
+    expect(
+      endpoint.verifyStoredContent('Fixed the shop\ncheckout; verified live.', 'Fixed the shop checkout; verified live.'),
+    ).toBe(true);
+  });
+
+  it('store returns verified=true when the team-namespace read-back contains the stored fact', async () => {
+    writeConfig({
+      teamRecall:
+        "[2026-11-29T06:42:03] namespace_mem20agentz:teamz-team (pri=normal) [AGENT-GENERATED]\n   Fixed the shop checkout; verified live.",
+    });
+    const result = await endpoint.storeTeamMemory(
+      { id: 'agent-x', name: 'X' },
+      { summary: 'Fixed the shop checkout; verified live.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    expect(result).toEqual({ stored: 2, verified: true });
+  });
+
+  it('store returns verified=false when the read-back does not contain the stored fact', async () => {
+    writeConfig({ teamRecall: 'Something unrelated entirely.' });
+    const result = await endpoint.storeTeamMemory(
+      { id: 'agent-x', name: 'X' },
+      { summary: 'Fixed the shop checkout; verified live.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    expect(result).toEqual({ stored: 2, verified: false });
+  });
+
+  it('store verifies against the shared team namespace with a keyword from the stored content', async () => {
+    writeConfig({ teamRecall: 'Fixed the shop checkout; verified live.' });
+    await endpoint.storeTeamMemory(
+      { id: 'agent-x', name: 'X' },
+      { summary: 'Fixed the shop checkout; verified live.', needsSelfModel: false, missingNamespaces: [] },
+    );
+    // First invocation is the store batch; the second is the
+    // verification read-back — one recall, team namespace, keyword.
+    expect(invocations()).toHaveLength(2);
+    const verifyCalls = JSON.parse(invocations()[1].stdin).calls;
+    expect(verifyCalls).toEqual([
+      {
+        tool: 'memory_shared_recall',
+        arguments: { namespace: 'mem20agentz:teamz-team', query: 'fixed', actor: 'agent-x', k: 5 },
+      },
+    ]);
+  });
+
+  it('store returns null and calls nothing when there is nothing to verify', async () => {
+    writeConfig({});
+    const empty = await endpoint.storeTeamMemory({ id: 'agent-x', name: 'X' }, { summary: '   ', needsSelfModel: false });
+    expect(empty).toBeNull();
+    const failed = await endpoint.storeTeamMemory(
+      { id: 'agent-x', name: 'X' },
+      { summary: "I couldn't do it.", needsSelfModel: false },
+    );
+    expect(failed).toBeNull();
+    expect(invocations()).toHaveLength(0);
+  });
+
+  it('usage carries mem20_verified when passed, and omits it when not passed', async () => {
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-x', name: 'X' },
+      { iterations: 3, tools: 'wikipedia', tokensIn: 100, tokensOut: 50, ms: 1234, outcome: 'ok', missingNamespaces: [], mem20Verified: 'true' },
+    );
+    let calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[0].arguments.content).toContain('outcome=ok mem20_verified=true');
+    writeConfig({});
+    await endpoint.storeTeamUsage(
+      { id: 'agent-x', name: 'X' },
+      { iterations: 3, tools: 'wikipedia', tokensIn: 100, tokensOut: 50, ms: 1234, outcome: 'ok', missingNamespaces: [] },
+    );
+    calls = JSON.parse(invocations()[0].stdin).calls;
+    expect(calls[0].arguments.content).not.toContain('mem20_verified');
+  });
+});

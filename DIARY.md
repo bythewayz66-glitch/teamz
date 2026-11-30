@@ -3,6 +3,58 @@
 A running record of what changed in this repo and why. Newest first.
 Dates are in Jesse's time (MST).
 
+## 2026-11-29 — Truth-check: agents prove "done" to mem20, not to themselves
+
+Jesse's ask (Nov 29, evening MST — "Yes, add it for all agents"):
+mem20's founding rule is that every rule in it exists to fight lying
+and fake coding, and honesty is worth more than any other currency —
+but nothing in the dispatch loop asked mem20 whether an agent's
+"done" was true. The team brain loaded memories with their epistemic
+labels, yet no step forced an agent to check the label before
+reporting done. The fix is the checkable mechanism, not a lecture:
+mem20 itself.
+
+- **The prompt block** (`scripts/agent-endpoint/agent.mjs`,
+  `buildToolSystemPrompt`, same one-place-every-agent mechanism as
+  teamz #25): `## Verify with mem20`, unconditional for every agent.
+  Before reporting work done, the agent records the outcome in mem20
+  with the evidence it saw and an `epistemic_status` that matches the
+  evidence — `'observed'` only for something it actually saw succeed,
+  `'agent_generated'` for its own work, never `'observed'` for a
+  guess — then reads it back with a recall. Only claim what the
+  evidence supports: a missing read-back, or nothing but its own
+  say-so, is reported as unverified, never "done". Four operational
+  blocks together measure 1788 chars (bound raised 1200 → 2000).
+- **The runner-side check** (same file): `storeTeamMemory` now
+  returns `{ stored, verified }` — after the store batch it recalls
+  the just-written fact back from the shared team namespace (written
+  for every agent regardless of memory method, so one recall covers
+  all seven) and checks the first 80 chars of the stored content
+  appear (`verifyStoredContent`, whitespace-normalised). The `/chat`
+  write-back stores the episodic record FIRST, then the usage line
+  carries `mem20_verified=true|false|unknown` (`unknown` when no
+  episodic record was stored — a bare chat reply, a failed run, a
+  failed dispatch), so the next dispatch, the Reviewer, or anyone
+  recalling the usage line can see whether the run's outcome is
+  actually on record. Still fire-and-forget: the reply is never
+  delayed by the write-back, and a failed write-back never breaks it.
+  The old usage-line format is unchanged for callers that do not pass
+  the flag.
+- **What this does NOT do**: the verification proves the *record*
+  landed in mem20, not that the work itself is true — a stored claim
+  is only as honest as the evidence and label the agent gave it. The
+  flag is not on the `StageRun` in runner state (visible in
+  `/runner-state`): that needs a dispatch-contract change
+  (`dispatchPromptToAgent` returns only the reply string), flagged for
+  Jesse to confirm as a follow-up.
+- **Tests**: 6 new truth-check tests in `src/lib/teamBrain.test.ts`
+  (fingerprint matching, verified true/false, the verification recall
+  shape, null on nothing-to-store, the usage-line flag) plus the
+  prompt-block assertions in `src/lib/agentEndpoint.test.ts`. Full
+  suite: 45 files, 793 tests, all passing; `tsc --noEmit` clean.
+  Branch `feat/verify-with-mem20`, PR to follow. NOT deployed — the
+  redeploy stays with the Reviewer.
+
 ## 2026-11-26 — Governed push path: agents' changes land in mem20
 
 Jesse's ask (Nov 26, afternoon MST — "Yes please do absolutely"):

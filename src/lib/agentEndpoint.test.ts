@@ -913,7 +913,7 @@ describe('operational prompt blocks (teamz #25)', () => {
     permissions: ['wikipedia', 'toolchest_call'],
   };
 
-  it('a builder-tier agent gets the blocker, memory, and shell blocks', () => {
+  it('a builder-tier agent gets the blocker, memory, truth-check, and shell blocks', () => {
     const prompt = endpoint.buildToolSystemPrompt(builderAgent, 25);
     expect(prompt).toContain('## When you are blocked');
     expect(prompt).toContain('Never retry the same failing call more than once');
@@ -921,15 +921,23 @@ describe('operational prompt blocks (teamz #25)', () => {
     expect(prompt).toContain('## Memory');
     expect(prompt).toContain('toolchest_search, query "memory"');
     expect(prompt).toContain('Never present a guess as a memory');
+    expect(prompt).toContain('## Verify with mem20');
+    expect(prompt).toContain('prove it to mem20 — not to yourself');
+    expect(prompt).toContain("'observed' only for something you actually saw succeed");
+    expect(prompt).toContain('read it back with a recall');
+    expect(prompt).toContain('say the work is unverified — never "done"');
     expect(prompt).toContain('## Shell');
     expect(prompt).toContain('30s per command');
     expect(prompt).toContain('gh is authenticated as the teamz user');
   });
 
-  it('an agent without shell permission gets the blocker and memory blocks but no shell block', () => {
+  it('an agent without shell permission gets the blocker, memory, and truth-check blocks but no shell block', () => {
     const prompt = endpoint.buildToolSystemPrompt(standardAgent, 25);
     expect(prompt).toContain('## When you are blocked');
     expect(prompt).toContain('## Memory');
+    // The truth-check is unconditional: every agent reports work, so
+    // every agent gets it — it is not gated on shell or any permission.
+    expect(prompt).toContain('## Verify with mem20');
     expect(prompt).not.toContain('## Shell');
   });
 
@@ -938,13 +946,13 @@ describe('operational prompt blocks (teamz #25)', () => {
     expect(prompt).toContain('## Shell');
   });
 
-  it('the three blocks stay tight — under 1200 chars together', () => {
+  it('the four blocks stay tight — under 2000 chars together', () => {
     const withBlocks = endpoint.buildToolSystemPrompt(builderAgent, 25);
     // The same agent, measured against the prompt shape before #25, is
     // not available; bound the blocks directly by their marker text.
     const start = withBlocks.indexOf('## When you are blocked');
     const blocks = withBlocks.slice(start);
-    expect(blocks.length).toBeLessThan(1200);
+    expect(blocks.length).toBeLessThan(2000);
   });
 });
 

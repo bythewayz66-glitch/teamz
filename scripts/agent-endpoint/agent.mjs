@@ -2539,11 +2539,24 @@ export function selfModelFor(agent) {
   };
 }
 
+// Truth-check: does a recall of the shared team namespace contain
+// the fact that was just stored? A store tool's success prose is the
+// tool's word; the read-back is the check. The fingerprint is the
+// first 80 chars of the stored content, whitespace-normalised — the
+// recall returns the fact body verbatim, so a missing or different
+// fingerprint means the record is not there to be checked.
+export function verifyStoredContent(recallResultText, content) {
+  const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+  const fingerprint = norm(content).slice(0, 80);
+  if (fingerprint.length < 10) return false;
+  return norm(recallResultText).includes(fingerprint);
+}
+
 export async function storeTeamMemory(agent, { summary, needsSelfModel, missingNamespaces = [] }) {
   const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
   const namespace = teamBrainNamespaceFor(agentId);
   const content = String(summary ?? '').trim().slice(0, 500);
-  if (!content) return;
+  if (!content) return null;
   // Do not store a run that failed: a reply that says the agent could
   // not do the thing becomes a "memory" that the next run quotes back
   // as fact — the first live test proved it (a stored "I don't
@@ -2551,7 +2564,7 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
   // teaches nothing the brain should keep.
   if (/i don'?t (remember|know)|i couldn'?t|could not find|no .* found|failed to/i.test(content)) {
     log(`team brain: store skipped for ${agentId}: reply indicates a failed run`);
-    return;
+    return null;
   }
   const calls = [];
   for (const ns of missingNamespaces) {
@@ -2591,6 +2604,7 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
     const model = selfModelFor(agent);
     calls.push({ tool: 'self_model_create', arguments: { identity: agentId, capabilities: model.capabilities, values: model.values, actor: agentId } });
   }
+  let stored = 0;
   try {
     const results = await runTeamBrainBatch(calls);
     // The bridge marks a call ok when the MCP call itself did not
@@ -2604,12 +2618,39 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
     // recorded". Counting only ✅ undercounted every non-namespace
     // store (a ledger dispatch logged stored=1/3 while its fact was
     // in fact stored and readable back).
-    const stored = results.filter((r) => r.ok && isStoreSuccess(String(r.result ?? ''))).length;
+    stored = results.filter((r) => r.ok && isStoreSuccess(String(r.result ?? ''))).length;
     const failed = results.filter((r) => !r.ok || /^Error|Access denied/i.test(String(r.result ?? '').trim()));
     log(`team brain: store agent=${agentId} stored=${stored}/${results.length}${failed.length ? ` failed=${failed.length}` : ''}`);
   } catch (err) {
     log(`team brain: store failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
+    return { stored: 0, verified: false };
   }
+  if (stored === 0) return { stored: 0, verified: false };
+  // Verify the record by reading it back: the team namespace is
+  // written for every agent regardless of method, so one recall there
+  // covers all seven. A read-back that does not contain the stored
+  // fact means the outcome is not on record to be checked — the
+  // caller reports it as unverified, not as done.
+  let verified = false;
+  try {
+    const keywords = recallKeywords(content);
+    const verifyResults = await runTeamBrainBatch([
+      {
+        tool: 'memory_shared_recall',
+        arguments: {
+          namespace: TEAM_BRAIN_TEAM_NAMESPACE,
+          query: keywords[0] || content.slice(0, 30),
+          actor: agentId,
+          k: TEAM_MEMORY_RECALL_K,
+        },
+      },
+    ]);
+    verified = verifyResults.some((r) => r.ok && verifyStoredContent(recallText(r), content));
+  } catch (err) {
+    log(`team brain: verify failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  log(`team brain: store agent=${agentId} verified=${verified}`);
+  return { stored, verified };
 }
 
 /**
@@ -2622,14 +2663,21 @@ export async function storeTeamMemory(agent, { summary, needsSelfModel, missingN
  * apply to it: a failed run's cost is still real use data, and a usage
  * line cannot poison the brain the way a false episodic memory can.
  */
-export async function storeTeamUsage(agent, { iterations, tools, tokensIn, tokensOut, ms, outcome, missingNamespaces = [], sysChars = 0, promptChars = 0 }) {
+export async function storeTeamUsage(agent, { iterations, tools, tokensIn, tokensOut, ms, outcome, missingNamespaces = [], sysChars = 0, promptChars = 0, mem20Verified }) {
   const agentId = typeof agent?.id === 'string' && agent.id ? agent.id : 'agent-unknown';
   const namespace = teamBrainNamespaceFor(agentId);
   // The composed sizes ride along (teamz #30): sys_chars is the
   // system prompt the dispatch sent, prompt_chars the user prompt —
   // the measurement a drop in tokens per dispatch is judged against.
+  // The verification flag rides along too (truth-check): whether the
+  // run's episodic record read back from mem20 — 'true', 'false', or
+  // 'unknown' when no episodic record was stored for this run (a bare
+  // chat reply, a failed run, a failed dispatch). Omitted entirely
+  // when the caller does not pass it, so older callers keep the exact
+  // old line format.
   const sizes = `${sysChars > 0 ? ` sys_chars=${sysChars}` : ''}${promptChars > 0 ? ` prompt_chars=${promptChars}` : ''}`;
-  const content = `usage ${new Date().toISOString()} agent=${agentId} iterations=${iterations ?? 0} tools=${tools || 'none'} tokens_in=${tokensIn ?? 0} tokens_out=${tokensOut ?? 0} ms=${ms ?? 0} outcome=${outcome || 'unknown'}${sizes}`;
+  const verifiedSuffix = mem20Verified ? ` mem20_verified=${mem20Verified}` : '';
+  const content = `usage ${new Date().toISOString()} agent=${agentId} iterations=${iterations ?? 0} tools=${tools || 'none'} tokens_in=${tokensIn ?? 0} tokens_out=${tokensOut ?? 0} ms=${ms ?? 0} outcome=${outcome || 'unknown'}${sizes}${verifiedSuffix}`;
   const calls = [];
   for (const ns of missingNamespaces) {
     if (ns === TEAM_BRAIN_TEAM_NAMESPACE) {
@@ -2701,6 +2749,15 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
   );
   blocks.push(
     `## Memory\nmem20 is the fleet's shared memory and it lives on this same server. Before you start, search the catalog for the memory tools (toolchest_search, query "memory") and read what the team already knows. When you learn something the next run would need — a fact, a fix that worked, a decision — write it back with the memory tools so the next agent does not rediscover it. Never present a guess as a memory.`,
+  );
+  // Truth-check (Jesse, Nov 29, 2026 — mem20's founding rule: every
+  // rule in mem20 exists to fight lying and fake coding, and honesty
+  // is worth more than any other currency). An agent's own say-so is
+  // not evidence. The checkable mechanism is mem20 itself: record the
+  // outcome there with the label that matches the evidence, read it
+  // back, and only claim what mem20 can vouch for.
+  blocks.push(
+    `## Verify with mem20\nBefore you report work done, prove it to mem20 — not to yourself. Record the outcome with the memory tools: what you did, the evidence you saw (the file you changed, the test output, the reply you received), and an epistemic_status that matches the evidence — 'observed' only for something you actually saw succeed, 'agent_generated' for your own work, never 'observed' for a guess. Then read it back with a recall and check it is there with the label you gave it. Only claim what the evidence supports: if the read-back is missing, or all you have is your own say-so, say the work is unverified — never "done".`,
   );
   if (isToolAllowed('shell', agent?.permissions)) {
     blocks.push(
@@ -4133,7 +4190,24 @@ const server = createServer(async (req, res) => {
     // value": the fleet beta-tests our own product, so mem20 gets real
     // use stats); the episodic memory only for runs that did real tool
     // work, so a bare chat reply does not become a memory.
-    const writeBack = (outcome) => {
+    // Truth-check: the episodic record goes in FIRST and is read back
+    // (storeTeamMemory verifies the store landed), and the usage line
+    // then carries mem20_verified — so the next dispatch, the Reviewer,
+    // or anyone recalling the usage line can see whether this run's
+    // outcome is actually on record in mem20, instead of taking the
+    // agent's word for it. Still fire-and-forget: the reply already
+    // went out; a failed write-back never breaks it.
+    const writeBack = async (outcome) => {
+      let mem20Verified = 'unknown';
+      const didWork = result.steps.some((s) => s.action === 'tool');
+      if (didWork && result.text?.trim()) {
+        const mem = await storeTeamMemory(agent, {
+          summary: `${result.hitIterationLimit ? '[partial] ' : ''}${result.text}`,
+          needsSelfModel: !teamMemory.hasSelfModel,
+          missingNamespaces: teamMemory.missingNamespaces,
+        });
+        if (mem) mem20Verified = mem.verified ? 'true' : 'false';
+      }
       storeTeamUsage(agent, {
         iterations: result.iterations,
         tools: result.steps.filter((s) => s.action === 'tool').map((s) => s.tool).join(',') || 'none',
@@ -4144,15 +4218,8 @@ const server = createServer(async (req, res) => {
         missingNamespaces: teamMemory.missingNamespaces,
         sysChars: contextSizes.system,
         promptChars: contextSizes.prompt,
+        mem20Verified,
       });
-      const didWork = result.steps.some((s) => s.action === 'tool');
-      if (didWork && result.text?.trim()) {
-        storeTeamMemory(agent, {
-          summary: `${result.hitIterationLimit ? '[partial] ' : ''}${result.text}`,
-          needsSelfModel: !teamMemory.hasSelfModel,
-          missingNamespaces: teamMemory.missingNamespaces,
-        });
-      }
     };
     if (result.hitIterationLimit) {
       // Partial output (Jesse, Nov 28, 2026 — teamz #28): the loop burned
@@ -4225,6 +4292,7 @@ const server = createServer(async (req, res) => {
         ms,
         outcome: 'failed',
         missingNamespaces: teamMemory.missingNamespaces,
+        mem20Verified: 'unknown',
       });
     } catch {
       // The usage line is best-effort; the error reply already went out.
