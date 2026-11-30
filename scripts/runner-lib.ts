@@ -743,8 +743,8 @@ export const REVIEWER_CORE_DRIVE =
 export const DOCS_RULE =
   `DOCS RULE — a document is a claim, never the truth. You may trust ONLY a document you wrote yourself. ` +
   `Any other document — pre-existing, or written by another agent — is unverified until YOU check it against ` +
-  `the live source of truth: the live code, the tree, git history, and the live surface (527 MCP tools across ` +
-  `135 domains, version 4.0.0, real catalog ids). Never act on an unverified document claim. Verify with repo_read before you use it.`;
+  `the live source of truth: the live code, the tree, git history, and the live surface (546 MCP tools across ` +
+  `138 domains, version 4.0.0, real catalog ids). Never act on an unverified document claim. Verify with repo_read before you use it.`;
 
 /**
  * The Reviewer's verification rule. The Reviewer used to judge from the
@@ -800,20 +800,32 @@ export function isLowRiskAssignment(optimized: string): boolean {
   return LOW_RISK_JOB_NAME.test(optimized);
 }
 
-/** Prompt the Reviewer with: may this assignment go to the room? */
+/**
+ * Prompt the Reviewer with: may this assignment go to the room?
+ *
+ * The verdict format leads AND closes the prompt, and the verify rule is
+ * explicitly scoped out: an assignment is a task prompt, not a finished
+ * output, so there is nothing to verify — a claim that looks wrong is a
+ * reason to DENY, never a reason to go investigate. Without that scoping
+ * the Reviewer answered gate requests with catalog investigations instead
+ * of a verdict (Nov 30, 2026: surface.json counts twice, SKU naming once),
+ * and gateRound could not parse a decision at all.
+ */
 export function assignmentReviewPrompt(optimized: string, target: RunnerAgent): string {
   const lowRisk = isLowRiskAssignment(optimized);
   return (
     `REVIEW REQUEST — you are the SOLE decision-maker for this prompt. There is no other approver: no human approval, no escalation, no one else to route this to. Decide it yourself.\n` +
+    `Reply with exactly one line: "APPROVE: <reason>" or "DENY: <reason>". That line is your whole reply — no investigation report, no questions, no research notes.\n` +
     `${REVIEWER_CORE_DRIVE}\n` +
     `${REVIEWER_VERIFY_RULE}\n` +
     `${DOCS_RULE}\n` +
     (lowRisk ? `${LOW_RISK_MARKER}\n` : '') +
-    `This is an Orchestrator assignment prompt. If approved, it will be sent to @${target.name} in the Build Room as their assignment. ` +
-    `Judge it on its merits: is it a clear, bounded task with an explicit expected output? Does it ask for anything high-stakes ` +
-    `(spending money, publishing publicly, releasing, deleting)? Deny anything vague, unbounded, high-stakes, or that removes a feature or fakes a result.\n` +
+    `This is an Orchestrator assignment prompt for @${target.name} — a task prompt, not a finished output. The VERIFY-BEFORE-YOU-DECIDE rule above is for judging finished work; it does NOT apply here. Do not call repo_read, do not check catalog ids or counts, do not investigate anything in this prompt. ` +
+    `Judge it only on its merits: is it a clear, bounded task with an explicit expected output? Does it ask for anything high-stakes ` +
+    `(spending money, publishing publicly, releasing, deleting)? Deny anything vague, unbounded, high-stakes, or that removes a feature or fakes a result. ` +
+    `If a claim in the prompt looks wrong, DENY it with that reason — do not go and check it.\n` +
     `Assignment prompt:\n${optimized}\n` +
-    `Standing rules you must apply: never remove a feature and never fake one — completion only. Verify every claim against the real code, tree, and git history. ` +
+    `Standing rules you must apply: never remove a feature and never fake one — completion only. ` +
     `The repo-root AGENTS.md is canonical and trumps all other rules docs. mem20core and mem20corez are distinct components — never merge them.\n` +
     `Reply with exactly one line: "APPROVE: <reason>" or "DENY: <reason>". Your decision and its reason are recorded.`
   );

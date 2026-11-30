@@ -2010,6 +2010,14 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(review).toContain('VERIFY BEFORE YOU DECIDE');
     expect(review).toContain('DOCS RULE');
     expect(review).toContain('LOW-RISK FAST PATH');
+    // The verdict format leads the prompt, and the verify rule is scoped
+    // out for assignment reviews (a task prompt is not a finished output):
+    // the Reviewer must decide, never go investigate the prompt's claims.
+    expect(review).toContain('That line is your whole reply');
+    expect(review).toContain('does NOT apply here');
+    expect(review).toContain('Do not call repo_read');
+    expect(review).toContain('DENY it with that reason');
+    expect(review).not.toContain('Verify every claim against the real code');
 
     const highStakesReview = assignmentReviewPrompt('Spend $100 on ads and publish the announcement.', target);
     expect(highStakesReview).not.toContain('LOW-RISK FAST PATH');
