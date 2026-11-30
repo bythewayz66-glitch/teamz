@@ -8,9 +8,13 @@
  * automations". The teamz-agent service (port 8897) exposes that state
  * read-only at GET /runner-state; this module fetches it.
  *
- * The endpoint lives on the same host as the UI, one port over
- * (8897 vs 8895), so the URL is derived from window.location.hostname.
- * The service sends CORS headers for the cross-port fetch. No writes:
+ * The fetch goes through the UI server's same-origin proxy
+ * (/teamz/api/runner-state -> 127.0.0.1:8897/runner-state), because a
+ * browser on the public internet cannot reach the runner's port
+ * directly — the tunnel only carries the UI itself, so the old
+ * https://<host>:8897 fetch failed on every poll and the UI fell back
+ * to its 36-agent demo seed. The direct :8897 URL is kept only as a
+ * fallback for local dev, where the UI server has no proxy. No writes:
  * the panel shows the runner's jobs, it never changes them.
  */
 
@@ -75,10 +79,37 @@ export interface RunnerStateSummary {
   fetchedAt: number;
 }
 
+/** Same-origin proxy on the UI server (deploy/serve_teamz.py). */
 export function runnerStateUrl(): string {
+  const origin = window.location.origin;
+  if (typeof origin === 'string' && origin !== '' && origin !== 'null') {
+    return `${origin}/teamz/api/runner-state`;
+  }
+  return runnerStateDirectUrl();
+}
+
+/** Direct runner URL, for local dev where the UI server has no proxy. */
+export function runnerStateDirectUrl(): string {
   const host = window.location.hostname || '127.0.0.1';
   const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
   return `${proto}//${host}:8897/runner-state`;
+}
+
+/**
+ * Fetch one URL as JSON. Null on any failure — non-OK status, a
+ * non-JSON body (the dev server answers unknown paths with the SPA
+ * HTML), or a network error — so the caller can try the next URL.
+ */
+async function fetchJson(url: string): Promise<unknown | null> {
+  try {
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) return null;
+    const type = res.headers.get('content-type') || '';
+    if (!type.includes('application/json')) return null;
+    return (await res.json()) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -142,13 +173,11 @@ function normalizeChannelMessage(raw: unknown): RunnerChannelMessage | null {
 }
 
 export async function fetchRunnerState(): Promise<RunnerStateSummary> {
-  const res = await fetch(runnerStateUrl(), {
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`runner-state answered HTTP ${res.status}`);
+  const data =
+    (await fetchJson(runnerStateUrl())) ?? (await fetchJson(runnerStateDirectUrl()));
+  if (data === null) {
+    throw new Error('runner-state unreachable');
   }
-  const data: unknown = await res.json();
   const runner =
     data !== null && typeof data === 'object'
       ? ((data as Record<string, unknown>).runner ?? {})

@@ -12,7 +12,11 @@ afterEach(() => {
 
 function stubWindow() {
   (globalThis as Record<string, unknown>).window = {
-    location: { hostname: '100.87.46.34', protocol: 'http:' },
+    location: {
+      hostname: '100.87.46.34',
+      protocol: 'http:',
+      origin: 'http://100.87.46.34',
+    },
   };
 }
 
@@ -23,17 +27,33 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const PROXY_URL = 'http://100.87.46.34/teamz/api/runner-state';
+const DIRECT_URL = 'http://100.87.46.34:8897/runner-state';
+
+/** Same response for every call; returns the URLs fetch was called with, in order. */
 function stubFetch(body: unknown, status = 200) {
+  const seen: string[] = [];
   globalThis.fetch = vi.fn(async (url: string | URL) => {
-    expect(String(url)).toBe('http://100.87.46.34:8897/runner-state');
+    seen.push(String(url));
     return jsonResponse(body, status);
   }) as unknown as typeof fetch;
+  return seen;
+}
+
+/** One response per call, in order; returns the URLs fetch was called with. */
+function stubFetchSequence(responses: Response[]) {
+  const seen: string[] = [];
+  globalThis.fetch = vi.fn(async (url: string | URL) => {
+    seen.push(String(url));
+    return responses[Math.min(seen.length - 1, responses.length - 1)];
+  }) as unknown as typeof fetch;
+  return seen;
 }
 
 describe('fetchRunnerState', () => {
   it('returns the server cron jobs typed as CronJobs, plus channel messages', async () => {
     stubWindow();
-    stubFetch({
+    const seen = stubFetch({
       ok: true,
       runner: {
         jobs: [{ id: 'job-nightly-repo-check', name: 'Nightly repo check' }],
@@ -81,6 +101,7 @@ describe('fetchRunnerState', () => {
     });
 
     const s = await fetchRunnerState();
+    expect(seen).toEqual([PROXY_URL]);
     expect(s.ok).toBe(true);
     expect(s.jobs).toHaveLength(1);
     expect(s.cronJobs).toHaveLength(2);
@@ -124,10 +145,26 @@ describe('fetchRunnerState', () => {
     expect(s.channelMessages[0].id).toBe('msg-good');
   });
 
-  it('throws when the endpoint is not ok', async () => {
+  it('throws when both the proxy and the direct endpoint are not ok', async () => {
     stubWindow();
-    stubFetch({ ok: false }, 502);
-    await expect(fetchRunnerState()).rejects.toThrow('HTTP 502');
+    const seen = stubFetch({ ok: false }, 502);
+    await expect(fetchRunnerState()).rejects.toThrow('runner-state unreachable');
+    expect(seen).toEqual([PROXY_URL, DIRECT_URL]);
+  });
+
+  it('falls back to the direct endpoint when the proxy answers non-JSON', async () => {
+    stubWindow();
+    const seen = stubFetchSequence([
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+      jsonResponse({ ok: true, runner: { jobs: [], triggers: [], cronJobs: [], approvals: [], agents: [], channelMessages: [] } }),
+    ]);
+    const s = await fetchRunnerState();
+    expect(seen).toEqual([PROXY_URL, DIRECT_URL]);
+    expect(s.ok).toBe(true);
+    expect(s.jobs).toEqual([]);
   });
 
   it('tolerates a payload with no runner key at all', async () => {

@@ -3,6 +3,46 @@
 A running record of what changed in this repo and why. Newest first.
 Dates are in Jesse's time (MST).
 
+## 2026-11-30 — The public UI finally shows the live runner (Jesse: "Do it, i want it to stay current with the runner always")
+
+Jesse's complaint was exact: "I havnt been seeing your changes." The
+QA pass that morning had found why — the page fetched the runner at
+`https://teamz.mem20.com:8897/runner-state`, a raw port the Cloudflare
+tunnel never exposes, so every poll failed and the UI fell back to its
+36-agent demo seed: 0 jobs, 0 tokens, Pollinations as the provider,
+while the real runner had 107 agents, 163 jobs and 626 calls that day.
+The work was real; the screen was a photograph of a demo.
+
+- **The proxy** (`deploy/serve_teamz.py`): the UI server now forwards
+  GET `/teamz/api/runner-state` and GET `/teamz/api/usage` to the
+  teamz-agent service on 127.0.0.1:8897, same-origin, so the browser
+  needs no port the tunnel doesn't carry. Only those two exact GET
+  paths are proxied; anything else under `/teamz/api/*` is a 404 and
+  POST to the read-only paths is a 405. `/chat` is deliberately never
+  proxied — it dispatches agents with shell, files and GitHub, and
+  this server is public, so exposing it would let anyone on the
+  internet drive Jesse's fleet. Direct agent chat from the public
+  page stays unavailable until there is auth for it; the dashboard,
+  jobs, approvals, Build Room feed and usage are what go live.
+- **The UI** (`src/api/runnerState.ts`, `src/api/usage.ts`): both fetch
+  the same-origin proxy first and fall back to the direct `:8897` URL
+  for local dev, where the UI server has no proxy. A non-JSON answer
+  (the dev server returns the SPA HTML for unknown paths) counts as a
+  miss and falls back too. The 60s poll in `useOperations` and the
+  60s sync in `useWorkspace` were already there — `mergeRunnerAgents`
+  brings the full 107-agent fleet into the roster and the Build Room
+  — they just could never reach the runner before. Nothing about the
+  polling changed; the pipe it drinks from did.
+- **Tests**: 797 passed (46 files), including a new `usage.test.ts`
+  and proxy-first + fallback cases for runner state. The proxy itself
+  was tested locally against a fake runner: both read routes return
+  the runner's JSON, GET `/teamz/api/chat` is 404, POST to the
+  read-only routes is 405, static serving untouched.
+- **Deploy**: `install-teamz-ui.sh` from `/tmp/teamz-ui-deploy/`
+  (dist + serve_teamz.py + teamz-ui.service), then verify live in a
+  real browser: no "runner not reached" banner, 107 agents, 163 jobs,
+  19 approvals, today's real usage.
+
 ## 2026-11-29 — Truth-check: agents prove "done" to mem20, not to themselves
 
 Jesse's ask (Nov 29, evening MST — "Yes, add it for all agents"):
