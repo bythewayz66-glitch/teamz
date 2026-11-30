@@ -2941,6 +2941,13 @@ const upstreamQueues = new Map();
 function providerGapMs(providerId) {
   if (providerId === 'pollinations') return MIN_GAP_MS;
   if (providerId === 'ovh') return 30_000; // OVH anonymous lane: 2 req/min per IP.
+  // DeepInfra (Jesse, Nov 30, 2026): slight throttle — the fleet was
+  // hitting 429 "Model busy, retry later" / engine_overloaded on
+  // DeepSeek-V4-Flash even with the 5s courtesy gap (agent log
+  // 2026-11-30 15:05Z and 15:14Z, SEO Specialist + Orchestrator runs
+  // killed). 10s halves the max rate (~12/min to ~6/min); most
+  // requests still go through, just spaced out.
+  if (providerId === 'deepinfra') return 10_000;
   return 5000; // Other providers: a small courtesy gap, not a limit we know.
 }
 
@@ -3687,64 +3694,83 @@ async function callPollinations(openAiMessages, deadline) {
 async function callGenericProvider(provider, openAiMessages, deadline) {
   const remaining = deadline - Date.now();
   if (remaining < 2000) throw new Error('no time left in dispatch budget');
-  const timeoutMs = Math.min(UPSTREAM_TIMEOUT_MS, remaining);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    upstreamStarts.set(provider.id, Date.now());
-    const headers = { 'Content-Type': 'application/json' };
-    if (provider.keyEnv) {
-      const key = (process.env[provider.keyEnv] ?? '').trim();
-      if (!key) throw new Error(`provider "${provider.id}" needs API key in env var "${provider.keyEnv}" — not set`);
-      headers.Authorization = `Bearer ${key}`;
-    }
-    const res = await fetch(provider.baseUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model: provider.model, messages: openAiMessages, tools: OPENAI_TOOLS, stream: false }),
-      signal: controller.signal,
-    });
-    const text = await res.text();
-    if (res.ok) {
-      let payload;
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        throw new Error(`${provider.id} returned non-JSON on success`);
-      }
-      const reply = extractReplyText(payload);
-      if (reply && isUpstreamErrorReply(reply)) {
-        // Same 200-with-error-content refusal as Pollinations: throw
-        // it as a 402 so the /chat handler records a rate-limit event
-        // instead of handing the error text back as an answer.
-        throw new Error(`${provider.id} 402: ${reply.slice(0, 240)}`);
-      }
-      if (reply) {
-        return {
-          text: reply,
-          usage: extractUsage(payload),
-          toolCalls: extractNativeToolCalls(payload),
-          content: typeof payload.choices[0].message.content === 'string' ? payload.choices[0].message.content : '',
-        };
-      }
-      throw new Error(`${provider.id} returned an empty reply`);
-    }
-    // Include the URL in the error: a 404 here usually means the registry's
-    // baseUrl is wrong (DeepInfra was registered as the API root
-    // https://api.deepinfra.com/v1 instead of .../v1/chat/completions,
-    // Nov 28, 2026 — every agent 404'd and the failure looked transient
-    // because direct tests used the right URL). Naming the URL makes that
-    // visible immediately instead of looking like a provider outage.
-    throw new Error(`${provider.id} ${res.status} at ${provider.baseUrl}: ${text.slice(0, 240)}`);
-  } catch (err) {
-    clearTimeout(timer);
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(`${provider.id} did not respond in the time left`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+  const headers = { 'Content-Type': 'application/json' };
+  if (provider.keyEnv) {
+    const key = (process.env[provider.keyEnv] ?? '').trim();
+    if (!key) throw new Error(`provider "${provider.id}" needs API key in env var "${provider.keyEnv}" — not set`);
+    headers.Authorization = `Bearer ${key}`;
   }
+  // DeepInfra 429 retry (Jesse, Nov 30, 2026): "Model busy, retry later"
+  // (engine_overloaded) is transient, but the first 429 kills the whole
+  // dispatch under kill-on-limit — so one retry after a short wait saves
+  // dispatches that would otherwise die. DeepInfra only, once only, and
+  // only when the dispatch deadline still has room for the wait plus a
+  // reply. Other providers keep the old throw-at-once behaviour.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const attemptRemaining = deadline - Date.now();
+    if (attemptRemaining < 2000) throw new Error('no time left in dispatch budget');
+    const timeoutMs = Math.min(UPSTREAM_TIMEOUT_MS, attemptRemaining);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      upstreamStarts.set(provider.id, Date.now());
+      const res = await fetch(provider.baseUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: provider.model, messages: openAiMessages, tools: OPENAI_TOOLS, stream: false }),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      if (res.ok) {
+        let payload;
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          throw new Error(`${provider.id} returned non-JSON on success`);
+        }
+        const reply = extractReplyText(payload);
+        if (reply && isUpstreamErrorReply(reply)) {
+          // Same 200-with-error-content refusal as Pollinations: throw
+          // it as a 402 so the /chat handler records a rate-limit event
+          // instead of handing the error text back as an answer.
+          throw new Error(`${provider.id} 402: ${reply.slice(0, 240)}`);
+        }
+        if (reply) {
+          return {
+            text: reply,
+            usage: extractUsage(payload),
+            toolCalls: extractNativeToolCalls(payload),
+            content: typeof payload.choices[0].message.content === 'string' ? payload.choices[0].message.content : '',
+          };
+        }
+        throw new Error(`${provider.id} returned an empty reply`);
+      }
+      if (res.status === 429 && provider.id === 'deepinfra' && attempt === 1) {
+        const header = Number(res.headers.get('retry-after'));
+        const waitMs = Number.isFinite(header) && header > 0 ? Math.min(header * 1000, 30_000) : 15_000;
+        if (Date.now() + waitMs + 10_000 < deadline) {
+          log(`deepinfra 429 (model busy), retrying once in ${Math.ceil(waitMs / 1000)}s`);
+          await sleep(waitMs);
+          continue;
+        }
+      }
+      // Include the URL in the error: a 404 here usually means the registry's
+      // baseUrl is wrong (DeepInfra was registered as the API root
+      // https://api.deepinfra.com/v1 instead of .../v1/chat/completions,
+      // Nov 28, 2026 — every agent 404'd and the failure looked transient
+      // because direct tests used the right URL). Naming the URL makes that
+      // visible immediately instead of looking like a provider outage.
+      throw new Error(`${provider.id} ${res.status} at ${provider.baseUrl}: ${text.slice(0, 240)}`);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(`${provider.id} did not respond in the time left`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(`${provider.id} did not respond in the time left`);
 }
 
 /**
