@@ -1193,8 +1193,13 @@ describe('context accounting (teamz #30)', () => {
 });
 
 describe('free-API prompt cap (Jesse, Nov 28, 2026 — Pollinations 413, fleet-wide)', () => {
-  const { truncateForFreeTier, FREE_PROMPT_CHAR_LIMIT, OPENAI_TOOLS } = endpoint;
-  const toolsChars = JSON.stringify(OPENAI_TOOLS).length;
+  const { truncateForFreeTier, FREE_PROMPT_CHAR_LIMIT, openaiToolsFor } = endpoint;
+  // A real dispatch declares only the tools the agent may call (Dec 1,
+  // 2026 — the full 113-declaration registry is ~31k chars and would
+  // blow the cap on its own, so the cap is measured against the
+  // filtered set, exactly as the dispatch does).
+  const tools = openaiToolsFor(['room_read', 'calculator', 'wikipedia', 'weather', 'repo_read', 'stage_patch']);
+  const toolsChars = JSON.stringify(tools).length;
   const totalChars = (msgs: unknown[]) =>
     JSON.stringify(msgs).length + toolsChars;
 
@@ -1210,7 +1215,7 @@ describe('free-API prompt cap (Jesse, Nov 28, 2026 — Pollinations 413, fleet-w
       { role: 'user', content: 'Assign the denied work now.' },
     ];
     expect(totalChars(msgs)).toBeGreaterThan(FREE_PROMPT_CHAR_LIMIT);
-    const fitted = truncateForFreeTier(msgs);
+    const fitted = truncateForFreeTier(msgs, tools);
     expect(totalChars(fitted)).toBeLessThanOrEqual(FREE_PROMPT_CHAR_LIMIT);
     // System prompt and the latest message survive.
     expect(fitted[0]).toEqual(msgs[0]);
@@ -1224,7 +1229,20 @@ describe('free-API prompt cap (Jesse, Nov 28, 2026 — Pollinations 413, fleet-w
       { role: 'system', content: 'You are a helper.' },
       { role: 'user', content: 'Hi.' },
     ];
-    expect(truncateForFreeTier(msgs)).toBe(msgs);
+    expect(truncateForFreeTier(msgs, tools)).toBe(msgs);
+  });
+
+  it('openaiToolsFor declares only what the agent may call', () => {
+    const { OPENAI_TOOLS } = endpoint;
+    expect(openaiToolsFor([])).toBe(OPENAI_TOOLS);
+    expect(openaiToolsFor(undefined)).toBe(OPENAI_TOOLS);
+    const subset = openaiToolsFor(['calculator', 'wikipedia']);
+    expect(subset.map((t: { function: { name: string } }) => t.function.name).sort()).toEqual([
+      'calculator',
+      'wikipedia',
+    ]);
+    // A 9-tool agent's declarations stay far under the free-API cap.
+    expect(JSON.stringify(subset).length).toBeLessThan(FREE_PROMPT_CHAR_LIMIT);
   });
 });
 
