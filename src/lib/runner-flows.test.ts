@@ -1688,6 +1688,14 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(mentions[0].agentId).toBe('agent-scout');
     expect(mentions[0].text).toContain('Build fixed without the blocked path.');
     expect(fired.some((f) => f.includes('rework dispatched to @Scout'))).toBe(true);
+    // Plumbing fix (Dec 1, 2026): the rework reply is the redone work, so
+    // it is recorded on the job as an ok run — the next stage review judges
+    // the reworked work, not only the denied original.
+    expect(out.jobs[0].runs).toHaveLength(1);
+    expect(out.jobs[0].runs[0].status).toBe('ok');
+    expect(out.jobs[0].runs[0].stage).toBe('build');
+    expect(out.jobs[0].runs[0].agentId).toBe('agent-scout');
+    expect(out.jobs[0].runs[0].output).toContain('Build fixed without the blocked path.');
   });
 
   it('triage reassigning to the same agent that failed falls back to the Orchestrator', async () => {
@@ -1807,6 +1815,8 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(gates[0].text).toContain('did NOT reach the room');
     expect(out.jobs[0].status).toBe('awaiting_approval');
     expect(fired.some((f) => f.includes('DENIED again after triage'))).toBe(true);
+    // Gated rework never reaches the job either — no run is recorded.
+    expect(out.jobs[0].runs).toHaveLength(0);
   });
 
   it('a job parked behind a denied approval gets its triage re-run by recovery, then stays parked', async () => {
@@ -1855,6 +1865,13 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     const triageMsgs = first.state.channelMessages.filter((m) => m.kind === 'triage');
     expect(triageMsgs).toHaveLength(1);
     expect(triageMsgs[0].text).toContain('(recovery)');
+    // Plumbing fix (Dec 1, 2026): the recovery rework reply is recorded
+    // on the job as an ok run, so the next stage review sees it.
+    expect(first.state.jobs[0].runs).toHaveLength(1);
+    expect(first.state.jobs[0].runs[0].status).toBe('ok');
+    expect(first.state.jobs[0].runs[0].stage).toBe('build');
+    expect(first.state.jobs[0].runs[0].agentId).toBe('agent-scout');
+    expect(first.state.jobs[0].runs[0].output).toContain('Build fixed without the blocked path.');
     // Second tick: the 6h cooldown means no re-run.
     const second = await processDue(first.state, new Date(T0.getTime() + 2000), deps);
     expect(triageCalls).toBe(1);
@@ -1997,14 +2014,17 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(releasePrompt).toContain('VERIFY BEFORE YOU DECIDE');
   });
 
-  it('prompt builders carry the working rules: stage early, small scope, verify, docs rule', () => {
+  it('prompt builders carry the working rules: stage always, small scope, verify, docs rule, act', () => {
     const target = agent('agent-atlas', 'Atlas');
     const optimized = optimizerPrompt('Draft the build.', target);
-    expect(optimized).toContain('STAGE EARLY');
+    expect(optimized).toContain('STAGE ALWAYS');
+    expect(optimized).toContain('staged patch, not a chat comment');
     expect(optimized).toContain('25 tool iterations');
     expect(optimized).toContain('VERIFY FIRST');
     expect(optimized).toContain('DOCS RULE');
     expect(optimized).toContain('trust ONLY a document you wrote yourself');
+    expect(optimized).toContain("ACT, DON'T DELIBERATE");
+    expect(optimized).toContain('deaf, dumb, or blind');
 
     const review = assignmentReviewPrompt('Update the docs reference page.', target);
     expect(review).toContain('VERIFY BEFORE YOU DECIDE');

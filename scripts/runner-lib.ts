@@ -45,6 +45,8 @@ import {
   type JobStage,
   type ProductJob,
   type StagePlan,
+  type StageRun,
+  uid,
 } from '../src/lib/jobs';
 import {
   findPendingApproval,
@@ -718,10 +720,11 @@ export function optimizerPrompt(draft: string, target: RunnerAgent): string {
     `Rules: keep the @mention, the task, and the expected output exactly; make it shorter and more reliable — one clear task, ` +
     `explicit expected output, no extra work, no new scope. Keep system prompts, examples, and output format separate (there are none here — just the assignment).\n` +
     `The optimized assignment MUST carry these working rules for the agent who receives it:\n` +
-    `1. STAGE EARLY — if the work produces a repo change, stage the patch with stage_patch FIRST, before polishing, refining, or re-checking. A stage that ends with no staged patch has produced nothing.\n` +
+    `1. STAGE ALWAYS — every request implies a staged patch, not a chat comment. The deliverable is a staged patch via stage_patch FIRST, before polishing, refining, or re-checking — that staged patch is the commit. A chat reply on its own is just a comment and counts as nothing delivered; if the work is a report, the report itself must be the staged file. A stage that ends with no staged patch has produced nothing (unless you verified there is genuinely nothing to change — then reply NO-CHANGE).\n` +
     `2. SMALL SCOPE — keep the stage small enough to finish inside 25 tool iterations: one file, one fix, one verified claim at a time. Split anything bigger instead of burning the whole budget on it.\n` +
     `3. VERIFY FIRST — verify every claim against the live repo with repo_read (read the file, check the path exists, check the number against docs/surface.json) before writing it into an output. Never copy a claim out of a document.\n` +
     `4. ${DOCS_RULE}\n` +
+    `5. ACT, DON'T DELIBERATE — stop thinking about the task and start doing it. Do not narrate your plan, re-ask what is already known, or burn the tool budget deliberating in chat. You HAVE memory: check it (and the room) first — the context, prior work, and decisions are already there, so there is no reason to be deaf, dumb, or blind. Spend your budget on the work itself: repo_read the file, stage_patch the change, verify the result.\n` +
     `Reply with the optimized assignment as your whole reply. If you want to add a note, put it AFTER the assignment on its own line starting with "NOTE:".\n` +
     `---\nDRAFT ASSIGNMENT for @${target.name}:\n${draft}`
   );
@@ -1039,6 +1042,10 @@ export interface TriageReworkDeps {
   agentsById: Map<string, RunnerAgent>;
   channelId: string;
   emit: (line: string) => void;
+  /** Job the rework belongs to — its reply is recorded on it as a run (plumbing fix, Dec 1, 2026). */
+  jobId?: string;
+  /** Stage whose work the rework redid (usually the denied stage's context stage). */
+  reworkStage?: JobStage;
 }
 
 export async function runTriageRework(
@@ -1100,6 +1107,7 @@ export async function runTriageRework(
     return { ok: false, reason: gated.reason ?? 'gated' };
   }
   try {
+    const reworkStartedAt = Date.now();
     const targetReply = await deps.dispatch(reassignee, gated.prompt ?? parsed.prompt, deps.channelId);
     recordChannelMessage(deps.state, {
       channelId: deps.channelId,
@@ -1108,6 +1116,36 @@ export async function runTriageRework(
       kind: 'mention',
       text: targetReply,
     });
+    // Plumbing fix (Dec 1, 2026): a rework reply is the redone work, so
+    // record it on the job as an ok run — honestly labelled as the rework
+    // agent's output, never rewriting the denied original. Until this, the
+    // reply lived only in channelMessages, reviewContext never saw it, and
+    // a resumed job was re-judged on the original denied output alone.
+    // The run also feeds lastGoodRun, so the next stage's context carries
+    // the reworked work instead of the denied one.
+    if (deps.jobId && deps.reworkStage) {
+      const job = deps.state.jobs.find((j) => j.id === deps.jobId);
+      if (job) {
+        const reworkRun: StageRun = {
+          id: uid('run'),
+          jobId: job.id,
+          stage: deps.reworkStage,
+          agentId: reassignee.id,
+          prompt: gated.prompt ?? parsed.prompt,
+          status: 'ok',
+          output: targetReply.slice(0, 8000),
+          conversationId: deps.channelId,
+          messageId: null,
+          startedAt: reworkStartedAt,
+          finishedAt: Date.now(),
+          blockedReason: null,
+          approvalId: null,
+          kind: 'prompt',
+        };
+        job.runs = [...job.runs, reworkRun];
+        job.updatedAt = Date.now();
+      }
+    }
     deps.emit(`${contextLabel}: rework dispatched to @${reassignee.name} — ${targetReply.slice(0, 120)}`);
     return { ok: true, agentId: reassignee.id, reason: targetReply };
   } catch (err) {
@@ -2270,6 +2308,8 @@ export async function processDue(
           agentsById: agentById,
           channelId: job.channelId,
           emit,
+          jobId: job.id,
+          reworkStage: plan.contextStages[0] ?? plan.stage,
         });
       } catch (err) {
         emit(
@@ -2499,6 +2539,8 @@ export async function processDue(
                 agentsById: agentById,
                 channelId: job.channelId,
                 emit,
+                jobId: job.id,
+                reworkStage: plan.contextStages[0] ?? plan.stage,
               });
             } catch (err) {
               emit(

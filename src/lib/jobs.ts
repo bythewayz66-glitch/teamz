@@ -181,7 +181,7 @@ export function isCommandAllowed(job: ProductJob, argv: string[]): boolean {
   );
 }
 
-function uid(prefix: string): string {
+export function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
@@ -337,6 +337,21 @@ export function buildStagePrompt(job: ProductJob, plan: StagePlan): string {
     parts.push('Context from earlier stages of this job — build on it, do not redo it:\n' + contextBlocks.join('\n\n'));
   }
   parts.push(`Expected output for this stage: ${plan.expectedOutput.trim()}`);
+  // Jesse's rule (Dec 1, 2026): every request implies a staged patch, not a
+  // chat comment. The deliverable is a staged patch via stage_patch — that
+  // staged patch is the commit. A chat reply on its own is just a comment:
+  // it counts as nothing delivered. If the work is a report, the report
+  // itself must be the staged file. A stage that ends with no staged patch
+  // has produced nothing — reply NO-CHANGE only when you verified there is
+  // genuinely nothing to change.
+  parts.push(
+    `Standing rule: every request implies a staged patch, not a chat comment. ` +
+      `Your deliverable for this stage is a staged patch via stage_patch (file, old text, new text, why), ` +
+      `using this job's id — that staged patch is the commit. A chat reply on its own is just a comment and counts as nothing delivered: ` +
+      `if the work is a report, the report itself must be the staged file. ` +
+      `A stage that ends with no staged patch has produced nothing, unless you verified there is genuinely nothing to change (then reply NO-CHANGE). ` +
+      `And act, don't deliberate: stop thinking about the task and start doing it — check your memory and the room first (the context, prior work, and decisions are already there; there is no reason to be deaf, dumb, or blind), then spend your budget on the work itself, not on narrating your plan in chat.`,
+  );
   // Runner context: the agent's tools need the job id (e.g. stage_patch
   // stages a patch for THIS job), and the agent should know which stage
   // it is running. Appended last so it never crowds out the task itself.

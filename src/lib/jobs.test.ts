@@ -167,6 +167,15 @@ describe('stage progression', () => {
     // And the runner context the agent's tools need (job id, stage).
     expect(built).toContain(`job id "${job.id}"`);
     expect(built).toContain('stage "build"');
+    // Jesse's rule (Dec 1, 2026): every request implies a staged patch,
+    // not a chat comment — the built prompt must carry it.
+    expect(built).toContain('staged patch, not a chat comment');
+    expect(built).toContain('stage_patch');
+    // And Jesse's rule the same day: stop thinking about the task and
+    // start doing it — the agent has memory, no reason to be deaf, dumb,
+    // or blind.
+    expect(built).toContain('stop thinking about the task and start doing it');
+    expect(built).toContain('deaf, dumb, or blind');
 
     const started2 = startStage(job, [], T0 + 120_000);
     expect(started2.ok).toBe(true);
