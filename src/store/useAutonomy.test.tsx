@@ -15,6 +15,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { useAutonomy, AUTONOMY_STORAGE_KEY, type UseAutonomy } from './useAutonomy';
 import type { Agent, Conversation, Message, WorkspaceState } from '../types';
+import type { ProductJob } from '../lib/jobs';
 import type { UseWorkspace } from './useWorkspace';
 
 const SCOUT: Agent = {
@@ -322,5 +323,49 @@ describe('useAutonomy — in-tab runner wiring', () => {
     expect(latest?.approvals).toHaveLength(1);
     expect(latest?.approvals[0].stage).toBe('release');
     expect(latest?.approvals[0].status).toBe('pending');
+  });
+
+  it('adds a manual job by hand, chaining each stage to the ones before it', async () => {
+    const fake = makeFakeWs('conv-build-room');
+    await renderWs(fake);
+    await flush();
+    let job: ProductJob | null = null;
+    await act(async () => {
+      job = latest!.addJob({
+        name: 'Manual release check',
+        description: 'Built by hand in the panel.',
+        channelId: 'conv-build-room',
+        schedule: { kind: 'manual' },
+        stages: [
+          { stage: 'implement', agentId: 'agent-scout', prompt: 'Do the work.', expectedOutput: 'Done.' },
+          {
+            stage: 'document',
+            agentId: 'agent-scout',
+            prompt: 'Write it up.',
+            expectedOutput: 'Docs.',
+            flags: { requiresReview: true },
+          },
+        ],
+      });
+    });
+    expect(job!.name).toBe('Manual release check');
+    expect(job!.stages).toHaveLength(2);
+    expect(job!.stages[0].contextStages).toEqual([]);
+    expect(job!.stages[1].contextStages).toEqual(['implement']);
+    expect(job!.stages[1].flags).toEqual({ requiresReview: true });
+    expect(latest!.jobs.some((j) => j.id === job!.id)).toBe(true);
+    // Out-of-order stages are rejected, not silently stored.
+    expect(() =>
+      latest!.addJob({
+        name: 'Bad order',
+        channelId: 'conv-build-room',
+        schedule: { kind: 'manual' },
+        stages: [
+          { stage: 'document', agentId: 'agent-scout', prompt: 'Write it up.', expectedOutput: 'Docs.' },
+          { stage: 'implement', agentId: 'agent-scout', prompt: 'Do the work.', expectedOutput: 'Done.' },
+        ],
+      }),
+    ).toThrow('out of order');
+    expect(latest!.jobs).toHaveLength(1);
   });
 });

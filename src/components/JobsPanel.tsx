@@ -27,6 +27,7 @@ import { fetchRunnerState, runnerStateUrl } from '../api/runnerState';
 import type { RunnerStateSummary } from '../api/runnerState';
 import { pendingApprovals } from '../lib/governance';
 import type { JobStage } from '../lib/jobs';
+import { PRODUCT_STAGES } from '../lib/jobs';
 import type { UseAutonomy } from '../store/useAutonomy';
 
 interface JobsPanelProps {
@@ -76,6 +77,28 @@ export function JobsPanel({
   const [tplAgentId, setTplAgentId] = useState('');
   const [tplWorkdir, setTplWorkdir] = useState('/opt/mem20');
   const [tplError, setTplError] = useState<string | null>(null);
+
+  // Manual job form (Jesse, Dec 1, 2026): build a job by hand instead of
+  // from a template. One row per stage; stages must follow lifecycle
+  // order, and the store validates that on create.
+  interface ManualStage {
+    key: number;
+    stage: JobStage;
+    agentId: string;
+    prompt: string;
+    expectedOutput: string;
+    requiresReview: boolean;
+  }
+  const [manName, setManName] = useState('');
+  const [manDescription, setManDescription] = useState('');
+  const [manChannelId, setManChannelId] = useState('');
+  const [manSchedule, setManSchedule] = useState<'manual' | 'interval'>('manual');
+  const [manMinutes, setManMinutes] = useState('60');
+  const [manStages, setManStages] = useState<ManualStage[]>([
+    { key: 0, stage: 'implement', agentId: '', prompt: '', expectedOutput: '', requiresReview: false },
+  ]);
+  const [manNextKey, setManNextKey] = useState(1);
+  const [manError, setManError] = useState<string | null>(null);
 
   const [trgChannelId, setTrgChannelId] = useState('');
   const [trgAgentId, setTrgAgentId] = useState('');
@@ -161,6 +184,74 @@ export function JobsPanel({
     } catch (err) {
       setTplError(err instanceof Error ? err.message : 'Could not create the job.');
     }
+  };
+
+  const createManualJob = () => {
+    setManError(null);
+    if (!manName.trim()) {
+      setManError('Give the job a name.');
+      return;
+    }
+    if (!manChannelId) {
+      setManError('Pick a channel.');
+      return;
+    }
+    if (manStages.length === 0) {
+      setManError('Add at least one stage.');
+      return;
+    }
+    const minutes = Number(manMinutes);
+    if (manSchedule === 'interval' && (!Number.isFinite(minutes) || minutes < 1)) {
+      setManError('Set an interval of at least 1 minute, or run it by hand.');
+      return;
+    }
+    try {
+      autonomy.addJob({
+        name: manName.trim(),
+        description: manDescription.trim() || undefined,
+        channelId: manChannelId,
+        schedule:
+          manSchedule === 'interval'
+            ? { kind: 'interval', everyMs: Math.floor(minutes * 60000) }
+            : { kind: 'manual' },
+        stages: manStages.map((s) => ({
+          stage: s.stage,
+          agentId: s.agentId,
+          prompt: s.prompt,
+          expectedOutput: s.expectedOutput,
+          flags: s.requiresReview ? { requiresReview: true } : undefined,
+        })),
+      });
+      setManName('');
+      setManDescription('');
+      setManStages([
+        { key: manNextKey, stage: 'implement', agentId: '', prompt: '', expectedOutput: '', requiresReview: false },
+      ]);
+      setManNextKey(manNextKey + 1);
+    } catch (err) {
+      setManError(err instanceof Error ? err.message : 'Could not create the job.');
+    }
+  };
+
+  const updateManualStage = (key: number, patch: Partial<ManualStage>) => {
+    setManStages((stages) => stages.map((s) => (s.key === key ? { ...s, ...patch } : s)));
+  };
+
+  const addManualStage = () => {
+    // Default to the next lifecycle stage after the last row, so the form
+    // stays in order without the user having to think about it.
+    const last = manStages[manStages.length - 1];
+    const nextIndex = last ? PRODUCT_STAGES.indexOf(last.stage) + 1 : 0;
+    if (nextIndex >= PRODUCT_STAGES.length) return;
+    setManStages((stages) => [
+      ...stages,
+      { key: manNextKey, stage: PRODUCT_STAGES[nextIndex], agentId: '', prompt: '', expectedOutput: '', requiresReview: false },
+    ]);
+    setManNextKey(manNextKey + 1);
+  };
+
+  const removeManualStage = (key: number) => {
+    setManStages((stages) => stages.filter((s) => s.key !== key));
   };
 
   const createTrigger = () => {
@@ -535,6 +626,80 @@ export function JobsPanel({
           <div style={{ marginTop: 10 }}>
             <button className="btn primary sm" onClick={createFromTemplate}>Create job</button>
           </div>
+        </div>
+
+        <div style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid var(--border, #242f40)' }}>
+          <p><strong>New job, built by hand</strong></p>
+          <p className="muted">No template — pick the stages yourself, in lifecycle order (design → build → implement → upgrade → release → document → advertise → sell). Each stage sees the outputs of the stages before it. Jobs created here run in this tab, like template jobs — they are not sent to the 24/7 server runner.</p>
+          <div className="field-grid">
+            <Field label="Name">
+              <input value={manName} onChange={(e) => setManName(e.target.value)} placeholder="e.g. Weekly store check" />
+            </Field>
+            <Field label="Description (optional)">
+              <input value={manDescription} onChange={(e) => setManDescription(e.target.value)} placeholder="What is this job for?" />
+            </Field>
+            <Field label="Channel">
+              <select style={SELECT_STYLE} value={manChannelId} onChange={(e) => setManChannelId(e.target.value)}>
+                <option value="">Pick a channel…</option>
+                {conversations.filter((c) => c.kind === 'channel').map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Schedule">
+              <select style={SELECT_STYLE} value={manSchedule} onChange={(e) => setManSchedule(e.target.value as typeof manSchedule)}>
+                <option value="manual">Run by hand</option>
+                <option value="interval">Every N minutes</option>
+              </select>
+            </Field>
+            {manSchedule === 'interval' && (
+              <Field label="Every (minutes)">
+                <input value={manMinutes} onChange={(e) => setManMinutes(e.target.value)} inputMode="numeric" />
+              </Field>
+            )}
+          </div>
+          {manStages.map((s, idx) => (
+            <div key={s.key} style={{ marginTop: 10, padding: 10, border: '1px solid var(--border, #242f40)', borderRadius: 8 }}>
+              <p>
+                <strong>Stage {idx + 1}</strong>{' '}
+                <button className="btn ghost sm danger-hover" onClick={() => removeManualStage(s.key)} disabled={manStages.length === 1}>Remove</button>
+              </p>
+              <div className="field-grid">
+                <Field label="Stage">
+                  <select style={SELECT_STYLE} value={s.stage} onChange={(e) => updateManualStage(s.key, { stage: e.target.value as JobStage })}>
+                    {PRODUCT_STAGES.map((st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Agent">
+                  <select style={SELECT_STYLE} value={s.agentId} onChange={(e) => updateManualStage(s.key, { agentId: e.target.value })}>
+                    <option value="">Pick an agent…</option>
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Prompt">
+                  <input value={s.prompt} onChange={(e) => updateManualStage(s.key, { prompt: e.target.value })} placeholder="What should the agent do?" />
+                </Field>
+                <Field label="Expected output">
+                  <input value={s.expectedOutput} onChange={(e) => updateManualStage(s.key, { expectedOutput: e.target.value })} placeholder="What does done look like?" />
+                </Field>
+                <Field label="Review">
+                  <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <input type="checkbox" checked={s.requiresReview} onChange={(e) => updateManualStage(s.key, { requiresReview: e.target.checked })} />
+                    Needs Reviewer approval before it runs
+                  </label>
+                </Field>
+              </div>
+            </div>
+          ))}
+          <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
+            <button className="btn sm" onClick={addManualStage} disabled={manStages.length >= PRODUCT_STAGES.length}>Add a stage</button>
+            <button className="btn primary sm" onClick={createManualJob}>Create job</button>
+          </div>
+          {manError && <p className="field-error">{manError}</p>}
         </div>
       </div>
 

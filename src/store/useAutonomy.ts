@@ -43,6 +43,7 @@ import {
 } from '../lib/scheduler';
 import {
   completeStageRun,
+  createJob,
   currentStage,
   deserializeJob,
   isJobDue,
@@ -53,6 +54,7 @@ import {
   pauseJob as pauseJobFn,
   shipReleaseTemplate,
   startStage,
+  type CreateJobInput,
   type JobSchedule,
   type JobStage,
   type ProductJob,
@@ -152,6 +154,8 @@ export interface UseAutonomy {
     kind: 'ship-release' | 'publish-docs' | 'repo-check',
     input: TemplateInput & { workdir?: string },
   ) => ProductJob;
+  /** Build a job by hand from the panel's form — same validation as templates. */
+  addJob: (input: CreateJobInput) => ProductJob;
   setJobEnabled: (jobId: string, enabled: boolean) => void;
   setJobSchedule: (jobId: string, schedule: JobSchedule) => void;
   setStageAgent: (jobId: string, stage: JobStage, agentId: string) => void;
@@ -478,6 +482,23 @@ export function useAutonomy(ws: UseWorkspace): UseAutonomy {
     [],
   );
 
+  // Manual jobs (Jesse, Dec 1, 2026): the panel's hand-built form. Same
+  // validation as templates — createJob rejects a missing name/channel, an
+  // empty stage list, out-of-order or repeated stages, and stages without
+  // an agent, a prompt, or an expected output. Context defaults to the
+  // stages before each stage, the way templates chain them.
+  const addJob = useCallback((input: CreateJobInput) => {
+    const job = createJob({
+      ...input,
+      stages: input.stages.map((s, i) => ({
+        ...s,
+        contextStages: s.contextStages ?? input.stages.slice(0, i).map((p) => p.stage),
+      })),
+    });
+    setState((s) => ({ ...s, jobs: [...s.jobs, job] }));
+    return job;
+  }, []);
+
   const setJobEnabled = useCallback((jobId: string, enabled: boolean) => {
     setState((s) => ({
       ...s,
@@ -638,6 +659,7 @@ export function useAutonomy(ws: UseWorkspace): UseAutonomy {
     pendingApprovalCount: pending.length,
     dispatching,
     addJobFromTemplate,
+    addJob,
     setJobEnabled,
     setJobSchedule,
     setStageAgent,
