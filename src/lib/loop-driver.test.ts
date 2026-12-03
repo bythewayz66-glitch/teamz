@@ -4,9 +4,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireLockWait,
+  applyRunnerEdits,
   DECISION_ROUTING,
   DREAMZ_DECISIONS,
+  dreamworkJobId,
+  dreamworkSlug,
   FAILURE_DETECTION,
+  findUnjobbedInventions,
+  frontInsertIndex,
   consumeNeedFile,
   countConsecutiveFailedRuns,
   detectStuckJobs,
@@ -22,7 +27,9 @@ import {
   subStageToLoopStage,
   tick,
   verifyLive,
+  type EnforcerOptions,
   type FailureRecord,
+  type RunnerEdit,
   type RunnerJob,
   type RunnerStateData,
   type TickOptions,
@@ -1016,5 +1023,258 @@ describe('loop driver — dream run starting', () => {
     const run = loadState(h.stateDir).pending_dream_runs[0];
     expect(run?.kind).toBe('feedback');
     expect(run?.status).toBe('running');
+  });
+});
+
+describe('loop driver — dreamwork jobs first in line', () => {
+  it('slugs invention names the way the bridge does', () => {
+    expect(dreamworkSlug('GroundedSimulatedDiffTool')).toBe('groundedsimulateddifftool');
+    expect(dreamworkSlug('Mem20 MCP Envelope Shim')).toBe('mem20mcpenvelopeshim');
+    expect(dreamworkSlug('stuck-job_circuit-breaker')).toBe('stuckjobcircuitbreaker');
+    expect(dreamworkJobId('TestParityDriftMonitor')).toBe('job-dreamwork-testparitydriftmonitor');
+  });
+
+  it('front-inserts right after the leading ballot block', () => {
+    expect(frontInsertIndex([])).toBe(0);
+    expect(frontInsertIndex([{ id: 'job-a' }])).toBe(0);
+    expect(
+      frontInsertIndex([
+        { id: 'job-elect-panel-a' },
+        { id: 'job-elect-panel-b' },
+        { id: 'job-x' },
+      ]),
+    ).toBe(2);
+    expect(
+      frontInsertIndex([{ id: 'job-elect-panel-a' }, { id: 'job-elect-panel-b' }]),
+    ).toBe(2);
+    // Ballots that drifted elsewhere are never moved by an insert.
+    expect(
+      frontInsertIndex([
+        { id: 'job-elect-panel-a' },
+        { id: 'job-x' },
+        { id: 'job-elect-panel-z' },
+      ]),
+    ).toBe(1);
+  });
+
+  function fakeJob(id: string): Record<string, unknown> {
+    return runnerJob({ id }) as unknown as Record<string, unknown>;
+  }
+
+  function dreamsDir(): string {
+    const dir = join(h.root, 'dreams');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function writeLineage(
+    dir: string,
+    dreamId: string,
+    inventions: string[],
+    extra: Record<string, unknown> = {},
+  ): void {
+    const dreamDir = join(dir, dreamId);
+    mkdirSync(dreamDir, { recursive: true });
+    writeFileSync(
+      join(dreamDir, 'lineage.json'),
+      JSON.stringify({
+        inventions: { entries: inventions.map((name) => ({ name })) },
+        ...extra,
+      }),
+      'utf-8',
+    );
+  }
+
+  it('finds unjobbed inventions oldest-first and skips jobbed, hollow, and empty lineages', () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter', 'ShelfCounter']);
+    writeLineage(dir, 'dream-20261203-030000-bbbbbb', ['GroundedSimulatedDiffTool']);
+    writeLineage(dir, 'dream-20261203-040000-cccccc', ['DeadDreamWidget'], { hollow: true });
+    writeLineage(dir, 'dream-20261203-050000-dddddd', []);
+    mkdirSync(join(dir, 'not-a-dream'), { recursive: true });
+    const errors: string[] = [];
+    const found = findUnjobbedInventions(
+      dir,
+      [runnerJob({ id: 'job-dreamwork-shelfcounter' })],
+      errors,
+    );
+    expect(errors).toEqual([]);
+    expect(found.map((item) => item.name)).toEqual([
+      'WidgetSorter',
+      'GroundedSimulatedDiffTool',
+    ]);
+    expect(found[0]?.dreamId).toBe('dream-20261203-020000-aaaaaa');
+    expect(found[0]?.lineagePath).toBe(join(dir, 'dream-20261203-020000-aaaaaa', 'lineage.json'));
+  });
+
+  it('treats a fix job as jobbed and reports an unreadable dream store', () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter']);
+    const errors: string[] = [];
+    const found = findUnjobbedInventions(
+      dir,
+      [runnerJob({ id: 'job-dreamwork-fix-widgetsorter' })],
+      errors,
+    );
+    expect(found).toEqual([]);
+    const missingErrors: string[] = [];
+    expect(findUnjobbedInventions(join(h.root, 'no-such-dreams'), [], missingErrors)).toEqual([]);
+    expect(missingErrors).toHaveLength(1);
+    expect(missingErrors[0]).toContain('dream store unreadable');
+  });
+
+  it('applyRunnerEdits inserts a new job behind the leading ballots and refuses duplicates', async () => {
+    let text = JSON.stringify({
+      jobs: [
+        runnerJob({ id: 'job-elect-panel-a' }),
+        runnerJob({ id: 'job-elect-panel-b' }),
+        runnerJob({ id: 'job-backlog' }),
+        runnerJob({ id: 'job-elect-panel-stray' }),
+      ],
+    });
+    const options: EnforcerOptions = {
+      execFn: async () => ({ stdout: '', stderr: '' }),
+      readState: () => text,
+      writeState: (next: string) => {
+        text = next;
+      },
+      backupState: () => {},
+      log: () => {},
+    };
+    const job = fakeJob('job-dreamwork-widgetsorter');
+    const result = await applyRunnerEdits(
+      [{ jobId: 'job-dreamwork-widgetsorter', insert: { job, dreamId: 'dream-1', invention: 'WidgetSorter' } }],
+      options,
+    );
+    expect(result.applied).toHaveLength(1);
+    const jobs = (JSON.parse(text) as { jobs: Array<{ id: string }> }).jobs;
+    expect(jobs.map((item) => item.id)).toEqual([
+      'job-elect-panel-a',
+      'job-elect-panel-b',
+      'job-dreamwork-widgetsorter',
+      'job-backlog',
+      'job-elect-panel-stray',
+    ]);
+    await expect(
+      applyRunnerEdits(
+        [{ jobId: 'job-dreamwork-widgetsorter', insert: { job, dreamId: 'dream-1', invention: 'WidgetSorter' } }],
+        options,
+      ),
+    ).rejects.toThrow('refusing to insert a duplicate');
+    await expect(
+      applyRunnerEdits(
+        [{ jobId: 'job-dreamwork-other', insert: { job, dreamId: 'dream-1', invention: 'WidgetSorter' } }],
+        options,
+      ),
+    ).rejects.toThrow('does not match job id');
+  });
+
+  it('tick creates one dreamwork job per tick and records it in state', async () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter', 'ShelfCounter']);
+    const fetchRunnerStateFn = async () =>
+      runnerState([
+        runnerJob({ id: 'job-elect-panel-a' }),
+        runnerJob({ id: 'job-backlog' }),
+      ]);
+    const buildDreamworkJobFn = vi.fn(async (_lineagePath: string, _invention: string) =>
+      fakeJob('job-dreamwork-widgetsorter'),
+    );
+    const applyEditsFn = vi.fn(async (edits: RunnerEdit[]) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+    }));
+    const { summary } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn, applyEditsFn }),
+    );
+    expect(buildDreamworkJobFn).toHaveBeenCalledTimes(1);
+    expect(buildDreamworkJobFn.mock.calls[0]?.[1]).toBe('WidgetSorter');
+    expect(applyEditsFn).toHaveBeenCalledTimes(1);
+    const edits = applyEditsFn.mock.calls[0]?.[0] as RunnerEdit[];
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.jobId).toBe('job-dreamwork-widgetsorter');
+    expect(edits[0]?.insert?.dreamId).toBe('dream-20261203-020000-aaaaaa');
+    expect(edits[0]?.insert?.invention).toBe('WidgetSorter');
+    expect(summary.dreamwork_jobs_created).toBe(1);
+    expect(summary.errors).toEqual([]);
+    const created = loadState(h.stateDir).dreamwork_created['job-dreamwork-widgetsorter'];
+    expect(created?.dream_id).toBe('dream-20261203-020000-aaaaaa');
+    expect(created?.invention).toBe('WidgetSorter');
+  });
+
+  it('tick skips an invention that already has a job and never rebuilds it', async () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter']);
+    const fetchRunnerStateFn = async () =>
+      runnerState([runnerJob({ id: 'job-dreamwork-widgetsorter' })]);
+    const buildDreamworkJobFn = vi.fn(async () =>
+      fakeJob('job-dreamwork-widgetsorter'),
+    );
+    const applyEditsFn = vi.fn(async (edits: RunnerEdit[]) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+    }));
+    const { summary } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn, applyEditsFn }),
+    );
+    expect(buildDreamworkJobFn).not.toHaveBeenCalled();
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(summary.dreamwork_jobs_created).toBe(0);
+  });
+
+  it('tick does not build in a dry run and records a build failure without inserting', async () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter']);
+    const fetchRunnerStateFn = async () => runnerState([runnerJob({ id: 'job-backlog' })]);
+    const buildDreamworkJobFn = vi.fn(async () =>
+      fakeJob('job-dreamwork-widgetsorter'),
+    );
+    const { summary: dry } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn, dryRun: true }),
+    );
+    expect(buildDreamworkJobFn).not.toHaveBeenCalled();
+    expect(dry.dreamwork_jobs_created).toBe(0);
+
+    const failingBuild = vi.fn(async () => {
+      throw new Error('bridge build failed: lineage not found');
+    });
+    const applyEditsFn = vi.fn(async (edits: RunnerEdit[]) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+    }));
+    const { summary } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn: failingBuild, applyEditsFn }),
+    );
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(summary.dreamwork_jobs_created).toBe(0);
+    expect(summary.errors.some((error) => error.includes('WidgetSorter'))).toBe(true);
+
+    const wrongIdBuild = vi.fn(async () => fakeJob('job-dreamwork-somethingelse'));
+    const { summary: wrong } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn: wrongIdBuild, applyEditsFn }),
+    );
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(wrong.dreamwork_jobs_created).toBe(0);
+    expect(wrong.errors.some((error) => error.includes('expected job-dreamwork-widgetsorter'))).toBe(true);
+  });
+
+  it('tick skips step 3g entirely when the runner-state read fails', async () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter']);
+    const fetchRunnerStateFn = async (): Promise<never> => {
+      throw new Error('runner state unreachable');
+    };
+    const buildDreamworkJobFn = vi.fn(async () =>
+      fakeJob('job-dreamwork-widgetsorter'),
+    );
+    const { summary } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn }),
+    );
+    expect(buildDreamworkJobFn).not.toHaveBeenCalled();
+    expect(summary.dreamwork_jobs_created).toBe(0);
+    expect(summary.errors.some((error) => error.includes('runner-state read failed'))).toBe(true);
   });
 });

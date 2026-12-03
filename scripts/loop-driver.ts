@@ -178,7 +178,8 @@
  *
  * Usage:
  *   node loop-driver.mjs --once [--state-dir DIR] [--deploys-dir DIR]
- *     [--failures-dir DIR] [--control-plane URL]
+ *     [--failures-dir DIR] [--needs-dir DIR] [--dreams-dir DIR]
+ *     [--control-plane URL]
  *     [--runner-state URL] [--skip-runner-state] [--dry-run]
  * `--dry-run` prints what a tick would do and writes nothing, posts
  * nothing, creates no dream, and edits no runner state.
@@ -333,6 +334,26 @@ export const DECISION_ROUTING = {
  * The 128 active "(future)" v4.0-era jobs with no run in 24h+ are
  * queued, NOT stuck — they are never seeded. Awaiting-approval jobs
  * (incl. the 4 denied-upgrade jobs) are triage rework, never dreams.
+ *
+ * --- DREAMWORK JOBS FIRST IN LINE (Jesse, Dec 3, 2026) ---
+ * "Her inventions should be being put first in line." Before this,
+ * dreamwork jobs were created by hand through the bridge CLI
+ * (scripts/dream-bridge/dream_bridge.py) — nothing created them
+ * automatically, so the 37 inventions the dreamer dreamed on her own
+ * on Dec 3 sat unbuilt while the runner worked the backlog. Now the
+ * driver creates them: step 3g scans the dream store
+ * (/opt/mem20/store/dreams/<dream-id>/lineage.json) for inventions with no
+ * Teamz job yet (dedup is the job id, job-dreamwork-<slug>), builds
+ * the job record with the bridge (the single source of truth for the
+ * job shape — the driver never duplicates it), and front-inserts it
+ * behind the election ballots through the step-5 enforcement window
+ * (one stop/edit/restart per tick). At most 1 new dreamwork job per
+ * tick, oldest dream first — the same rate limit shape as the stuck
+ * and need seeding. The insert index is recomputed from the freshly
+ * read runner state at apply time (first job that is not a ballot
+ * job), so a ballot that moved mid-tick cannot misplace the insert.
+ * The driver never touches a ballot job: inserts go after the leading
+ * ballot block and never edit, move, disable, or delete one.
  */
 export const DREAMZ_DECISIONS = {
   reviewer_decides: [
@@ -465,7 +486,17 @@ export interface TickSummary {
   dream_runs_started: number;
   /** Pending runs that reached 2 committed iterations this tick. */
   dream_runs_completed: number;
+  /** New dreamwork jobs created this tick (step 3g, cap 1). */
+  dreamwork_jobs_created: number;
   errors: string[];
+}
+
+/** One dreamwork job the driver created: audit trail, keyed by job id. */
+export interface DreamworkCreated {
+  job_id: string;
+  dream_id: string;
+  invention: string;
+  created_at: string;
 }
 
 export interface LoopState {
@@ -477,6 +508,8 @@ export interface LoopState {
   stuck_seeds: Record<string, StuckSeed>;
   /** Driver-seeded dreams waiting for (or in) a run. */
   pending_dream_runs: PendingDreamRun[];
+  /** Dreamwork jobs the driver created (step 3g), keyed by job id. */
+  dreamwork_created: Record<string, DreamworkCreated>;
   last_tick: TickSummary | null;
 }
 
@@ -485,6 +518,14 @@ export const DEFAULT_DEPLOYS_DIR = '/opt/mem20/store/loop/deploys';
 export const DEFAULT_FAILURES_DIR = '/opt/mem20/store/loop/failures';
 export const DEFAULT_CONTROL_PLANE = 'http://127.0.0.1:8890';
 export const DEFAULT_NEEDS_DIR = '/opt/mem20/store/loop/needs';
+/** The dream store the step-3g scan reads (lineage.json per dream). */
+export const DEFAULT_DREAMS_DIR = '/opt/mem20/store/dreams';
+/** The bridge CLI, the single source of truth for the dreamwork job shape. */
+export const DEFAULT_BRIDGE_PATH = '/opt/teamz-runner/dream_bridge.py';
+/** Election ballot jobs: dreamwork inserts always land behind these. */
+export const BALLOT_JOB_PREFIX = 'job-elect-panel-';
+/** Dreamwork jobs, built by the bridge from a dream invention. */
+export const DREAMWORK_JOB_PREFIX = 'job-dreamwork-';
 
 /** Consecutive failed runs of one stage that make a job "stuck" (trigger-2 shape). */
 export const STUCK_CONSECUTIVE_RUNS = 2;
@@ -492,6 +533,8 @@ export const STUCK_CONSECUTIVE_RUNS = 2;
 export const MAX_STUCK_DREAMS_PER_TICK = 1;
 /** New need dreams seeded per tick. */
 export const MAX_NEED_DREAMS_PER_TICK = 1;
+/** New dreamwork jobs created per tick (step 3g). */
+export const MAX_DREAMWORK_JOBS_PER_TICK = 1;
 /** Dream runs started per tick. */
 export const MAX_DREAM_RUNS_STARTED_PER_TICK = 1;
 /** Iterations per driver-started run (a 2-iteration run takes ~70 min). */
@@ -577,6 +620,7 @@ export function emptyState(): LoopState {
     pending_enforcements: [],
     stuck_seeds: {},
     pending_dream_runs: [],
+    dreamwork_created: {},
     last_tick: null,
   };
 }
@@ -749,6 +793,9 @@ export function loadState(stateDir: string): LoopState {
     state.stuck_seeds = {};
   }
   if (!Array.isArray(state.pending_dream_runs)) state.pending_dream_runs = [];
+  if (typeof state.dreamwork_created !== 'object' || state.dreamwork_created === null) {
+    state.dreamwork_created = {};
+  }
   // Backfill the feedback_dream_id field on cycles written before it existed.
   for (const cycle of Object.values(state.cycles)) {
     if (cycle.feedback_dream_id === undefined) cycle.feedback_dream_id = null;
@@ -1157,12 +1204,148 @@ export function consumeNeedFile(
   rmSync(join(needsDir, record.file), { force: true });
 }
 
+// --- Dreamwork jobs first in line (step 3g) ---------------------------------
+
+/**
+ * Slug rule shared with the bridge (dream_bridge.py slugify):
+ * lowercase, strip every non-alphanumeric. "Tool-iteration trace
+ * forensics" and "deepinfra_jitter_circuit_breaker" both slug cleanly;
+ * two inventions that slug to the same id are the same job id and the
+ * second is never created (dedup is the job id in live runner state).
+ */
+export function dreamworkSlug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+/** job-dreamwork-<slug>; the bridge's fix jobs use job-dreamwork-fix-<slug>. */
+export function dreamworkJobId(name: string): string {
+  return `${DREAMWORK_JOB_PREFIX}${dreamworkSlug(name)}`;
+}
+
+/**
+ * Index right after the leading contiguous ballot block: the first job
+ * whose id is not a ballot job (0 when the queue does not lead with
+ * ballots, jobs.length when the whole queue is ballots). Ballots that
+ * drifted elsewhere in the queue are never moved by an insert — the
+ * insert only ever lands behind the leading block.
+ */
+export function frontInsertIndex(jobs: Array<{ id: string }>): number {
+  let i = 0;
+  while (i < jobs.length && jobs[i].id.startsWith(BALLOT_JOB_PREFIX)) i += 1;
+  return i;
+}
+
+export interface UnjobbedInvention {
+  dreamId: string;
+  lineagePath: string;
+  name: string;
+  description: string;
+}
+
+/**
+ * Scan the dream store for inventions with no Teamz job yet, oldest
+ * dream first. Dream ids encode creation time, so sorting the
+ * directory names sorts the dreams. A lineage that cannot be read or
+ * parsed is skipped quietly (a missing file is not a dream dir; a
+ * malformed one is usually a mid-write — it reads cleanly next tick).
+ * Only an unreadable dreams directory is reported in `errors`.
+ * Hollow lineages are skipped (the dream's run died; its inventions
+ * are uncommitted — the hollow-lineage refusal rule).
+ * An invention counts as jobbed when either the plain job id or the
+ * fix-job id exists in the runner snapshot.
+ */
+export function findUnjobbedInventions(
+  dreamsDir: string,
+  jobs: RunnerJob[],
+  errors: string[] = [],
+): UnjobbedInvention[] {
+  const existing = new Set(jobs.map((job) => job.id));
+  let entries: string[];
+  try {
+    entries = readdirSync(dreamsDir).sort();
+  } catch (err) {
+    errors.push(
+      `dream store unreadable at ${dreamsDir}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return [];
+  }
+  const found: UnjobbedInvention[] = [];
+  for (const dreamId of entries) {
+    const lineagePath = join(dreamsDir, dreamId, 'lineage.json');
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(readFileSync(lineagePath, 'utf-8')) as Record<string, unknown>;
+    } catch {
+      continue; // Not a dream dir, or a lineage mid-write — skip quietly.
+    }
+    if (parsed['hollow'] === true) continue;
+    const inventions = parsed['inventions'];
+    if (typeof inventions !== 'object' || inventions === null) continue;
+    const list = (inventions as Record<string, unknown>)['entries'];
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (typeof entry !== 'object' || entry === null) continue;
+      const name = (entry as Record<string, unknown>)['name'];
+      if (typeof name !== 'string' || !name.trim()) continue;
+      const jobId = dreamworkJobId(name);
+      if (existing.has(jobId)) continue;
+      if (existing.has(`job-dreamwork-fix-${dreamworkSlug(name)}`)) continue;
+      const description = (entry as Record<string, unknown>)['description'];
+      found.push({
+        dreamId,
+        lineagePath,
+        name: name.trim(),
+        description: typeof description === 'string' ? description : '',
+      });
+    }
+  }
+  return found;
+}
+
+/**
+ * Build a dreamwork job record for one invention via the bridge
+ * (`build` prints the job JSON and touches no state) — the bridge is
+ * the single source of truth for the job shape, so the driver never
+ * duplicates its 5-stage prompts. Injectable for tests.
+ */
+export async function buildDreamworkJob(
+  lineagePath: string,
+  invention: string,
+  bridgePath: string = DEFAULT_BRIDGE_PATH,
+): Promise<Record<string, unknown>> {
+  const out = await execFileAsync(
+    'python3',
+    [bridgePath, 'build', '--lineage', lineagePath, '--invention', invention],
+    { timeout: 60_000 },
+  );
+  const parsed = JSON.parse(out.stdout) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `bridge build for ${invention} returned no job object`,
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
 // --- Runner-state enforcement (stop/backup/edit/restart) ----------------------
 
 export interface RunnerEdit {
   jobId: string;
   status?: 'failed';
   enabled?: boolean;
+  /**
+   * Insert a brand-new job record instead of editing an existing one.
+   * The job is front-inserted behind the leading ballot block (the
+   * index is recomputed from the freshly read runner state at apply
+   * time, never trusted from the tick-start snapshot). dreamId +
+   * invention are the audit trail, carried into
+   * state.dreamwork_created once the insert applies.
+   */
+  insert?: {
+    job: Record<string, unknown>;
+    dreamId: string;
+    invention: string;
+  };
 }
 
 export interface EnforcementResult {
@@ -1224,6 +1407,28 @@ export async function applyRunnerEdits(
     }
     const applied: RunnerEdit[] = [];
     for (const edit of edits) {
+      if (edit.insert !== undefined) {
+        const job = edit.insert.job;
+        const id = typeof job['id'] === 'string' ? job['id'] : '';
+        if (!id) {
+          throw new Error('insert edit has no job id');
+        }
+        if (id !== edit.jobId) {
+          throw new Error(`insert edit jobId ${edit.jobId} does not match job id ${id}`);
+        }
+        if (parsed.jobs.some((candidate) => candidate['id'] === id)) {
+          throw new Error(`runner state already has job ${id} — refusing to insert a duplicate`);
+        }
+        // Index is recomputed from the freshly read state, never
+        // trusted from the tick-start snapshot: a ballot that moved
+        // mid-tick cannot misplace the insert.
+        const index = frontInsertIndex(
+          parsed.jobs as Array<{ id: string }>,
+        );
+        parsed.jobs.splice(index, 0, job);
+        applied.push(edit);
+        continue;
+      }
       const job = parsed.jobs.find((candidate) => candidate['id'] === edit.jobId);
       if (!job) {
         throw new Error(`runner state has no job ${edit.jobId}`);
@@ -1259,6 +1464,12 @@ export function verifyRunnerEdits(
   for (const edit of edits) {
     const job = parsed.jobs.find((candidate) => candidate['id'] === edit.jobId);
     if (!job) return { ok: false, detail: `job ${edit.jobId} missing after edit` };
+    if (edit.insert !== undefined) {
+      // An insert only promises the job is present: placement is
+      // enforced by applyRunnerEdits (index recomputed from the
+      // freshly read state), not re-derived here.
+      continue;
+    }
     if (edit.status !== undefined && job['status'] !== edit.status) {
       return { ok: false, detail: `job ${edit.jobId} status is ${String(job['status'])}, not ${edit.status}` };
     }
@@ -1275,6 +1486,8 @@ export interface TickOptions {
   failuresDir: string;
   /** The Orchestrator's mem20-needs inbox (needs/*.json). */
   needsDir: string;
+  /** The dream store the step-3g scan reads; defaults to DEFAULT_DREAMS_DIR. */
+  dreamsDir?: string;
   controlPlane: string;
   runnerStateUrl: string | null;
   dryRun: boolean;
@@ -1288,6 +1501,11 @@ export interface TickOptions {
   liveCheckFn?: (url: string, marker: string | null) => Promise<LiveCheck>;
   fetchRunnerStateFn?: () => Promise<RunnerStateData>;
   applyEditsFn?: (edits: RunnerEdit[]) => Promise<EnforcementResult>;
+  /** Builds a dreamwork job record via the bridge; defaults to the bridge CLI. */
+  buildDreamworkJobFn?: (
+    lineagePath: string,
+    invention: string,
+  ) => Promise<Record<string, unknown>>;
 }
 
 export interface TickResult {
@@ -1411,9 +1629,13 @@ export async function tick(options: TickOptions): Promise<TickResult> {
     need_dreams_seeded: 0,
     dream_runs_started: 0,
     dream_runs_completed: 0,
+    dreamwork_jobs_created: 0,
     errors: [],
   };
   const enforcements: RunnerEdit[] = [];
+  // Dreamwork inserts collected by step 3g, applied by the step-5
+  // enforcement window alongside the edits (one stop/edit/restart).
+  const dreamworkInserts: RunnerEdit[] = [];
   const collectEnforcement = (edit: RunnerEdit, reason: string): void => {
     const existing = enforcements.find((candidate) => candidate.jobId === edit.jobId);
     if (existing) {
@@ -1719,6 +1941,63 @@ export async function tick(options: TickOptions): Promise<TickResult> {
         }
         break; // one new stuck-job seed per tick
       }
+
+    // 3g. Dream inventions with no Teamz job yet (Jesse, Dec 3, 2026):
+    // her inventions go FIRST in line. At most one new dreamwork job
+    // per tick, oldest dream first, front-inserted behind the election
+    // ballots by the step-5 enforcement window. The job record is built
+    // by the bridge (the single source of truth for the job shape); the
+    // driver only inserts it. Dedup is the job id in live runner state,
+    // so a job already there is never rebuilt. This step lives inside
+    // the runner-state block (before the needs step 3f in code order)
+    // because it needs the runner snapshot; a tick whose runner-state
+    // read failed skips it entirely rather than guessing from a stale
+    // snapshot.
+    {
+      const scanErrors: string[] = [];
+      // `runner` is non-null here (this block runs inside `if (runner)`),
+      // but TS resets `let` narrowing across the awaits in step 3e, so
+      // the optional chain is for the type checker only.
+      const unjobbed = findUnjobbedInventions(
+        options.dreamsDir ?? DEFAULT_DREAMS_DIR,
+        runner?.jobs ?? [],
+        scanErrors,
+      );
+      for (const error of scanErrors) summary.errors.push(error);
+      const next = unjobbed[0];
+      if (next && dreamworkInserts.length < MAX_DREAMWORK_JOBS_PER_TICK) {
+        if (options.dryRun) {
+          options.log(
+            `[dry-run] would create dreamwork job for ${next.name} from ${next.dreamId}`,
+          );
+        } else {
+          try {
+            const buildFn =
+              options.buildDreamworkJobFn ??
+              ((lineagePath: string, invention: string) =>
+                buildDreamworkJob(lineagePath, invention));
+            const job = await buildFn(next.lineagePath, next.name);
+            const jobId = typeof job['id'] === 'string' ? job['id'] : '';
+            if (jobId !== dreamworkJobId(next.name)) {
+              throw new Error(
+                `bridge built job ${jobId || '(no id)'} for ${next.name}, expected ${dreamworkJobId(next.name)}`,
+              );
+            }
+            dreamworkInserts.push({
+              jobId,
+              insert: { job, dreamId: next.dreamId, invention: next.name },
+            });
+            options.log(
+              `loop-driver: dreamwork job ${jobId} for ${next.name} (${next.dreamId}) — queued for front-insert`,
+            );
+          } catch (err) {
+            const message = `dreamwork job build failed for ${next.name} (${next.dreamId}): ${err instanceof Error ? err.message : String(err)}`;
+            summary.errors.push(message);
+            options.log(`loop-driver: ${message}`);
+          }
+        }
+      }
+    }
     }
   }
 
@@ -1945,24 +2224,32 @@ export async function tick(options: TickOptions): Promise<TickResult> {
   }
 
   // 5. Apply batched runner enforcements (one stop/edit/restart per tick).
+  // Dreamwork inserts ride the same window: they were collected by
+  // step 3g and are applied here, never in their own stop/restart.
   const pending = state.pending_enforcements;
-  if (pending.length > 0) {
-    const edits: RunnerEdit[] = pending.map((item) => ({
-      jobId: item.job_id,
-      ...(item.status !== undefined ? { status: item.status } : {}),
-      ...(item.enabled !== undefined ? { enabled: item.enabled } : {}),
-    }));
+  const edits: RunnerEdit[] = pending.map((item) => ({
+    jobId: item.job_id,
+    ...(item.status !== undefined ? { status: item.status } : {}),
+    ...(item.enabled !== undefined ? { enabled: item.enabled } : {}),
+  }));
+  const allEdits = [...edits, ...dreamworkInserts];
+  if (pending.length > 0 || dreamworkInserts.length > 0) {
     if (options.dryRun) {
       for (const edit of edits) {
         options.log(
           `[dry-run] would enforce runner edit: job ${edit.jobId} ${edit.status ? `status=${edit.status} ` : ''}${edit.enabled !== undefined ? `enabled=${edit.enabled}` : ''}`,
         );
       }
+      for (const edit of dreamworkInserts) {
+        options.log(
+          `[dry-run] would insert dreamwork job ${edit.jobId} behind the ballots`,
+        );
+      }
     } else {
       try {
         const result = options.applyEditsFn
-          ? await options.applyEditsFn(edits)
-          : await applyRunnerEdits(edits);
+          ? await options.applyEditsFn(allEdits)
+          : await applyRunnerEdits(allEdits);
         for (const edit of result.applied) {
           state.pending_enforcements = state.pending_enforcements.filter(
             (item) => item.job_id !== edit.jobId,
@@ -1972,6 +2259,16 @@ export async function tick(options: TickOptions): Promise<TickResult> {
             summary.jobs_disabled += 1;
             const mapped = Object.values(state.cycles).find((c) => c.job_id === edit.jobId);
             if (mapped) mapped.one_off_disabled_at = now;
+          }
+          if (edit.insert !== undefined) {
+            state.dreamwork_created[edit.jobId] = {
+              job_id: edit.jobId,
+              dream_id: edit.insert.dreamId,
+              invention: edit.insert.invention,
+              created_at: now,
+            };
+            summary.dreamwork_jobs_created += 1;
+            options.log(`loop-driver: dreamwork job ${edit.jobId} created and front-inserted`);
           }
         }
         options.log(`loop-driver: enforcement applied — ${result.detail}`);
@@ -2054,6 +2351,7 @@ function parseArgs(argv: string[]): TickOptions {
     deploysDir: argValue(argv, '--deploys-dir') ?? DEFAULT_DEPLOYS_DIR,
     failuresDir: argValue(argv, '--failures-dir') ?? DEFAULT_FAILURES_DIR,
     needsDir: argValue(argv, '--needs-dir') ?? DEFAULT_NEEDS_DIR,
+    dreamsDir: argValue(argv, '--dreams-dir') ?? DEFAULT_DREAMS_DIR,
     controlPlane: argValue(argv, '--control-plane') ?? DEFAULT_CONTROL_PLANE,
     runnerStateUrl: argv.includes('--skip-runner-state')
       ? null
@@ -2085,6 +2383,7 @@ async function main(): Promise<number> {
         `${summary.feedback_created} feedback dreams, ${summary.stuck_jobs_seen} stuck jobs seen, ` +
         `${summary.stuck_dreams_seeded} stuck dreams seeded, ${summary.need_dreams_seeded} need dreams seeded, ` +
         `${summary.dream_runs_started} runs started, ${summary.dream_runs_completed} runs completed, ` +
+        `${summary.dreamwork_jobs_created} dreamwork jobs created, ` +
         `${summary.errors.length} errors`,
     );
     return 0;

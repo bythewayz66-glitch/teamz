@@ -79,6 +79,7 @@ function stateWith(cycles: Cycle[]): LoopState {
     pending_enforcements: [],
     stuck_seeds: {},
     pending_dream_runs: [],
+    dreamwork_created: {},
     last_tick: null,
   };
   for (const c of cycles) state.cycles[c.record_id] = c;
