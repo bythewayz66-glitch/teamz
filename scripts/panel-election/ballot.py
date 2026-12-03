@@ -258,6 +258,16 @@ def build_job(voter_agent_id, voter_short, voter_reason, ts=None):
         "managerAgentId": MANAGER_AGENT_ID,
         "stages": [
             {
+                # The runner's deserializeJob (runner.mjs) requires the
+                # stage NAME under the key "stage" — it reads p.stage and
+                # throws "unknown stage undefined" otherwise. ballot.py
+                # used to emit only "name" here, so the runner dropped
+                # all 107 ballot jobs on load (114 "dropped an unreadable
+                # job" warnings in runner.log, Dec 3 02:21 + 02:47 MST)
+                # and the next checkpoint save wiped them from state.json.
+                # "name" is kept alongside "stage" for ballot.py's own
+                # validation and tests, which read stage["name"].
+                "stage": "design",
                 "name": "design",
                 "agentId": voter_agent_id,
                 "prompt": prompt,
@@ -342,7 +352,11 @@ def validate_job(job, agent_ids):
     idx = {name: i for i, name in enumerate(STAGE_LIFECYCLE)}
     seen = set()
     for stage in stages:
-        name = stage["name"]
+        # The runner deserializes on p.stage, not p.name — a stage
+        # without "stage" is dropped as unreadable (see build_job).
+        if "stage" not in stage:
+            raise ValueError("job %s stage missing 'stage' key (runner requires it)" % job["id"])
+        name = stage["stage"]
         if name not in idx:
             raise ValueError("job %s stage %r not in lifecycle" % (job["id"], name))
         if name in seen:

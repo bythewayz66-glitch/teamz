@@ -86,6 +86,11 @@ def test_job_shape():
         assert len(job["stages"]) == 1
         stage = job["stages"][0]
         assert stage["name"] == "design"
+        # Regression (Dec 3, 2026): the runner deserializes on p.stage.
+        # ballot.py used to emit only "name", so the runner dropped all
+        # 107 ballot jobs as unreadable ("unknown stage undefined") and
+        # the next checkpoint save wiped them from state.json.
+        assert stage["stage"] == "design"
         assert stage["agentId"] == agent_id
         assert stage["prompt"]
         assert stage["expectedOutput"]
@@ -121,7 +126,16 @@ def test_validate_rejects_empty_prompt():
 
 def test_validate_rejects_out_of_lifecycle_stage():
     job = ballot.build_job(*ballot.VOTERS[0])
-    job["stages"][0]["name"] = "vote"
+    job["stages"][0]["stage"] = "vote"
+    with pytest.raises(ValueError):
+        ballot.validate_job(job, AGENT_IDS)
+
+
+def test_validate_rejects_missing_stage_key():
+    # Regression (Dec 3, 2026): a stage without "stage" is dropped by
+    # the runner as unreadable, so validation must reject it here.
+    job = ballot.build_job(*ballot.VOTERS[0])
+    del job["stages"][0]["stage"]
     with pytest.raises(ValueError):
         ballot.validate_job(job, AGENT_IDS)
 
