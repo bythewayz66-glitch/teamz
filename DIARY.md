@@ -3,6 +3,75 @@
 A running record of what changed in this repo and why. Newest first.
 Dates are in Jesse's time (MST).
 
+## 2026-12-02 — Looped pipeline: Slack daily digest + loop driver + failure path (Jesse's loop)
+
+The looped pipeline (dreamz → teamz → reviewer → github → jnet1 → slack → dreamz) now has its driver, its Slack stage, and its failure path. Branch `loop/slack-notifier-driver`.
+
+- **Slack is a DAILY DIGEST, not a ping per release (Jesse, Dec 2 ~18:35).** `scripts/loop-digest.ts` runs once a day at 19:00 America/Denver from jnet1 cron (`0 19 * * * ... loop-digest.mjs --once`), reads `/opt/mem20/store/loop/state.json`, and posts one briefing to #mem20updates via the Teamz webhook: verified improvements today (only cycles the driver live-verified that Denver day), tomorrow's plan (the loop's actual queue: open + parked cycles), and needs-a-fix (parked cycles with stage + error). Empty ledger → no post, silence instead of noise. One posted digest per date (re-runs don't re-post). `--draft` composes + writes the draft file and posts nothing. The digest NEVER carries decisions as open questions for Jesse — decisions route to the Reviewer (see below); it has no decisions section by design.
+- **Loop driver (`scripts/loop-driver.ts`, 5-minute tick on jnet1).** State machine over dreamz → teamz → reviewer → github → jnet1 → slack → feedback; state in `/opt/mem20/store/loop/state.json` (atomic writes, pid lock). Upstream stages advance from deploy records (the deploy step's proof); intake live-verifies each record's live URL at once. The tick executes only the feedback step (POST /api/dreams with the seed from the deploy record) once the digest has covered the cycle; the slack stage is completed by the digest job. Idempotent: a stage never runs twice for the same invention; dry-run posts/creates/writes nothing.
+- **Failure path (Jesse's rule, contract: `~/workspace/your_files/dreamworks-team-job-spec.md` §5).** On any failure: record the evidence in state, create a problem-dream via POST /api/dreams (seed carries invention + what failed + error/behaviour, plus tried / hypothesis-labelled cause / acceptance from the §5.4 report), park the cycle `awaiting-fix-dream`, never retry the failed stage. The driver consumes PROBLEM-DREAM reports from live runner state (marker line + JSON block in run outputs), counts trigger 2 (2+ consecutive failed runs of the same stage), and enforces the job side in one batched stop/backup/edit/restart per tick: failed jobs → status `failed` (terminal in code: startStage refuses it, isJobDue excludes it, resumeJob can't touch it), finished one-off jobs (interval 60000, done) → `enabled: false` against the auto-reset rule (commit 2ca413b). Only jobs attributable to a loop cycle are ever touched; a re-cycled job is surfaced, never silently re-disabled. A Reviewer denial is triage rework, never a problem-dream. The driver cannot reliably detect dreamz or deploy-half jnet1 failures alone — those come via failure records/reports, stated in the code, not pretended.
+- **Decision routing (Jesse, Dec 2 ~18:44).** `DECISION_ROUTING`: when a job/stage surfaces a decision it goes to the Reviewer through the loop's Reviewer stage, never to Jesse — including ce 4.0 D1/D2/D3, which are the Reviewer's call. A decision is not a failure. Jobs parked `awaiting_approval` are recorded once in `decisions_routed` and left with the Reviewer.
+- **Send path, resolved from evidence.** The unattended loop posts through the Teamz webhook (slack-poster.ts, /etc/teamz-slack.env on jnet1, #mem20updates C0CMLA7GQKS — verified live Dec 2: bot messages in-channel minutes apart). The Muse Slack connector is NOT the loop path (sends ask for approval by default, no documented preapproval). Jesse's DM is verified (user U0CLTQYF40Z, playtorawx / JAYSON, playtorawx@gmail.com, workspace owner) but unused by the loop.
+- **Tests:** 47 passed across loop-driver (25), loop-feedback, loop-digest, slack-poster tests; `tsc --noEmit` clean for these files. (`scripts/meeting-watch.ts`, another worker's untracked file, has pre-existing typecheck errors — untouched.) Deploy: `dist/loop-driver.mjs` + `dist/loop-digest.mjs` → `/opt/teamz-runner/`; crons: driver every 5 min, digest 19:00 daily. First real digest post: tonight 19:00; the feedback dream for the pipeline cycle follows on the next driver tick after it.
+
+## 2026-12-02 — Dream → Teamz bridge + approval → live (loop: dreamz → teamz → reviewer → github → jnet1 → slack → dreamz)
+
+New: `scripts/dream-bridge/` — `dream_bridge.py` (invention → Teamz job), `deploy_on_approval.py` (Reviewer approval → deploy + record), `test_dream_bridge.py` (24 tests, all green), `README.md` (design, both record schemas, proven vs pending). Branch `dream-bridge`.
+
+- **Bridge:** reads a landed invention from a lineage file and writes a real job into live runner state by the stop/backup/edit/restart procedure. Job shape is the canonical contract from `~/workspace/your_files/dreamworks-team-job-spec.md`: 5 stages design → build → implement → upgrade → document, one Dreamworks member per stage (backend-architect, test-automation-engineer, minimal-change-engineer, atlas, technical-writer), `managerAgentId: null`, `conv-build-room`, `workdir: /opt/mem20`, `schedule: interval 60000` (`manual` never fires on the runner). The generated job was validated through the real `deserializeJob` (esbuild bundle) — it round-trips unchanged. Timestamps are stamped at write time, never copied from existing jobs (live jobs carry timestamps ~367 days ahead of the jnet1 clock).
+- **First real job:** `job-dreamwork-testparitydriftmonitor` ("Build TestParityDriftMonitor", from dream `dream-20261202-174828-9c8ad6`) created in live state and verified present after restart. It runs through the normal slow flow from here.
+- **Approval → live:** after the Reviewer approves and the governed push merges, the deploy script verifies the SHA against origin/main + the file in `/opt/mem20`, restarts the serving service (`mcp/` → `mcp-server.service`, health + ready checks; docs → no restart), and writes a `DeployRecord` in the exact schema `loop-notifier.ts` parses, to `/opt/mem20/store/loop/deploys/`. Trigger: root cron every 15 min on jnet1. Proven in dry-run against the real already-pushed `job-push-path-verify`, plus a real deploy record for it.
+- **Failure path (Jesse's rule):** when an invention doesn't work, no blind troubleshooting. Stage prompts carry the `PROBLEM-DREAM: <inventionId>` + JSON report contract (spec §5.4); the deploy verify step is a failure detector that writes a failure record to `/opt/mem20/store/loop/failures/` (schema in the README, with a pre-built `problem_dream_seed` ≤4000 chars for the driver to POST verbatim) and stops — no retry. `dream_bridge.py from-failure` builds the fix job from a failure record + fix lineage (`job-dreamwork-fix-<slug>`).
+- **Handoffs to the loop driver (not built here):** set `enabled: false` once a one-off reaches `done` (auto-reset, spec §3.4 — the deploy script survives the reset via a GitHub-API SHA recovery path, but the re-cycle must still be stopped); enforce PROBLEM-DREAM (set the job `failed`, seed the problem-dream); intake `/opt/mem20/store/loop/failures/`.
+- **Scope note:** the governed push serves `/opt/mem20` only. TestParityDriftMonitor is a mem20-ce Rust-port tool and mem20-ce is a separate repo — the job prompt tells the agent to stage a spec/design patch naming the right home instead of faking the implementation into mem20.
+
+## 2026-12-02 — Dreamworks team defined (loop: dreamz → teamz → reviewer → github → jnet1 → slack → dreamz)
+
+Teamz has no "team" object anywhere in code (no `Team` type, no `teams` key in
+`RunnerState`, `loadRunnerState` strips unknown state keys; the Orchestrator and Reviewer
+are roster agents, not modules), so Dreamworks is defined in its only real form: a named
+set of existing live agents in the Build Room (`conv-build-room`), reached by jobs naming
+them per stage. No new agents were created — the roles already exist with the right skills
+and permissions, and the fleet is under 429 pressure.
+
+- **Members (verified live in state.json, 107 agents / 163 jobs):** design
+  `agent-backend-architect`, build (test-first) `agent-test-automation-engineer`,
+  implement `agent-minimal-change-engineer`, upgrade (governed push command stage)
+  `agent-atlas`, document `agent-technical-writer`. Oversight: `agent-orchestrator`,
+  `agent-reviewer`, `agent-triage`, `agent-qa-tester` (alternate tester, via @mention).
+  `managerAgentId` stays `null` (null on all 163 live jobs); assignment is per-stage
+  `agentId`. Canonical chain `design → build → implement → upgrade → document`
+  (fallback `implement → upgrade → document`, the dominant live pattern, 158 jobs).
+- **Docs:** `docs/DREAMWORKS.md` (team definition) and the job contract
+  `~/workspace/your_files/dreamworks-team-job-spec.md` (canonical record shape validated
+  against `createJob`/`deserializeJob` and the live job `job-push-path-verify`; schedule
+  `interval 60000` for one-off builds — `manual` never fires on the server runner — plus
+  the auto-reset hazard: current code re-cycles a finished recurring job, so the loop
+  driver must set `enabled: false` once a one-off reaches `done`). No code changed, so no
+  tests run. First bridge job (`TestParityDriftMonitor`) not yet in state at verification
+  time — the team is ready to receive it.
+- **Jesse's rule (Dec 2): a broken invention goes back to dreamz, no blind troubleshooting.**
+  Recorded in the job spec §5: the team reports the failure with evidence
+  (`PROBLEM-DREAM: <inventionId>` + report JSON in the stage-run output) and stops; the
+  loop driver sets the job `failed` (terminal — nothing in the runner ever sets `failed`,
+  and a failed job never resumes) and files it as a problem-dream seed; the fix returns as
+  a new invention → new job. Distinct from stage retry (transient, uncapped, same agent),
+  Reviewer denial → triage rework (assumes the invention is good), and transient park.
+  Normal in-stage debugging is still fine; the rule bites when the invention as a whole
+  doesn't work or its acceptance fails.
+- **Flagged, not fixed:** live job `job-push-path-verify` carries `createdAt`/`lastRunAt`
+  ~367 days ahead of the jnet1 clock — do not copy timestamps from existing jobs; stamp
+  from `Date.now()` at write time.
+
+## 2026-11-30 — Gate prompt: verdict first, verify rule scoped out (Jesse: "Yes, tighten the gate prompt")
+
+The Reviewer kept answering gate requests with investigations instead of a verdict — three times on Nov 30 (surface.json 527-vs-546 counts at 09:07 and 12:22, "mem20personalcognitivesearchz" SKU naming at 14:21) — so `gateRound` threw "unreadable Reviewer reply" and the rework was never sent. Two root causes, both in the prompt, not the parser: the VERIFY-BEFORE-YOU-DECIDE rule told the Reviewer to check every factual claim with `repo_read` before deciding (right for judging finished stage output, wrong for judging a task prompt), and `DOCS_RULE` still carried the stale surface counts (527 tools / 135 domains vs live 546 / 138), so the Reviewer "found" a discrepancy and went digging.
+
+- **`assignmentReviewPrompt` (`scripts/runner-lib.ts`)**: the verdict format now leads the prompt ("That line is your whole reply — no investigation report, no questions, no research notes") and repeats at the end; the verify rule is explicitly scoped out for assignment reviews ("it does NOT apply here. Do not call repo_read, do not check catalog ids or counts"); a claim that looks wrong is now a reason to DENY with that reason, never a reason to go check it. The standing-rules line lost its "verify every claim" sentence (that belongs to the agent doing the work, not the Reviewer judging the prompt).
+- **`DOCS_RULE`**: surface counts corrected 527/135 → 546/138, verified against the live surface.json. The verify rule itself is untouched — `stageReviewPrompt` still carries it, where it earned its place after the invented-SKU incident.
+- **Tests**: new assertions in `runner-flows.test.ts` lock the scoping in (verdict-first line, "does NOT apply here", "Do not call repo_read", "DENY it with that reason", and the old verify sentence absent). Full suite 798 passed, typecheck clean.
+- **Deploy**: DONE + VERIFIED Nov 30 ~15:48 MST — commit 0d74d28 pushed to teamz main; bundle rebuilt (`npm run build:runner` → `dist/runner.mjs`, md5 ea3e629bc61fe23491b4f5e58179bb37); copied to `/opt/teamz-runner/runner.mjs` (md5 match, new strings present); service restarted, new process PID 1137790, fresh tick 1 started 15:48:11. The first gate verdict under the new prompt is being watched (poll running) — that is the live proof the fix works. (DIARY.md itself was left uncommitted here: another chat's "19 approvals" correction was already dirty in the file.)
+
 ## 2026-11-30 — The public UI finally shows the live runner (Jesse: "Do it, i want it to stay current with the runner always")
 
 Jesse's complaint was exact: "I havnt been seeing your changes." The
@@ -41,17 +110,28 @@ The work was real; the screen was a photograph of a demo.
 - **Deploy**: `install-teamz-ui.sh` from `/tmp/teamz-ui-deploy/`
   (dist + serve_teamz.py + teamz-ui.service), then verify live in a
   real browser: no "runner not reached" banner, 107 agents, 163 jobs,
-  19 approvals, today's real usage.
+  today's real usage. (The "19 approvals" originally listed here was
+  the count of decided approval records, not waiting ones — see the
+  correction in the follow-up below.)
 - **Follow-up the browser check caught (same morning)**: the
-  Approvals queue still read "Nothing waiting" while the runner held
-  19 — the queue only ever read this tab's localStorage approvals,
-  never the server's. `runnerState.ts` now normalises the server's
-  approval records to `ApprovalRequest`s, and `JobsPanel` merges the
-  runner's pending requests into the queue, read-only and marked
-  "(server runner)" — they are decided by the Reviewer, not from this
-  tab, and there is no public write path to the runner. The waiting
-  count is local + server. Tests 798 passed (one new approvals
-  normalisation case).
+  Approvals queue still read "Nothing waiting" — the queue only ever
+  read this tab's localStorage approvals, never the server's.
+  `runnerState.ts` now normalises the server's approval records to
+  `ApprovalRequest`s, and `JobsPanel` merges the runner's pending
+  requests into the queue, read-only and marked "(server runner)" —
+  they are decided by the Reviewer, not from this tab, and there is
+  no public write path to the runner. The waiting count is local +
+  server. Tests 798 passed (one new approvals normalisation case).
+  **Correction (Nov 30 ~10:23): the "19 approvals" that motivated
+  this fix was a misread — the runner's 19 approval records are all
+  already decided (14 denied, 5 approved, 0 pending), so the queue
+  correctly shows "Nothing waiting" and the deployed bundle (verified
+  live: the new code is in index-CkKOlO5D.js) changes nothing visible
+  until a new request actually waits. The fix is still the right
+  wiring — a future pending request will now show. Separately, 4 jobs
+  sit at "awaiting_approval" because their upgrade approvals were
+  denied; the Orchestrator calls them "waiting for reassignment", not
+  waiting for approval.
 
 ## 2026-11-29 — Truth-check: agents prove "done" to mem20, not to themselves
 
