@@ -3,6 +3,7 @@ import {
   buildBriefPrompt,
   buildDebriefPrompt,
   buildMeetingChatRequest,
+  DREAMZ_DECISION_RULE,
   meetingLink,
   qualifiesForAttendance,
   summarizeMeeting,
@@ -90,6 +91,14 @@ describe('buildBriefPrompt — honest async wording', () => {
     expect(prompt).toContain('Paula Medina');
     expect(prompt).toContain('Water rates on the agenda');
   });
+
+  it('carries the dreamz rule: no dreamz decisions to Jesse, in any form', () => {
+    const prompt = buildBriefPrompt(MEETING);
+    expect(prompt).toContain(DREAMZ_DECISION_RULE);
+    expect(prompt).toContain('Jesse makes no more decisions about the dreamz system');
+    expect(prompt).toContain('route it to the Reviewer');
+    expect(prompt).toContain('not a decision channel for dreamz');
+  });
 });
 
 describe('buildDebriefPrompt — decisions first, from the record', () => {
@@ -100,6 +109,12 @@ describe('buildDebriefPrompt — decisions first, from the record', () => {
     expect(prompt).toContain('OPEN QUESTIONS');
     expect(prompt).toContain('Paula: the rate stays.');
     expect(prompt).toContain('from the real record below, not from the invite');
+  });
+
+  it('carries the dreamz rule into the debrief too', () => {
+    const prompt = buildDebriefPrompt(MEETING, 'Paula: the rate stays. Jesse: noted.');
+    expect(prompt).toContain(DREAMZ_DECISION_RULE);
+    expect(prompt).toContain('never in this meeting');
   });
 });
 

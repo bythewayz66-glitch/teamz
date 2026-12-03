@@ -117,6 +117,26 @@ organizer's Drive, attached to the event).
   events in the 30 days before Dec 2, 2026 and zero in the 14 days
   after. The first real meeting is still to come.
 
+## The dreamz rule (Jesse, Dec 2, 2026)
+
+Jesse makes **no more decisions about the dreamz system**. Dreamz
+decisions resolve internally — by the Reviewer or by system rules —
+never by Jesse, and never in a meeting. Meetings are for Jesse to
+hear and attend, not a decision channel for dreamz.
+
+This design touches that rule in exactly one place, and it is
+guarded there: the Orchestrator and the Reviewer sit in the
+dreamz → teamz → reviewer loop, so a meeting brief to either of
+them could otherwise surface a dreamz item as a question for Jesse.
+It cannot do that now — every brief and debrief prompt carries
+`DREAMZ_DECISION_RULE` (`src/lib/meetingAttendance.ts`): no dreamz
+decision comes to Jesse as a question, a talking point, or an
+action; a dreamz item needing a decision is routed to the Reviewer
+in one line. The rule is in the prompt itself (not just this doc)
+because the prompt is the only instruction the dispatched agent
+receives. A meeting *about* dreamz is still fine — Jesse hearing
+status is attendance; Jesse being asked to decide is not.
+
 ## Gaps — what it needs from Jesse
 
 1. **Which meetings.** The watcher is gated off (`enabled=false`)

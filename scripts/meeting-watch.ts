@@ -30,6 +30,13 @@
  *     brief prompt says so in plain words ("ASYNC ATTENDANCE, NOT A
  *     LIVE JOIN"). A live presence would need a Meet bot + media
  *     pipeline + Jesse's decision — see docs/MEETING_ATTENDANCE.md.
+ *   - It never uses a meeting to bring Jesse a dreamz decision.
+ *     Jesse's rule (Dec 2, 2026): he makes no more decisions about
+ *     the dreamz system; dreamz decisions resolve internally
+ *     (Reviewer or system rules). The rule is carried in every brief
+ *     and debrief prompt (DREAMZ_DECISION_RULE in
+ *     src/lib/meetingAttendance.ts) — meetings are for Jesse to hear
+ *     and attend, not a decision channel for dreamz.
  *   - It never dispatches for a meeting Jesse has not enabled. The
  *     config gate is the point: `enabled` defaults to false, so the
  *     first runs are watch-only (list what WOULD be briefed). Only

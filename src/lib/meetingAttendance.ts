@@ -42,6 +42,15 @@
  * is the watcher's caller's job, gated on Jesse's say-so about the
  * channel — this module only builds the dispatch.
  *
+ * It also never uses a meeting to bring Jesse a dreamz decision.
+ * Jesse's rule (Dec 2, 2026): he makes no more decisions about the
+ * dreamz system; dreamz decisions resolve internally (Reviewer or
+ * system rules). The DREAMZ_DECISION_RULE below is carried in every
+ * brief and debrief prompt for exactly that reason — the prompt is
+ * the only instruction the dispatched agent receives. A meeting
+ * about dreamz is fine (Jesse hearing status); a meeting as a
+ * decision channel for dreamz is not.
+ *
  * A real invite has not yet flowed through this path: Jesse's
  * connected calendar (bythewayz66@gmail.com, primary — his only
  * calendar) held zero events in the 30 days before Dec 2, 2026 and
@@ -54,6 +63,24 @@ import {
   type RunnerAgent,
 } from '../../scripts/runner-lib';
 import { DEFAULT_ATTENDING_AGENT_ID } from './seniorAgents';
+
+/**
+ * The dreamz rule (Jesse, Dec 2, 2026): Jesse makes NO MORE decisions
+ * about the dreamz system. Dreamz decisions resolve internally — by
+ * the Reviewer or by system rules — never by Jesse, and never in a
+ * meeting. Meetings are for Jesse to hear and attend, not a decision
+ * channel for dreamz. So a brief must never turn a dreamz item into a
+ * question or talking point for Jesse, and a debrief must never
+ * present a dreamz decision as needing him. The rule lives in the
+ * prompts themselves because the prompt is the only instruction the
+ * dispatched agent receives — a doc note alone would never reach it.
+ */
+export const DREAMZ_DECISION_RULE =
+  'DREAMZ RULE (Jesse, Dec 2, 2026): Jesse makes no more decisions about the dreamz system. ' +
+  'Dreamz decisions resolve internally — by the Reviewer or by system rules — never by Jesse, and never in this meeting. ' +
+  'Do not bring a dreamz decision to him as a question, a talking point, or an action for him. ' +
+  'If a dreamz item needs a decision, route it to the Reviewer in one line and move on. ' +
+  'This meeting is for Jesse to hear and attend, not a decision channel for dreamz.';
 
 /** The subset of a Google Calendar event the watcher needs. */
 export interface CalendarMeeting {
@@ -143,6 +170,8 @@ export function buildBriefPrompt(event: CalendarMeeting): string {
     'You are NOT in this meeting and you cannot hear or speak in the live call. Do not claim you attended it live.',
     'Your job is to prepare Jesse for it: read the invite below and return (1) what he should get out of this meeting, (2) the questions he should raise, phrased so he can ask them himself, (3) risks or decisions to watch for, (4) any talking points for him to carry in. Keep it short — a page at most.',
     '',
+    DREAMZ_DECISION_RULE,
+    '',
     `Meeting: ${event.summary ?? '(no title)'}`,
     `Starts: ${event.start?.dateTime ?? event.start?.date ?? 'unknown'} — ends: ${event.end?.dateTime ?? event.end?.date ?? 'unknown'}`,
     `Location: ${event.location ?? 'none listed'}`,
@@ -165,6 +194,8 @@ export function buildDebriefPrompt(event: CalendarMeeting, transcript: string): 
   return [
     'MEETING DEBRIEF — from the real record below, not from the invite.',
     'Turn this transcript/notes into: (1) DECISIONS — what was actually decided, not what was discussed, with the speaker where it helps verify it; (2) ACTIONS — each with an owner and a date, and flag any action nobody owns; (3) OPEN QUESTIONS. If accounts in the record disagree, quote the passage and say so instead of inventing agreement. If the record is partial or garbled, say so plainly.',
+    '',
+    DREAMZ_DECISION_RULE,
     '',
     `Meeting: ${event.summary ?? '(no title)'} — ${event.start?.dateTime ?? event.start?.date ?? 'unknown'}`,
     attendeeLines(event),
