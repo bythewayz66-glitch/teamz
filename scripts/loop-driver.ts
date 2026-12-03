@@ -31,7 +31,7 @@
  *   has covered the cycle.
  *
  * State lives on jnet1 with the loop, not in a git checkout:
- *   /opt/mem20/store/loop/state.json   — the ledger (this file)
+ *   /opt/mem20/store/loop/state/state.json   — the ledger (this file)
  *   /opt/mem20/store/loop/deploys/     — deploy records (*.json)
  *   /opt/mem20/store/loop/failures/    — failure records (*.json)
  *   /opt/mem20/store/loop/digests/     — digest drafts + sent records
@@ -146,6 +146,17 @@
  * never questions. Concretely, a job parked `awaiting_approval` is the
  * Reviewer's queue: the driver records the routing (decisions_routed,
  * one entry per job) and leaves the job alone.
+ * Dreamz decisions go further (Jesse, Dec 2, 2026 — his last decision
+ * on the dreamz system): Jesse makes NO MORE decisions about dreamz.
+ * They resolve internally — by the Reviewer (DREAMZ_DECISIONS:
+ * reviewer_decides) or by the system's own rules
+ * (system_rules_decide) — and are never brought to Jesse. The driver
+ * never parks a dreamz decision awaiting Jesse, never creates an
+ * approval card or question for him about dreamz, and never routes one
+ * to the digest. Pending items awaiting his yes are NOT re-asked: the
+ * pocket-library test dream (dream-20261202-051205-4bdc2f) stays unrun,
+ * queued behind the grounded reprogram. The driver never touches an
+ * existing dream at all — it only creates new ones.
  *
  * --- JOB ENFORCEMENT (the driver is the enforcement point) ---
  * `failed` is terminal in the runner code: startStage refuses it
@@ -240,6 +251,57 @@ export const DECISION_ROUTING = {
   never: 'jesse',
   decisions_are_not_failures: true,
   digest_rule: 'the daily digest never carries decisions as open questions for Jesse',
+} as const;
+
+/**
+ * Dreamz decisions (Jesse, Dec 2, 2026 — his last decision on the
+ * dreamz system): Jesse makes NO MORE decisions about dreamz. Every
+ * dreamz decision resolves internally — by the Reviewer or by the
+ * system's own rules — and is never brought to Jesse. The driver never
+ * parks a dreamz decision awaiting Jesse, never creates an approval
+ * card or question for him about dreamz, and never routes a dreamz
+ * decision to the digest as an open question. The digest stays
+ * informational only.
+ *
+ * Who decides what:
+ * - The Reviewer decides: whether an invention is accepted for building
+ *   (the invention→job bridge gates on Reviewer approval); scope and
+ *   architecture calls that change what gets built — ce 4.0 D1 (the
+ *   self-model/affective/procedural defer), D2 (the #13 per-module
+ *   scope-outs), D3 (the numpy-only vector backend); whether a failed
+ *   invention's fix is good enough to re-enter the loop.
+ * - The system's own rules decide: dream scheduling and cadence (idle
+ *   turns, the dream lock); seed selection (the grounded-dreamer corpus
+ *   rules); scoring thresholds (fidelity/omission acceptance in the
+ *   engine); hollow-lineage refusal (the engine refuses to promote a
+ *   hollow dream); which series/corpus the dreamer reads.
+ * - Jesse decides: nothing about dreamz anymore. His only touchpoint is
+ *   the daily briefing, informational only.
+ *
+ * Pending dreamz items that were awaiting his yes are NOT re-asked. The
+ * pocket-library test dream (dream-20261202-051205-4bdc2f) stays as it
+ * is — unrun, queued behind the grounded reprogram — and is never
+ * re-asked. The driver never touches an existing dream at all: it only
+ * creates new dreams via POST /api/dreams; it never starts, runs, edits,
+ * or asks about one that already exists.
+ */
+export const DREAMZ_DECISIONS = {
+  reviewer_decides: [
+    'whether an invention is accepted for building',
+    'ce 4.0 D1: self-model/affective/procedural defer',
+    'ce 4.0 D2: #13 per-module scope-outs',
+    'ce 4.0 D3: numpy-only vector backend',
+    'whether a failed invention fix is good enough to re-enter the loop',
+  ],
+  system_rules_decide: [
+    'dream scheduling and cadence (idle turns, the dream lock)',
+    'seed selection (grounded-dreamer corpus rules)',
+    'scoring thresholds (fidelity/omission acceptance)',
+    'hollow-lineage refusal',
+    'which series/corpus the dreamer reads',
+  ],
+  jesse_decides: [] as string[],
+  never_reask: ['dream-20261202-051205-4bdc2f'],
 } as const;
 
 /** Failure evidence as recorded on a parked cycle. */
