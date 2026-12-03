@@ -12,6 +12,7 @@ import {
   FAILURE_DETECTION,
   findUnjobbedInventions,
   frontInsertIndex,
+  JESSE_SEEDED_DREAM_IDS,
   consumeNeedFile,
   countConsecutiveFailedRuns,
   detectStuckJobs,
@@ -1121,6 +1122,92 @@ describe('loop driver — dreamwork jobs first in line', () => {
     expect(findUnjobbedInventions(join(h.root, 'no-such-dreams'), [], missingErrors)).toEqual([]);
     expect(missingErrors).toHaveLength(1);
     expect(missingErrors[0]).toContain('dream store unreadable');
+  });
+
+  it('skips Jesse-seeded dreams by id — seed_source cannot tell them apart', () => {
+    // The Jesse-seeded set is the same 12 ids the dreamer watch uses.
+    expect(JESSE_SEEDED_DREAM_IDS.size).toBe(12);
+    expect(JESSE_SEEDED_DREAM_IDS.has('dream-20261201-193348-b0e1ff')).toBe(true);
+    expect(JESSE_SEEDED_DREAM_IDS.has('dream-20261202-182107-9772cb')).toBe(true);
+    const dir = dreamsDir();
+    // Jesse-seeded first dream, live shape: seed_source null, kind active.
+    writeLineage(dir, 'dream-20261201-193348-b0e1ff', ['MicrosaleWidget'], {
+      kind: 'active',
+      seed: 'A saas marketplace provided by mem20',
+      seed_source: null,
+    });
+    // Jesse-seeded polyglot dream, live shape: seed_source {} — the same
+    // empty object the own-invention problem dreams carry, so a
+    // "non-empty seed_source" filter would NOT skip this one.
+    writeLineage(dir, 'dream-20261202-174828-9c8ad6', ['PolyglotWidget'], {
+      kind: 'active',
+      seed: 'mem20 core edition 4.0, fully implemented natively in seven languages',
+      seed_source: {},
+    });
+    // A non-seeded dream with inventions is still picked up.
+    writeLineage(dir, 'dream-20261203-020000-aaaaaa', ['WidgetSorter']);
+    const found = findUnjobbedInventions(dir, [], []);
+    expect(found.map((item) => item.name)).toEqual(['WidgetSorter']);
+  });
+
+  it('still picks up own problem, grounded, and idle dreams', () => {
+    const dir = dreamsDir();
+    // Own-invention problem dream, live shape: seed_source {}, kind active,
+    // seed starting "Problem dream:" — must NOT be skipped.
+    writeLineage(dir, 'dream-20261203-030001-08aba1', ['GatewayCircuitBreakerMcp'], {
+      kind: 'active',
+      seed: 'Problem dream: Stuck job job-website-currency: Website currency check failed at teamz (design) — dream the fix.',
+      seed_source: {},
+    });
+    // Grounded dream, live shape: seed_source {kind: 'series', ...}.
+    writeLineage(dir, 'dream-20261202-181324-491788', ['SeriesWidget'], {
+      kind: 'idle_idea',
+      seed: '[cartoon — docs/series/cartoon/index.html]\nThe cartoon of THE Z CORPS.',
+      seed_source: { kind: 'series', path: 'docs/series/cartoon/index.html' },
+    });
+    // Idle dream, live shape: seed_source null, kind idle_idea.
+    writeLineage(dir, 'dream-20261203-010000-eeeeee', ['IdleWidget'], {
+      kind: 'idle_idea',
+      seed: 'a random idle idea',
+      seed_source: null,
+    });
+    const found = findUnjobbedInventions(dir, [], []);
+    expect(found.map((item) => item.name)).toEqual([
+      'SeriesWidget',
+      'IdleWidget',
+      'GatewayCircuitBreakerMcp',
+    ]);
+    expect(found.map((item) => item.dreamId)).toEqual([
+      'dream-20261202-181324-491788',
+      'dream-20261203-010000-eeeeee',
+      'dream-20261203-030001-08aba1',
+    ]);
+  });
+
+  it('tick creates nothing when the only unjobbed inventions are Jesse-seeded', async () => {
+    const dir = dreamsDir();
+    writeLineage(dir, 'dream-20261201-193348-b0e1ff', ['MicrosaleWidget'], {
+      kind: 'active',
+      seed: 'A saas marketplace provided by mem20',
+      seed_source: null,
+    });
+    const fetchRunnerStateFn = async () =>
+      runnerState([runnerJob({ id: 'job-elect-panel-a' }), runnerJob({ id: 'job-backlog' })]);
+    const buildDreamworkJobFn = vi.fn(async () =>
+      fakeJob('job-dreamwork-microsalewidget'),
+    );
+    const applyEditsFn = vi.fn(async (edits: RunnerEdit[]) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+    }));
+    const { summary } = await tick(
+      h.options({ dreamsDir: dir, fetchRunnerStateFn, buildDreamworkJobFn, applyEditsFn }),
+    );
+    expect(buildDreamworkJobFn).not.toHaveBeenCalled();
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(summary.dreamwork_jobs_created).toBe(0);
+    expect(summary.errors).toEqual([]);
   });
 
   it('applyRunnerEdits inserts a new job behind the leading ballots and refuses duplicates', async () => {

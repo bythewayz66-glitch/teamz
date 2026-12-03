@@ -347,7 +347,13 @@ export const DECISION_ROUTING = {
  * the job record with the bridge (the single source of truth for the
  * job shape — the driver never duplicates it), and front-inserts it
  * behind the election ballots through the step-5 enforcement window
- * (one stop/edit/restart per tick). At most 1 new dreamwork job per
+ * (one stop/edit/restart per tick). Scope, per Jesse Dec 3, 2026:
+ * ONLY the dreamer's own inventions auto-create — the 12 dreams Jesse
+ * hand-seeded (JESSE_SEEDED_DREAM_IDS) are skipped by id, because no
+ * lineage field separates them from own-invention dreams (seed_source
+ * is null for Jesse-seeded dreams and {} for both the Jesse-seeded
+ * polyglot dream and the own-invention problem dreams, verified live).
+ * Grounded, idle, and loop-feedback problem dreams still flow through. At most 1 new dreamwork job per
  * tick, oldest dream first — the same rate limit shape as the stuck
  * and need seeding. The insert index is recomputed from the freshly
  * read runner state at apply time (first job that is not a ballot
@@ -526,6 +532,39 @@ export const DEFAULT_BRIDGE_PATH = '/opt/teamz-runner/dream_bridge.py';
 export const BALLOT_JOB_PREFIX = 'job-elect-panel-';
 /** Dreamwork jobs, built by the bridge from a dream invention. */
 export const DREAMWORK_JOB_PREFIX = 'job-dreamwork-';
+
+/**
+ * Dreams Jesse hand-seeded (Dec 1–2, 2026) — the 12 dreams whose
+ * inventions he typed himself. Step 3g never auto-creates jobs for
+ * these (Jesse, Dec 3, 2026): only the dreamer's OWN inventions
+ * auto-create. The two Jesse-seeded jobs the driver already created
+ * (Microsale Unit-Economics Gate, Purchase Proof and Refund Desk)
+ * stay as-is; this set only gates future auto-creation.
+ *
+ * Why an explicit id list and not a lineage-field heuristic: there is
+ * no field that separates Jesse-seeded dreams from own-invention
+ * dreams. Verified live Dec 3, 2026 against /opt/mem20/store/dreams:
+ * seed_source is null for the Jesse-seeded first/video dreams AND
+ * {} for both the Jesse-seeded polyglot dream and the own-invention
+ * problem dreams, and kind is "active" for both — so "skip a
+ * non-empty seed_source" would skip nothing Jesse-seeded and would
+ * wrongly skip the grounded dreams instead. This list is the same
+ * source of truth the dreamer-own-invention watch uses.
+ */
+export const JESSE_SEEDED_DREAM_IDS: ReadonlySet<string> = new Set([
+  'dream-20261201-193348-b0e1ff',
+  'dream-20261201-204008-7b7ac8',
+  'dream-20261202-051205-4bdc2f',
+  'dream-20261202-174828-9c8ad6',
+  'dream-20261202-175331-25671f',
+  'dream-20261202-182236-81868b',
+  'dream-20261202-182107-03dab0',
+  'dream-20261202-182107-b8902a',
+  'dream-20261202-182107-34df26',
+  'dream-20261202-182107-9a472a',
+  'dream-20261202-182107-97d297',
+  'dream-20261202-182107-9772cb',
+]);
 
 /** Consecutive failed runs of one stage that make a job "stuck" (trigger-2 shape). */
 export const STUCK_CONSECUTIVE_RUNS = 2;
@@ -1271,6 +1310,13 @@ export function findUnjobbedInventions(
   }
   const found: UnjobbedInvention[] = [];
   for (const dreamId of entries) {
+    // Jesse-seeded dreams never auto-create (Jesse, Dec 3, 2026):
+    // only the dreamer's own inventions flow into Teamz on their own.
+    // Grounded, idle, and loop-feedback problem dreams are NOT in
+    // this set and still flow through. Jobs already created from a
+    // Jesse-seeded dream stay as-is — this gates creation, not the
+    // jobs themselves.
+    if (JESSE_SEEDED_DREAM_IDS.has(dreamId)) continue;
     const lineagePath = join(dreamsDir, dreamId, 'lineage.json');
     let parsed: Record<string, unknown>;
     try {
