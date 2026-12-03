@@ -142,6 +142,43 @@ stops retrying a failed stage — until the driver wires it, the
 driver is the enforcement point. **This bridge does not re-drive
 jobs and does not touch the runner to auto-fail them.**
 
+### Decision routing — the Reviewer decides, never Jesse
+
+**Rule (Jesse, Dec 2, 2026 — correction, then his last decision
+on the dreamz system):** the ce 4.0 decisions D1
+(self-model/affective/procedural defer), D2 (#13 per-module
+scope-outs), D3 (numpy-only vector backend) are **not** Jesse's
+call — they are the **Reviewer's** call. And now the rule covers
+**all** dreamz decisions, not just those three: **Jesse makes no
+more decisions about dreamz.** Every dreamz decision is resolved
+internally, by the Reviewer or the system's own rules, and no
+dreamz-related decision in the loop ever waits on him. Pending
+dreamz items that were awaiting his yes — for example the
+pocket-library test dream (`dream-20261202-051205-4bdc2f`) — are
+**not re-asked**; they stay as they are. (The ce 4.0 job specs
+themselves belong to a separate coordinator — this is the routing
+rule in the loop's jobs, not those specs.)
+
+How the bridge implements it:
+
+- The design / build / implement prompts carry the routing
+  instruction verbatim: record each decision point under
+  **"Decisions for the Reviewer"** with the options and a
+  recommendation. No stage prompt names Jesse as a decision
+  addressee anywhere.
+- The document stage reports "which decisions are still awaiting
+  the Reviewer" (expected output: "decisions for the Reviewer"),
+  so an undecided point is visible as a Reviewer item, not a
+  human question.
+- The job description's acceptance criteria include the routing
+  rule, so it is part of the job record itself.
+- The deploy step's PARTIAL outcome is the same rule at the
+  deploy end: an unmapped path's restart decision is the
+  Reviewer's (recorded in the deploy record's evidence), never a
+  generic human question. The gated `upgrade` stage is where the
+  Reviewer's decisions are enforced — the push never runs without
+  one.
+
 ### Auto-reset hazard (spec §3.4) — handoff to the loop driver
 
 `src/lib/jobs.ts` (commit `2ca413b`) auto-resets a *recurring*
@@ -192,7 +229,7 @@ script picks up where the push leaves off, per candidate:
    (`is-active`); `docs/` / `*.md` → no restart (the file being in
    the checkout IS the deploy). A path with no mapping is recorded
    **PARTIAL** — change live in the checkout, restart decision
-   needs a human — never a blind restart. `--source-dir` copies
+   needs the Reviewer — never a blind restart. `--source-dir` copies
    worktree-built files into `/opt/mem20` with md5 before/after
    (the standing copy + md5-verify pattern).
 4. **Record:** a deploy record in `/opt/mem20/store/loop/deploys/`

@@ -194,6 +194,41 @@ class TestBuildJob(unittest.TestCase):
             self.assertIn("suspectedCause", by_stage[stage])
         self.assertIn("PROBLEM-DREAM", by_stage["document"])
 
+    def test_decision_routing_to_reviewer(self):
+        job = make_job()
+        by_stage = {s["stage"]: s["prompt"] for s in job["stages"]}
+        # Every working stage routes decision points to the Reviewer.
+        for stage in ("design", "build", "implement"):
+            self.assertIn("Decisions for the Reviewer", by_stage[stage])
+            self.assertIn("resolved internally", by_stage[stage])
+            self.assertIn("no dreamz-related decision ever waits",
+                          by_stage[stage])
+        # The document stage reports what still awaits the Reviewer.
+        self.assertIn("awaiting the Reviewer", by_stage["document"])
+        self.assertIn("decisions for the Reviewer",
+                      job["stages"][4]["expectedOutput"])
+        # No stage prompt names Jesse at all: no dreamz decision can
+        # be surfaced to him from a prompt. ("Jesse's rule" appears
+        # only in code docstrings/comments as attribution, never in
+        # a prompt — and the job description states the rule without
+        # the name.) The word "digest" appears only inside the
+        # prohibition itself ("never leave it as an open question
+        # for a digest") — the prompt must carry that prohibition,
+        # not merely avoid the word.
+        for stage, prompt in by_stage.items():
+            self.assertNotIn("Jesse", prompt, msg=stage)
+            if stage in ("design", "build", "implement"):
+                self.assertIn("never leave it as an open question "
+                              "for a digest", prompt, msg=stage)
+        # The routing rule is part of the job record itself. (Scoped
+        # to the bridge-generated criteria block: the invention text
+        # itself is verbatim from the dream and out of the bridge's
+        # control, so it is not part of this assertion.)
+        criteria = job["description"].split(
+            "Acceptance criteria:")[1].split("Scope note:")[0]
+        self.assertIn("resolved inside the loop", criteria)
+        self.assertNotIn("Jesse", criteria)
+
     def test_fix_job_carries_failure_context(self):
         inv = bridge.find_invention(LINEAGE, "ZeroCopyTestHarness")
         failure = {
@@ -313,6 +348,12 @@ class TestDeployParsing(unittest.TestCase):
         self.assertEqual(
             deploy.service_for_path("some/new/module.py")[2][0],
             "needs-service-decision")
+        # An unmapped path's restart decision belongs to the Reviewer,
+        # never to a generic human (decision-routing rule).
+        self.assertIn("Reviewer",
+                      deploy.service_for_path("some/new/module.py")[2][1])
+        self.assertNotIn("human",
+                         deploy.service_for_path("some/new/module.py")[2][1])
 
     def test_find_pushed_sha_via_api_fake_fetcher(self):
         def fetcher(path):

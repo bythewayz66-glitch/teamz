@@ -103,7 +103,30 @@ STAGE_AGENTS = {
 # Oversight (not stage agents): agent-orchestrator, agent-reviewer,
 # agent-triage — named in the job description, not assigned as stages.
 
-# PROBLEM-DREAM failure contract (spec §5.3/§5.4): when the invention
+# Decision routing (Jesse, Dec 2, 2026 — correction): decision points
+# are the REVIEWER's call, never Jesse's. The ce 4.0 decisions D1
+# (self-model/affective/procedural defer), D2 (#13 per-module
+# scope-outs), D3 (numpy-only vector backend) are Reviewer decisions;
+# so is any decision point a build encounters (scope calls,
+# trade-offs, acceptance calls). A job surfaces them to the Reviewer
+# stage — recorded in the job so the Reviewer sees and decides them —
+# never as questions for Jesse and never as open questions for a
+# digest. The gated upgrade stage is where the Reviewer's decisions
+# are enforced; the document stage lists what is still awaiting one.
+REVIEWER_ROUTING = (
+    "Decision routing: every decision in this loop is resolved "
+    "internally, by the Reviewer or the system's own rules — no "
+    "dreamz-related decision ever waits on anyone outside the loop. "
+    "Any decision point you encounter — a scope call (deferring a "
+    "feature, scoping something out, choosing a backend or an "
+    "approach), a trade-off, an acceptance call — is a REVIEWER "
+    "decision. Record each one in your output under 'Decisions for "
+    "the Reviewer', with the options and your recommendation. "
+    "Address it only to the Reviewer: never to anyone else, and "
+    "never leave it as an open question for a digest or a human. "
+    "The Reviewer decides; the gated stages are where their "
+    "decisions are enforced."
+)
 # as a whole cannot be made to work, the stage agent reports with
 # evidence and stops — no triage, no reassignment, no second try. The
 # loop driver reads the marker from the run's recorded output, sets
@@ -307,6 +330,11 @@ def acceptance_criteria(invention, failure=None):
         "and the tool is called and returns a real result.",
         "No existing feature is removed or silently changed to make the "
         "new code fit.",
+        "Decision points are recorded for the Reviewer (see the stage "
+        "prompts): every decision is resolved inside the loop by the "
+        "Reviewer or the system's own rules — none waits on anyone "
+        "outside the loop, and none is left as an open question for "
+        "a digest.",
         "The work is delivered as a staged patch via stage_patch (that "
         "staged patch is the commit); a chat reply alone counts as "
         "nothing delivered. Reply NO-CHANGE only when verified there "
@@ -425,6 +453,7 @@ def build_job(invention, dream_id, lineage_path, failure=None,
         "/opt/mem20 instead — do not pretend the implementation lives "
         "in mem20. "
         f"{PROBLEM_DREAM_INSTRUCTION}"
+        f"{REVIEWER_ROUTING}"
     )
     build_prompt = (
         f"Test-first for the design of dream invention {name}: write the "
@@ -433,6 +462,7 @@ def build_job(invention, dream_id, lineage_path, failure=None,
         "before the change and pass after it, and each test must name "
         "the acceptance criterion it proves. "
         f"{PROBLEM_DREAM_INSTRUCTION}"
+        f"{REVIEWER_ROUTING}"
     )
     implement_prompt = (
         f"Implement the dream invention {name} in the mem20 repo "
@@ -451,6 +481,7 @@ def build_job(invention, dream_id, lineage_path, failure=None,
         "history/dated record. If nothing is verifiably wrong or "
         "buildable, reply NO-CHANGE and stage nothing. "
         f"{PROBLEM_DREAM_INSTRUCTION}"
+        f"{REVIEWER_ROUTING}"
     )
     return {
         "id": job_id,
@@ -519,8 +550,8 @@ def build_job(invention, dream_id, lineage_path, failure=None,
                     "Write the report of this job from the design, "
                     "implement, and upgrade outputs: what changed, what "
                     "was pushed (commit hash, remote main) or why nothing "
-                    "was pushed, what is unfinished, and what needs a human "
-                    "decision. Quote the push record; do not invent "
+                    "was pushed, what is unfinished, and which decisions are still "
+                    "awaiting the Reviewer. Quote the push record; do not invent "
                     "findings. If the earlier stages report the "
                     "invention's acceptance criteria as not met, restate "
                     "their PROBLEM-DREAM report here as the job's "
@@ -530,7 +561,7 @@ def build_job(invention, dream_id, lineage_path, failure=None,
                 "expectedOutput": (
                     "A short report: the change (if any), the push record "
                     "with commit hash and remote main, unfinished work, "
-                    "and decisions needed."
+                    "and decisions for the Reviewer."
                 ),
                 "contextStages": ["design", "implement", "upgrade"],
                 "humanInput": False,

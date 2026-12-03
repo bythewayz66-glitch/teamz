@@ -29,7 +29,7 @@ that push leaves off:
      path — and verifying live. A docs/static change needs no restart
      and is recorded as such. A path with no known service mapping is
      recorded PARTIAL (change live in the checkout, restart decision
-     still needs a human) — never a blind restart of an unmapped
+     still needs the Reviewer) — never a blind restart of an unmapped
      service.
   4. Record: write a deploy record in the exact DeployRecord schema
      the loop driver consumes (see scripts/loop-records.ts
@@ -94,7 +94,7 @@ PUSHED_RE = re.compile(r"\bPUSHED ([0-9a-f]{40}) (\S+)")
 ALREADY_PUSHED_RE = re.compile(r"\bALREADY-PUSHED: ([0-9a-f]{40}) (\S+)")
 
 # Service map: changed path prefix -> (service, how to verify live).
-# A path that matches no entry needs a human service decision (PARTIAL,
+# A path that matches no entry needs a Reviewer decision (PARTIAL,
 # never a blind restart). Docs/static files need no restart at all.
 SERVICE_MAP = [
     ("mcp/", ("mcp-server.service", "mcp-health")),
@@ -424,7 +424,7 @@ def service_for_path(rel_path):
             return service, verifier, ("restart", f"{prefix} serves "
                                        f"through {service}")
     return None, None, ("needs-service-decision",
-                        f"no service mapping for {rel_path} — a human "
+                        f"no service mapping for {rel_path} — the Reviewer "
                         "must decide which service (if any) to restart")
 
 
@@ -722,7 +722,7 @@ def process_candidate(candidate, deploys_dir, failures_dir,
     evidence.append(reason_detail)
     if reason == "needs-service-decision":
         # PARTIAL, not a failure: the change IS live in the checkout;
-        # only the restart decision needs a human. The deploy record
+        # only the restart decision needs the Reviewer. The deploy record
         # says so in its title and evidence.
         record = build_deploy_record(
             candidate, evidence, title_prefix="PARTIAL:",
@@ -847,7 +847,7 @@ def main(argv=None):
         print(f"DEPLOYED {job_id} -> {record_id} ({path or 'dry run'})")
     for job_id, record_id, path in summary["partial"]:
         print(f"PARTIAL {job_id} -> {record_id} ({path or 'dry run'}): "
-              "change live in checkout, service decision needs a human")
+              "change live in checkout, service decision needs the Reviewer")
     for job_id, existing in summary["skipped"]:
         print(f"SKIPPED {job_id}: already recorded at {existing}")
     for job_id, record_id, path in summary["failed"]:
