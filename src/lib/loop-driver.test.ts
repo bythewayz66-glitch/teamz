@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  acquireLockWait,
   DECISION_ROUTING,
+  DREAMZ_DECISIONS,
   FAILURE_DETECTION,
   countConsecutiveFailedRuns,
   failureFingerprint,
@@ -12,6 +14,7 @@ import {
   newCycle,
   parseFailureRecord,
   parseProblemDreamReport,
+  releaseLock,
   saveState,
   subStageToLoopStage,
   tick,
@@ -202,11 +205,39 @@ describe('loop driver — failure taxonomy', () => {
   });
 });
 
+describe('loop driver — lock waiting', () => {
+  it('acquires a free lock, steals a stale one, and waits out a live one instead of exiting at once', () => {
+    const dir = join(h.root, 'lock-test');
+    expect(acquireLockWait(dir, 0)).toBe(true);
+    releaseLock(dir);
+    // Stale lock (dead pid) is stolen.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'driver.lock'), '999999\n', 'utf-8');
+    expect(acquireLockWait(dir, 0)).toBe(true);
+    releaseLock(dir);
+    // Live lock (our own pid) is waited out, not taken: it must take ~2s to give up.
+    writeFileSync(join(dir, 'driver.lock'), `${process.pid}\n`, 'utf-8');
+    const started = Date.now();
+    expect(acquireLockWait(dir, 2100)).toBe(false);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
+    rmSync(join(dir, 'driver.lock'), { force: true });
+  });
+});
+
 describe('loop driver — decision routing', () => {
   it('routes decisions to the Reviewer, never to Jesse', () => {
     expect(DECISION_ROUTING.route).toBe('reviewer');
     expect(DECISION_ROUTING.never).toBe('jesse');
     expect(DECISION_ROUTING.decisions_are_not_failures).toBe(true);
+  });
+
+  it('dreamz decisions: Jesse decides nothing; D1/D2/D3 are the Reviewer; the pocket-library dream is never re-asked', () => {
+    expect(DREAMZ_DECISIONS.jesse_decides).toEqual([]);
+    expect(DREAMZ_DECISIONS.reviewer_decides).toContain('ce 4.0 D1: self-model/affective/procedural defer');
+    expect(DREAMZ_DECISIONS.reviewer_decides).toContain('ce 4.0 D2: #13 per-module scope-outs');
+    expect(DREAMZ_DECISIONS.reviewer_decides).toContain('ce 4.0 D3: numpy-only vector backend');
+    expect(DREAMZ_DECISIONS.system_rules_decide).toContain('hollow-lineage refusal');
+    expect(DREAMZ_DECISIONS.never_reask).toEqual(['dream-20261202-051205-4bdc2f']);
   });
 
   it('a job awaiting approval is recorded as routed to the Reviewer — once, with no problem dream and no enforcement', async () => {
