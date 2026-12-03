@@ -135,11 +135,27 @@ def parse_ballot(text):
 
 
 def first_ok_run(job, stage="design"):
-    """The voter's one shot: the earliest 'ok' run of the ballot stage."""
+    """The voter's one shot: the earliest 'ok' run of the ballot stage.
+
+    Returns (run, source): source is "runs" for a live run still in the
+    job's run history, or "lastCompletedRun" for the just-finished run
+    the runner kept across an auto-reset. A recurring job's runs are
+    cleared when its last stage completes (see resetJobCycle in
+    src/lib/jobs.ts), so a completed ballot's vote would otherwise be
+    invisible to the tally — there is no race window to win. Returns
+    (None, None) when no ok run exists in either place.
+    """
     for run in job.get("runs") or []:
         if run.get("stage") == stage and run.get("status") == "ok":
-            return run
-    return None
+            return run, "runs"
+    last = job.get("lastCompletedRun")
+    if (
+        isinstance(last, dict)
+        and last.get("stage") == stage
+        and last.get("status") == "ok"
+    ):
+        return last, "lastCompletedRun"
+    return None, None
 
 
 def ballot_jobs_in_state(state):
@@ -428,13 +444,14 @@ def tick(state_path=STATE_PATH, dry_run=False):
     for agent_id, job in sorted(jobs_by_voter.items()):
         if agent_id in record["ballots"]:
             continue
-        run = first_ok_run(job)
+        run, run_source = first_ok_run(job)
         if run is None:
             continue
         parsed = parse_ballot(run.get("output") or "")
         record["ballots"][agent_id] = {
             "job_id": job["id"],
             "run_id": run.get("id"),
+            "run_source": run_source,
             "source": "ballot-job",
             "status": parsed["status"],
             "raw": run.get("output") or "",

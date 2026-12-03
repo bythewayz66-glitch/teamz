@@ -142,13 +142,49 @@ def test_first_ok_run_skips_dispatched_and_failed():
         _run("r3", CLEAN_BALLOT, status="ok"),
         _run("r4", "VOTE: critic=nvidia/nemotron-3.5-super-vl:free", status="ok"),
     ])
-    run = tally.first_ok_run(job)
+    run, source = tally.first_ok_run(job)
     assert run["id"] == "r3"
+    assert source == "runs"
 
 
 def test_first_ok_run_none_when_no_ok_run():
     job = _job_with_runs("agent-atlas", "atlas", [_run("r1", None, status="dispatched")])
-    assert tally.first_ok_run(job) is None
+    assert tally.first_ok_run(job) == (None, None)
+
+
+def test_first_ok_run_falls_back_to_last_completed_run():
+    """Regression (Dec 3, 2026): the runner auto-resets a recurring job
+    when its last stage completes, clearing `runs` — so a completed
+    ballot's vote lives only in `lastCompletedRun`. The tally must read it
+    there instead of reporting the vote lost."""
+    job = _job_with_runs("agent-atlas", "atlas", [])
+    job["lastCompletedRun"] = _run("r9", CLEAN_BALLOT, status="ok")
+    run, source = tally.first_ok_run(job)
+    assert run["id"] == "r9"
+    assert source == "lastCompletedRun"
+
+
+def test_first_ok_run_prefers_live_run_over_last_completed():
+    job = _job_with_runs("agent-atlas", "atlas", [_run("r3", CLEAN_BALLOT, status="ok")])
+    job["lastCompletedRun"] = _run(
+        "r9", "VOTE: critic=nvidia/nemotron-3.5-super-vl:free", status="ok")
+    run, source = tally.first_ok_run(job)
+    assert run["id"] == "r3"
+    assert source == "runs"
+
+
+def test_first_ok_run_ignores_failed_last_completed_run():
+    job = _job_with_runs("agent-atlas", "atlas", [])
+    job["lastCompletedRun"] = _run("r9", CLEAN_BALLOT, status="failed")
+    assert tally.first_ok_run(job) == (None, None)
+
+
+def test_first_ok_run_ignores_wrong_stage_last_completed_run():
+    job = _job_with_runs("agent-atlas", "atlas", [])
+    stale = _run("r9", CLEAN_BALLOT, status="ok")
+    stale["stage"] = "build"
+    job["lastCompletedRun"] = stale
+    assert tally.first_ok_run(job) == (None, None)
 
 
 # --- tally math ------------------------------------------------------------
@@ -277,6 +313,31 @@ def test_playto_ballot_counted(tmp_path, monkeypatch):
     assert playto["abstentions"] == []
     assert record["voters"][-1] == "playto"
     assert len(record["voters"]) == 8  # 7 agents in this test state + playto
+
+
+def test_tick_records_ballot_from_last_completed_run(tmp_path, monkeypatch):
+    """End-to-end for the auto-reset bug (Dec 3, 2026): the ballot's runs
+    were wiped when its single stage completed, so the vote lives only in
+    `lastCompletedRun` — the tick must still record it and disable the
+    job, exactly as it does for a live run."""
+    state = _state_with_ballots({"agent-backend-architect": None})
+    job = state["jobs"][0]
+    job["lastCompletedRun"] = _run("run-backend-architect", CLEAN_BALLOT, status="ok")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(state))
+    monkeypatch.setattr(tally, "RECORD_PATH", str(tmp_path / "elect.json"))
+    monkeypatch.setattr(tally, "ELECTIONS_DIR", str(tmp_path))
+    monkeypatch.setattr(tally, "disable_jobs", lambda ids, state_path=None: list(ids))
+    summary = tally.tick(state_path=str(state_path), dry_run=False)
+    assert summary["recorded"] == 1
+    assert "agent-backend-architect" in summary["newly_voted"]
+    assert summary["disabled"] == ["job-elect-panel-backend-architect"]
+    record = json.loads((tmp_path / "elect.json").read_text())
+    entry = record["ballots"]["agent-backend-architect"]
+    assert entry["status"] == "valid"
+    assert entry["run_source"] == "lastCompletedRun"
+    assert entry["votes"]["critic"] == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert entry["abstentions"] == []
 
 
 def test_tick_finalizes_at_108_including_playto(tmp_path, monkeypatch):
