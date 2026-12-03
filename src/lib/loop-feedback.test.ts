@@ -1,11 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildFeedbackSeed,
+  buildNeedDreamSeed,
   buildProblemDreamSeed,
+  createDream,
   createFeedbackDream,
+  createNeedDream,
   createProblemDream,
+  getDreamIterations,
+  getIdleStats,
   MAX_SEED_CHARS,
+  parseNeedFile,
+  startDreamRun,
+  stuckJobToProblemFailure,
+  type Mem20Need,
   type ProblemFailure,
+  type StuckJob,
 } from '../../scripts/loop-feedback';
 import type { DeployRecord } from '../../scripts/loop-records';
 
@@ -161,5 +171,182 @@ describe('loop feedback — control-plane POST', () => {
     await expect(
       createProblemDream(failure(), { fetchFn: noId as unknown as typeof fetch }),
     ).rejects.toThrow('no dream_id');
+  });
+});
+
+function stuckJob(overrides: Partial<StuckJob> = {}): StuckJob {
+  return {
+    jobId: 'job-tutorial-creator',
+    jobName: 'Tutorial Creator',
+    stage: 'implement',
+    consecutive: 6,
+    lastError: 'vitest exited 1: 4 tests failed in tutorial-build',
+    runIds: ['run-1', 'run-2', 'run-3', 'run-4', 'run-5', 'run-6'],
+    brief: 'Build tutorials for mem20 features, one per agent capability.',
+    ...overrides,
+  };
+}
+
+function need(overrides: Partial<Mem20Need> = {}): Mem20Need {
+  return {
+    need: 'mem20 needs a way to tell a caller a memory tool failed, instead of returning plain text with is_error=false',
+    source: 'agent-orchestrator',
+    at: '2026-12-03T09:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('loop feedback — stuck-job seed', () => {
+  it('carries the job, the stage, the count, the verbatim error, and the brief — and no invented cause', () => {
+    const seed = buildProblemDreamSeed(stuckJobToProblemFailure(stuckJob()));
+    expect(seed).toContain('Stuck job job-tutorial-creator: Tutorial Creator');
+    expect(seed).toContain('failed at teamz (implement)');
+    expect(seed).toContain('stage implement failed 6 consecutive runs');
+    expect(seed).toContain('vitest exited 1: 4 tests failed in tutorial-build');
+    expect(seed).toContain('run-3 (implement): failed');
+    expect(seed).toContain('Acceptance criteria: Build tutorials for mem20 features');
+    expect(seed).not.toContain('Hypothesis');
+  });
+
+  it('caps the seed at the control-plane limit', () => {
+    const seed = buildProblemDreamSeed(
+      stuckJobToProblemFailure(stuckJob({ lastError: 'x'.repeat(5000) })),
+    );
+    expect(seed.length).toBeLessThanOrEqual(MAX_SEED_CHARS);
+  });
+});
+
+describe('loop feedback — need file', () => {
+  it('accepts a valid need and trims the fields', () => {
+    const parsed = parseNeedFile({
+      need: '  mem20 needs a thing  ',
+      source: 'agent-orchestrator',
+      at: '2026-12-03T09:00:00.000Z',
+      job_id: 'job-123',
+    });
+    expect(parsed.need).toBe('mem20 needs a thing');
+    expect(parsed.job_id).toBe('job-123');
+  });
+
+  it('rejects a missing need, an empty need, an oversized need, a bad timestamp, and a bad job_id', () => {
+    expect(() => parseNeedFile({ source: 'x', at: '2026-12-03T09:00:00.000Z' })).toThrow('need');
+    expect(() => parseNeedFile({ ...need(), need: '   ' })).toThrow('need');
+    expect(() => parseNeedFile({ ...need(), need: 'x'.repeat(4001) })).toThrow('4000');
+    expect(() => parseNeedFile({ ...need(), at: 'not a date' })).toThrow('at');
+    expect(() => parseNeedFile({ ...need(), job_id: 42 })).toThrow('job_id');
+    expect(() => parseNeedFile('not an object')).toThrow('JSON object');
+  });
+
+  it('builds a need seed that states the need, the source, and the smallest-invention ask', () => {
+    const seed = buildNeedDreamSeed(need({ job_id: 'job-123' }));
+    expect(seed).toContain('mem20 need, raised by agent-orchestrator');
+    expect(seed).toContain('is_error=false');
+    expect(seed).toContain('Related Teamz job: job-123.');
+    expect(seed).toContain('Dream the smallest invention that meets this need');
+    expect(seed).toContain('Do not re-dream an existing tool');
+    expect(seed.length).toBeLessThanOrEqual(MAX_SEED_CHARS);
+  });
+
+  it('creates a need dream with the need seed', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ dream_id: 'dream-20261203-090000-abcdef', kind: 'active', state_path: '' }),
+    });
+    const created = await createNeedDream(need(), {
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(created.dream_id).toBe('dream-20261203-090000-abcdef');
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<
+      string,
+      unknown
+    >;
+    expect(String(body['seed'])).toContain('mem20 need, raised by agent-orchestrator');
+  });
+});
+
+describe('loop feedback — run control', () => {
+  it('starts a run with the dream id and 2 iterations', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        job_id: 'run-abc123',
+        dream_id: 'dream-20261203-090000-abcdef',
+        status: 'running',
+      }),
+    });
+    const run = await startDreamRun('dream-20261203-090000-abcdef', 2, {
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(run.job_id).toBe('run-abc123');
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://127.0.0.1:8890/api/dreams/runs');
+    expect(init.method).toBe('POST');
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body).toEqual({ dream_id: 'dream-20261203-090000-abcdef', iterations: 2 });
+  });
+
+  it('carries the control plane 409 refusal in the start error', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      text: async () => 'another run holds the lock',
+    });
+    await expect(
+      startDreamRun('dream-20261203-090000-abcdef', 2, {
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow('HTTP 409');
+  });
+
+  it('reads idle stats and the chain iteration count', async () => {
+    const idleMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ active_run: 'run-busy' }),
+    });
+    expect(
+      (await getIdleStats({ fetchFn: idleMock as unknown as typeof fetch })).active_run,
+    ).toBe('run-busy');
+    expect(idleMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:8890/api/dreams/idle-stats');
+    // Live shape: active_run is an OBJECT when a run holds the lock.
+    const objectMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        active_run: { dream_id: 'idle-dreaming', token: 't-1', pid: 576942, age_s: 3001 },
+      }),
+    });
+    expect(
+      (await getIdleStats({ fetchFn: objectMock as unknown as typeof fetch })).active_run,
+    ).toBe('idle-dreaming');
+    const freeMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ active_run: null }),
+    });
+    expect(
+      (await getIdleStats({ fetchFn: freeMock as unknown as typeof fetch })).active_run,
+    ).toBeNull();
+    const chainMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ dream_id: 'dream-x', iterations: 2 }),
+    });
+    expect(
+      await getDreamIterations('dream-x', { fetchFn: chainMock as unknown as typeof fetch }),
+    ).toBe(2);
+    expect(chainMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:8890/api/dreams/dream-x/chain');
+  });
+
+  it('createDream posts an explicit seed with kind active', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ dream_id: 'dream-seed', kind: 'active', state_path: '' }),
+    });
+    const created = await createDream('a seed, verbatim', {
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(created.dream_id).toBe('dream-seed');
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body)) as Record<
+      string,
+      unknown
+    >;
+    expect(body).toEqual({ seed: 'a seed, verbatim', kind: 'active' });
   });
 });

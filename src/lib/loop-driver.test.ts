@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,13 +7,16 @@ import {
   DECISION_ROUTING,
   DREAMZ_DECISIONS,
   FAILURE_DETECTION,
+  consumeNeedFile,
   countConsecutiveFailedRuns,
+  detectStuckJobs,
   failureFingerprint,
   loadState,
   LOOP_STAGES,
   newCycle,
   parseFailureRecord,
   parseProblemDreamReport,
+  readNeeds,
   releaseLock,
   saveState,
   subStageToLoopStage,
@@ -110,6 +113,7 @@ interface Harness {
   stateDir: string;
   deploysDir: string;
   failuresDir: string;
+  needsDir: string;
   log: ReturnType<typeof vi.fn>;
   options: (extra?: Partial<TickOptions>) => TickOptions;
 }
@@ -119,24 +123,31 @@ function harness(): Harness {
   const stateDir = join(root, 'state');
   const deploysDir = join(root, 'deploys');
   const failuresDir = join(root, 'failures');
+  const needsDir = join(root, 'needs');
   mkdirSync(deploysDir, { recursive: true });
   mkdirSync(failuresDir, { recursive: true });
+  mkdirSync(needsDir, { recursive: true });
   const log = vi.fn();
   const options = (extra: Partial<TickOptions> = {}): TickOptions => ({
     stateDir,
     deploysDir,
     failuresDir,
+    needsDir,
     controlPlane: 'http://127.0.0.1:8890',
     runnerStateUrl: null,
     dryRun: false,
     log,
     createFeedbackDreamFn: async () => ({ dream_id: 'dream-20261202-190000-123456' }),
     createProblemDreamFn: async () => ({ dream_id: 'dream-20261202-190100-abcdef' }),
+    createNeedDreamFn: async () => ({ dream_id: 'dream-20261203-090000-abcdef' }),
+    startDreamRunFn: async () => ({ job_id: 'run-abc123', dream_id: 'dream-x', status: 'running' }),
+    idleStatsFn: async () => ({ active_run: null }),
+    dreamIterationsFn: async () => 0,
     liveCheckFn: async () => ({ ok: true, detail: 'live verification ok' }),
     applyEditsFn: async (edits) => ({ applied: edits, backupPath: null, detail: 'applied' }),
     ...extra,
   });
-  return { root, stateDir, deploysDir, failuresDir, log, options };
+  return { root, stateDir, deploysDir, failuresDir, needsDir, log, options };
 }
 
 let h: Harness;
@@ -690,5 +701,320 @@ describe('loop driver — cycle construction', () => {
     expect(cycle.stages['feedback'].status).toBe('pending');
     expect(cycle.status).toBe('open');
     expect(cycle.live_verified_at).toBeNull();
+  });
+});
+
+function stuckRun(id: string, stage: string, startedAt: number, output?: string) {
+  return {
+    id,
+    jobId: 'job-tutorial-creator',
+    stage,
+    agentId: 'agent-minimal-change-engineer',
+    status: 'failed' as const,
+    output: output ?? `vitest exited 1: ${stage} failed`,
+    startedAt,
+    finishedAt: startedAt + 1000,
+  };
+}
+
+function stuckJob(overrides: Partial<RunnerJob> = {}): RunnerJob {
+  return runnerJob({
+    id: 'job-tutorial-creator',
+    name: 'Tutorial Creator',
+    description: 'Build tutorials for mem20 features.',
+    stages: [
+      { stage: 'design', agentId: 'agent-backend-architect' },
+      { stage: 'build', agentId: 'agent-test-automation-engineer' },
+      { stage: 'implement', agentId: 'agent-minimal-change-engineer' },
+    ],
+    runs: [
+      stuckRun('run-1', 'implement', 1000),
+      stuckRun('run-2', 'implement', 2000),
+      stuckRun('run-3', 'implement', 3000),
+    ],
+    ...overrides,
+  });
+}
+
+function writeNeed(name: string, value: Record<string, unknown>): void {
+  writeFileSync(join(h.needsDir, name), JSON.stringify(value), 'utf-8');
+}
+
+describe('loop driver — stuck-job detection', () => {
+  it('finds an active job with 2+ consecutive failed runs of one stage, and skips the rest', async () => {
+    const state = loadState(h.stateDir);
+    const stuck = stuckJob();
+    const oneFailure = stuckJob({
+      id: 'job-one-failure',
+      runs: [stuckRun('run-a', 'implement', 1000)],
+    });
+    const okBreaksChain = stuckJob({
+      id: 'job-ok-breaks',
+      runs: [
+        stuckRun('run-a', 'implement', 1000),
+        { ...stuckRun('run-b', 'implement', 2000), status: 'ok' as const },
+      ],
+    });
+    const awaiting = stuckJob({ id: 'job-awaiting', status: 'awaiting_approval' });
+    const idleBacklog = stuckJob({
+      id: 'job-future-backlog',
+      runs: [{ ...stuckRun('run-old', 'design', 1000), status: 'ok' as const }],
+    });
+    const found = detectStuckJobs([stuck, oneFailure, okBreaksChain, awaiting, idleBacklog], state);
+    expect(found.map((entry) => entry.job.id)).toEqual(['job-tutorial-creator']);
+    expect(found[0]?.stage).toBe('implement');
+    expect(found[0]?.consecutive).toBe(3);
+    expect(found[0]?.lastError).toContain('vitest exited 1');
+    expect(found[0]?.runIds).toEqual(['run-1', 'run-2', 'run-3']);
+  });
+
+  it('skips a stuck-looking job that belongs to a loop cycle', async () => {
+    const cycle = newCycle(record({ job_id: 'job-tutorial-creator' }), '2026-12-02T18:00:00.000Z');
+    const state = loadState(h.stateDir);
+    state.cycles[cycle.record_id] = cycle;
+    expect(detectStuckJobs([stuckJob()], state)).toEqual([]);
+  });
+});
+
+describe('loop driver — needs inbox', () => {
+  it('reads valid needs oldest-first, reports malformed files, and leaves them in place', () => {
+    writeNeed('b.json', {
+      need: 'second need',
+      source: 'agent-orchestrator',
+      at: '2026-12-03T10:00:00.000Z',
+    });
+    writeNeed('a.json', {
+      need: 'first need',
+      source: 'agent-orchestrator',
+      at: '2026-12-03T09:00:00.000Z',
+    });
+    writeNeed('bad.json', { source: 'agent-orchestrator', at: '2026-12-03T09:00:00.000Z' });
+    writeFileSync(join(h.needsDir, 'notes.txt'), 'not a need', 'utf-8');
+    const { needs, errors } = readNeeds(h.needsDir);
+    expect(needs.map((entry) => entry.need.need)).toEqual(['first need', 'second need']);
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toContain('bad.json');
+    expect(existsSync(join(h.needsDir, 'bad.json'))).toBe(true);
+  });
+
+  it('consuming a need moves it to done/ with the dream recorded', () => {
+    writeNeed('a.json', {
+      need: 'first need',
+      source: 'agent-orchestrator',
+      at: '2026-12-03T09:00:00.000Z',
+    });
+    const { needs } = readNeeds(h.needsDir);
+    consumeNeedFile(h.needsDir, needs[0], 'dream-20261203-090000-abcdef');
+    expect(existsSync(join(h.needsDir, 'a.json'))).toBe(false);
+    const done = JSON.parse(readFileSync(join(h.needsDir, 'done', 'a.json'), 'utf-8')) as Record<
+      string,
+      unknown
+    >;
+    expect(done['dream_id']).toBe('dream-20261203-090000-abcdef');
+    expect(done['need']).toBe('first need');
+  });
+
+  it('a missing inbox is empty, not an error', () => {
+    expect(readNeeds(join(h.root, 'no-such-dir'))).toEqual({ needs: [], errors: [] });
+  });
+});
+
+describe('loop driver — stuck-job seeding', () => {
+  it('seeds one stuck-job dream per tick, never marks the job failed, and dedups by fingerprint', async () => {
+    const fetchRunnerStateFn = async () => runnerState([stuckJob()]);
+    const createProblemDreamFn = vi.fn(async () => ({ dream_id: 'dream-stuck-1' }));
+    const applyEditsFn = vi.fn(async (edits: Array<{ jobId: string }>) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+    }));
+    const first = await tick(h.options({ fetchRunnerStateFn, createProblemDreamFn, applyEditsFn }));
+    expect(first.summary.stuck_jobs_seen).toBe(1);
+    expect(first.summary.stuck_dreams_seeded).toBe(1);
+    expect(createProblemDreamFn).toHaveBeenCalledTimes(1);
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    const state = loadState(h.stateDir);
+    expect(state.stuck_seeds['job-tutorial-creator'].dream_id).toBe('dream-stuck-1');
+    expect(state.stuck_seeds['job-tutorial-creator'].consecutive).toBe(3);
+    // Seeded and started in the same tick (the lock was free): the run
+    // is running by the time the tick ends.
+    expect(state.pending_dream_runs).toEqual([
+      expect.objectContaining({
+        dream_id: 'dream-stuck-1',
+        kind: 'stuck-job',
+        job_id: 'job-tutorial-creator',
+        status: 'running',
+        run_job_id: 'run-abc123',
+      }),
+    ]);
+
+    // Second tick, same last error: dedup — no new dream.
+    createProblemDreamFn.mockClear();
+    const second = await tick(h.options({ fetchRunnerStateFn, createProblemDreamFn, applyEditsFn }));
+    expect(second.summary.stuck_dreams_seeded).toBe(0);
+    expect(createProblemDreamFn).not.toHaveBeenCalled();
+
+    // A new last error is a new fingerprint: re-seed.
+    const changed = stuckJob({
+      runs: [
+        stuckRun('run-1', 'implement', 1000),
+        stuckRun('run-2', 'implement', 2000),
+        stuckRun('run-3', 'implement', 3000),
+        stuckRun('run-4', 'implement', 4000, 'new failure: tutorial renderer crashed'),
+      ],
+    });
+    const third = await tick(
+      h.options({
+        fetchRunnerStateFn: async () => runnerState([changed]),
+        createProblemDreamFn,
+        applyEditsFn,
+      }),
+    );
+    expect(third.summary.stuck_dreams_seeded).toBe(1);
+    expect(createProblemDreamFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('dry-run seeds nothing and writes no state', async () => {
+    const fetchRunnerStateFn = async () => runnerState([stuckJob()]);
+    const createProblemDreamFn = vi.fn(async () => ({ dream_id: 'dream-stuck-1' }));
+    const { summary } = await tick(
+      h.options({ fetchRunnerStateFn, createProblemDreamFn, dryRun: true }),
+    );
+    expect(summary.stuck_dreams_seeded).toBe(0);
+    expect(createProblemDreamFn).not.toHaveBeenCalled();
+    expect(loadState(h.stateDir).stuck_seeds).toEqual({});
+  });
+});
+
+describe('loop driver — need seeding', () => {
+  it('seeds one need dream per tick, oldest first, and consumes the file', async () => {
+    writeNeed('b.json', {
+      need: 'second need',
+      source: 'agent-orchestrator',
+      at: '2026-12-03T10:00:00.000Z',
+    });
+    writeNeed('a.json', {
+      need: 'first need',
+      source: 'agent-orchestrator',
+      at: '2026-12-03T09:00:00.000Z',
+    });
+    const createNeedDreamFn = vi.fn(async () => ({ dream_id: 'dream-need-1' }));
+    const { summary } = await tick(h.options({ createNeedDreamFn }));
+    expect(summary.need_dreams_seeded).toBe(1);
+    expect(createNeedDreamFn).toHaveBeenCalledTimes(1);
+    expect(existsSync(join(h.needsDir, 'a.json'))).toBe(false);
+    expect(existsSync(join(h.needsDir, 'done', 'a.json'))).toBe(true);
+    expect(existsSync(join(h.needsDir, 'b.json'))).toBe(true);
+    const state = loadState(h.stateDir);
+    // Seeded and started in the same tick (the lock was free).
+    expect(state.pending_dream_runs).toEqual([
+      expect.objectContaining({
+        dream_id: 'dream-need-1',
+        kind: 'need',
+        status: 'running',
+        run_job_id: 'run-abc123',
+      }),
+    ]);
+  });
+});
+
+describe('loop driver — dream run starting', () => {
+  it('starts one pending run per tick when the lock is free, and marks it done at 2 iterations', async () => {
+    const fetchRunnerStateFn = async () => runnerState([stuckJob()]);
+    const startDreamRunFn = vi.fn(async (dreamId: string) => ({
+      job_id: 'run-stuck-1',
+      dream_id: dreamId,
+      status: 'running',
+    }));
+    const first = await tick(h.options({ fetchRunnerStateFn, startDreamRunFn }));
+    expect(first.summary.stuck_dreams_seeded).toBe(1);
+    expect(first.summary.dream_runs_started).toBe(1);
+    expect(startDreamRunFn).toHaveBeenCalledTimes(1);
+    expect(startDreamRunFn.mock.calls[0]?.[0]).toBe('dream-20261202-190100-abcdef');
+    expect(startDreamRunFn.mock.calls[0]?.[1]).toBe(2);
+    const state = loadState(h.stateDir);
+    expect(state.pending_dream_runs[0]?.status).toBe('running');
+    expect(state.pending_dream_runs[0]?.run_job_id).toBe('run-stuck-1');
+
+    // Next tick, the run has 2 committed iterations: done, no new start.
+    startDreamRunFn.mockClear();
+    const second = await tick(
+      h.options({
+        fetchRunnerStateFn,
+        startDreamRunFn,
+        dreamIterationsFn: async () => 2,
+      }),
+    );
+    expect(second.summary.dream_runs_completed).toBe(1);
+    expect(second.summary.dream_runs_started).toBe(0);
+    expect(startDreamRunFn).not.toHaveBeenCalled();
+    expect(loadState(h.stateDir).pending_dream_runs[0]?.status).toBe('done');
+  });
+
+  it('starts nothing while the dream lock is held', async () => {
+    const fetchRunnerStateFn = async () => runnerState([stuckJob()]);
+    const startDreamRunFn = vi.fn(async (dreamId: string) => ({
+      job_id: 'run-x',
+      dream_id: dreamId,
+      status: 'running',
+    }));
+    const { summary } = await tick(
+      h.options({
+        fetchRunnerStateFn,
+        startDreamRunFn,
+        idleStatsFn: async () => ({ active_run: 'run-busy' }),
+      }),
+    );
+    expect(summary.stuck_dreams_seeded).toBe(1);
+    expect(summary.dream_runs_started).toBe(0);
+    expect(startDreamRunFn).not.toHaveBeenCalled();
+    expect(loadState(h.stateDir).pending_dream_runs[0]?.status).toBe('pending');
+  });
+
+  it('a lock-held start leaves the run pending; any other refusal skips it', async () => {
+    const fetchRunnerStateFn = async () => runnerState([stuckJob()]);
+    const lockHeld = vi.fn(async () => {
+      throw new Error('control plane POST /api/dreams/runs failed — HTTP 409: another run holds the lock');
+    });
+    const first = await tick(h.options({ fetchRunnerStateFn, startDreamRunFn: lockHeld }));
+    expect(first.summary.dream_runs_started).toBe(0);
+    expect(loadState(h.stateDir).pending_dream_runs[0]?.status).toBe('pending');
+
+    const refusing = vi.fn(async () => {
+      throw new Error('control plane POST /api/dreams/runs failed — HTTP 409: dream is done');
+    });
+    const second = await tick(h.options({ fetchRunnerStateFn, startDreamRunFn: refusing }));
+    expect(second.summary.dream_runs_started).toBe(0);
+    const run = loadState(h.stateDir).pending_dream_runs[0];
+    expect(run?.status).toBe('skipped');
+    expect(run?.note).toContain('dream is done');
+  });
+
+  it('a complete cycle with an unrun feedback dream gets queued and started', async () => {
+    writeDeploy(record());
+    const state = loadState(h.stateDir);
+    const cycle = newCycle(record(), '2026-12-02T18:00:00.000Z');
+    cycle.status = 'complete';
+    cycle.completed_at = '2026-12-02T19:00:00.000Z';
+    cycle.feedback_dream_id = 'dream-20261202-190000-123456';
+    cycle.stages.slack = { status: 'done', at: '2026-12-02T19:00:00.000Z', detail: 'digest' };
+    cycle.stages.feedback = {
+      status: 'done',
+      at: '2026-12-02T19:00:00.000Z',
+      detail: 'feedback dream dream-20261202-190000-123456',
+    };
+    state.cycles[cycle.record_id] = cycle;
+    saveState(h.stateDir, state);
+    const startDreamRunFn = vi.fn(async (dreamId: string) => ({
+      job_id: 'run-feedback-1',
+      dream_id: dreamId,
+      status: 'running',
+    }));
+    const { summary } = await tick(h.options({ startDreamRunFn }));
+    expect(summary.dream_runs_started).toBe(1);
+    expect(startDreamRunFn.mock.calls[0]?.[0]).toBe('dream-20261202-190000-123456');
+    const run = loadState(h.stateDir).pending_dream_runs[0];
+    expect(run?.kind).toBe('feedback');
+    expect(run?.status).toBe('running');
   });
 });

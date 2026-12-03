@@ -199,10 +199,20 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseDeployRecord, type DeployRecord } from './loop-records';
 import {
+  buildNeedDreamSeed,
   buildProblemDreamSeed,
   createFeedbackDream,
+  createNeedDream,
   createProblemDream,
+  getDreamIterations,
+  getIdleStats,
+  parseNeedFile,
+  startDreamRun,
+  stuckJobToProblemFailure,
+  type DreamRun,
+  type Mem20Need,
   type ProblemFailure,
+  type StuckJob,
 } from './loop-feedback';
 
 export const LOOP_STAGES = [
@@ -281,9 +291,50 @@ export const DECISION_ROUTING = {
  * Pending dreamz items that were awaiting his yes are NOT re-asked. The
  * pocket-library test dream (dream-20261202-051205-4bdc2f) stays as it
  * is — unrun, queued behind the grounded reprogram — and is never
- * re-asked. The driver never touches an existing dream at all: it only
- * creates new dreams via POST /api/dreams; it never starts, runs, edits,
- * or asks about one that already exists.
+ * re-asked. The driver never edits or asks about a pre-existing dream,
+ * and never re-asks one. It creates new dreams (feedback, problem,
+ * stuck-job, need) via POST /api/dreams — and it starts RUNS only for
+ * the dreams it created itself (loop-feedback.ts: startDreamRun),
+ * because a created-but-never-run dream sits at 0 iterations forever:
+ * idle dreaming creates its own dreams and never picks up unrun ones.
+ * Run-starting queues behind the single-run lock and never preempts a
+ * live run.
+ *
+ * --- ORCHESTRATOR-SEEDS-DREAMZ (Jesse, Dec 3, 2026) ---
+ * "have the orchestrator seed some of her dreams with mem20 needs or
+ * jobs he cant get through, let mem20 be part of the loop." Dreamz is
+ * the loop's problem-solver for stuck work, not just an idea generator.
+ *
+ * Design: the LOOP DRIVER seeds, not the Orchestrator directly. The
+ * Orchestrator has no dream tool, fetch_url refuses localhost, and a
+ * shell+curl seed from him would be an LLM judgment call with no dedup,
+ * no rate limit, and no audit trail. The driver already has every
+ * detector and the control-plane client, deterministically. The
+ * Orchestrator stays triage owner + dreamwork oversight (already named
+ * in dreamwork jobs) and writes mem20 needs to the needs inbox; the
+ * driver seeds them. Two sources, both dream-only:
+ *   1. STUCK JOBS (step 3e): active + enabled jobs in no loop cycle
+ *      with 2+ consecutive failed runs of the same stage (the loop's
+ *      existing trigger-2 shape). The stuck job is NOT marked failed —
+ *      it stays active, triage keeps its path, and the dream's fix
+ *      returns as a new invention → a new job. Fingerprint dedup per
+ *      job (stage + normalized last error); re-seed only on a NEW
+ *      fingerprint. At most 1 new stuck-job dream per tick.
+ *   2. MEM20 NEEDS (step 3f): JSON files in
+ *      /opt/mem20/store/loop/needs/ — {"need", "source", "at",
+ *      "job_id"?} — written by the Orchestrator (his live system prompt
+ *      carries the rule; shell runs as teamz, the dir is group-writable
+ *      by teamz). Malformed files are left in place and reported, never
+ *      seeded. At most 1 need dream per tick, oldest first; a seeded
+ *      need moves to needs/done/ with the dream_id recorded.
+ * Runs (step 4b): at most 1 run started per tick, only when idle-stats
+ * shows no active run, 2 iterations. The same queue picks up pending
+ * feedback dreams (a cycle's feedback_dream_id with <2 iterations).
+ * The two Dec 2 feedback dreams (4e6faa, eb4b1b) predate the
+ * feedback_dream_id field and are started by hand, not by the driver.
+ * The 128 active "(future)" v4.0-era jobs with no run in 24h+ are
+ * queued, NOT stuck — they are never seeded. Awaiting-approval jobs
+ * (incl. the 4 denied-upgrade jobs) are triage rework, never dreams.
  */
 export const DREAMZ_DECISIONS = {
   reviewer_decides: [
@@ -345,6 +396,8 @@ export interface Cycle {
   stages: Record<LoopStage, StageEntry>;
   failure: CycleFailure | null;
   problem_dream_id: string | null;
+  /** Feedback dream this cycle created, or null when none yet. */
+  feedback_dream_id: string | null;
   handled_fingerprints: string[];
   /** ISO timestamp when feedback completed, or null while the cycle is open. */
   completed_at: string | null;
@@ -368,6 +421,31 @@ export interface PendingEnforcement {
   first_seen: string;
 }
 
+/** One stuck-job seed the driver created: dedup + audit trail, keyed by job id. */
+export interface StuckSeed {
+  job_id: string;
+  stage: string;
+  consecutive: number;
+  /** stage + normalized last error; a new fingerprint re-seeds. */
+  fingerprint: string;
+  dream_id: string;
+  seeded_at: string;
+}
+
+/** A driver-seeded dream waiting for (or in) a run. */
+export interface PendingDreamRun {
+  dream_id: string;
+  /** What seeded it: a stuck job, a mem20 need, or a cycle's feedback dream. */
+  kind: 'stuck-job' | 'need' | 'feedback';
+  job_id: string | null;
+  seeded_at: string;
+  started_at: string | null;
+  run_job_id: string | null;
+  status: 'pending' | 'running' | 'done' | 'skipped';
+  /** Why skipped, when the control plane refused the start. */
+  note: string;
+}
+
 export interface TickSummary {
   at: string;
   records_seen: number;
@@ -379,6 +457,16 @@ export interface TickSummary {
   jobs_disabled: number;
   notified: number;
   feedback_created: number;
+  /** Stuck jobs detected this tick (step 3e). */
+  stuck_jobs_seen: number;
+  /** New stuck-job dreams seeded this tick (cap 1). */
+  stuck_dreams_seeded: number;
+  /** New need dreams seeded this tick (cap 1). */
+  need_dreams_seeded: number;
+  /** Dream runs started this tick (cap 1). */
+  dream_runs_started: number;
+  /** Pending runs that reached 2 committed iterations this tick. */
+  dream_runs_completed: number;
   errors: string[];
 }
 
@@ -387,6 +475,10 @@ export interface LoopState {
   cycles: Record<string, Cycle>;
   digests: DigestRecord[];
   pending_enforcements: PendingEnforcement[];
+  /** Stuck-job seeds, keyed by job id (dedup + audit trail). */
+  stuck_seeds: Record<string, StuckSeed>;
+  /** Driver-seeded dreams waiting for (or in) a run. */
+  pending_dream_runs: PendingDreamRun[];
   last_tick: TickSummary | null;
 }
 
@@ -394,6 +486,20 @@ export const DEFAULT_STATE_DIR = '/opt/mem20/store/loop/state';
 export const DEFAULT_DEPLOYS_DIR = '/opt/mem20/store/loop/deploys';
 export const DEFAULT_FAILURES_DIR = '/opt/mem20/store/loop/failures';
 export const DEFAULT_CONTROL_PLANE = 'http://127.0.0.1:8890';
+export const DEFAULT_NEEDS_DIR = '/opt/mem20/store/loop/needs';
+
+/** Consecutive failed runs of one stage that make a job "stuck" (trigger-2 shape). */
+export const STUCK_CONSECUTIVE_RUNS = 2;
+/** New stuck-job dreams seeded per tick. */
+export const MAX_STUCK_DREAMS_PER_TICK = 1;
+/** New need dreams seeded per tick. */
+export const MAX_NEED_DREAMS_PER_TICK = 1;
+/** Dream runs started per tick. */
+export const MAX_DREAM_RUNS_STARTED_PER_TICK = 1;
+/** Iterations per driver-started run (a 2-iteration run takes ~70 min). */
+export const DREAM_RUN_ITERATIONS = 2;
+/** A running run older than this with <2 committed iterations is re-queued. */
+export const DREAM_RUN_RETRY_AFTER_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_RUNNER_STATE_URL = 'http://127.0.0.1:8897/runner-state';
 export const RUNNER_STATE_PATH = '/var/lib/teamz-runner/state.json';
 export const RUNNER_SERVICE = 'teamz-runner';
@@ -466,7 +572,15 @@ export interface FailureRecord {
 }
 
 export function emptyState(): LoopState {
-  return { version: 1, cycles: {}, digests: [], pending_enforcements: [], last_tick: null };
+  return {
+    version: 1,
+    cycles: {},
+    digests: [],
+    pending_enforcements: [],
+    stuck_seeds: {},
+    pending_dream_runs: [],
+    last_tick: null,
+  };
 }
 
 function pendingStage(): StageEntry {
@@ -579,6 +693,7 @@ export function newCycle(record: DeployRecord, at: string): Cycle {
     stages,
     failure: null,
     problem_dream_id: null,
+    feedback_dream_id: null,
     handled_fingerprints: [],
     completed_at: null,
   };
@@ -611,6 +726,7 @@ export function newShellCycle(
     stages,
     failure: null,
     problem_dream_id: null,
+    feedback_dream_id: null,
     handled_fingerprints: [],
     completed_at: null,
   };
@@ -631,6 +747,14 @@ export function loadState(stateDir: string): LoopState {
   const state = parsed as LoopState;
   if (!Array.isArray(state.digests)) state.digests = [];
   if (!Array.isArray(state.pending_enforcements)) state.pending_enforcements = [];
+  if (typeof state.stuck_seeds !== 'object' || state.stuck_seeds === null) {
+    state.stuck_seeds = {};
+  }
+  if (!Array.isArray(state.pending_dream_runs)) state.pending_dream_runs = [];
+  // Backfill the feedback_dream_id field on cycles written before it existed.
+  for (const cycle of Object.values(state.cycles)) {
+    if (cycle.feedback_dream_id === undefined) cycle.feedback_dream_id = null;
+  }
   return state;
 }
 
@@ -930,6 +1054,111 @@ export function findCycleForJob(state: LoopState, job: RunnerJob): Cycle | undef
   return undefined;
 }
 
+/** One stuck job, as detected from live runner state. */
+export interface StuckJobFinding {
+  job: RunnerJob;
+  /** The stage with the consecutive failures. */
+  stage: string;
+  /** Consecutive failed runs of that stage. */
+  consecutive: number;
+  /** Verbatim output of the last failed run, truncated to 500 chars. */
+  lastError: string;
+  /** Ids of the consecutive failed runs, oldest first. */
+  runIds: string[];
+}
+
+/**
+ * Detect stuck jobs: active + enabled, in NO loop cycle, with 2+
+ * consecutive failed runs of the same stage. Jobs in a loop cycle are
+ * the cycle's business (trigger 2 there). Awaiting-approval jobs —
+ * including the denied-upgrade jobs — are triage rework, never stuck.
+ * Active jobs with no recent run (the "(future)" v4.0-era backlog) are
+ * queued, not stuck: their latest run is not failed, so they never
+ * match. Sorted by job id so the one-per-tick cap picks deterministically.
+ */
+export function detectStuckJobs(jobs: RunnerJob[], state: LoopState): StuckJobFinding[] {
+  const out: StuckJobFinding[] = [];
+  for (const job of jobs) {
+    if (job.status !== 'active' || job.enabled !== true) continue;
+    if (findCycleForJob(state, job) !== undefined) continue;
+    let best: { stage: string; consecutive: number } | null = null;
+    for (const subStage of TEAM_SUB_STAGES) {
+      const n = countConsecutiveFailedRuns(job.runs ?? [], subStage);
+      if (n >= STUCK_CONSECUTIVE_RUNS && (best === null || n > best.consecutive)) {
+        best = { stage: subStage, consecutive: n };
+      }
+    }
+    if (best === null) continue;
+    const failedRuns = (job.runs ?? [])
+      .filter((run) => run.stage === best.stage && run.status === 'failed')
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .slice(-best.consecutive);
+    const last = failedRuns[failedRuns.length - 1];
+    out.push({
+      job,
+      stage: best.stage,
+      consecutive: best.consecutive,
+      lastError: (last?.output ?? '').slice(0, 500),
+      runIds: failedRuns.map((run) => run.id),
+    });
+  }
+  return out.sort((a, b) => a.job.id.localeCompare(b.job.id));
+}
+
+/** One validated need file from the needs inbox, with its filename. */
+export interface NeedSeedRecord {
+  need: Mem20Need;
+  /** Basename of the file in the needs inbox. */
+  file: string;
+}
+
+/**
+ * Read the needs inbox: all *.json files, validated, oldest first
+ * (by `at`, then filename). Malformed files are reported as errors
+ * and left in place — never seeded, never deleted. A missing inbox
+ * is empty, not an error.
+ */
+export function readNeeds(needsDir: string): { needs: NeedSeedRecord[]; errors: string[] } {
+  const errors: string[] = [];
+  if (!existsSync(needsDir)) return { needs: [], errors };
+  const needs: NeedSeedRecord[] = [];
+  for (const name of readdirSync(needsDir).sort()) {
+    if (!name.endsWith('.json')) continue;
+    const path = join(needsDir, name);
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf-8')) as unknown;
+      needs.push({ need: parseNeedFile(parsed), file: name });
+    } catch (err) {
+      errors.push(
+        `need ${name}: ${err instanceof Error ? err.message : String(err)} — skipped, file kept`,
+      );
+    }
+  }
+  needs.sort((a, b) => a.need.at.localeCompare(b.need.at) || a.file.localeCompare(b.file));
+  return { needs, errors };
+}
+
+/**
+ * Consume a seeded need: move the file to needs/done/ with the dream
+ * it seeded recorded on it, so the inbox never re-seeds it and the
+ * audit trail survives.
+ */
+export function consumeNeedFile(
+  needsDir: string,
+  record: NeedSeedRecord,
+  dreamId: string,
+): void {
+  const doneDir = join(needsDir, 'done');
+  mkdirSync(doneDir, { recursive: true });
+  const donePath = join(doneDir, record.file);
+  writeFileSync(
+    donePath,
+    `${JSON.stringify({ ...record.need, dream_id: dreamId }, null, 2)}\n`,
+    'utf-8',
+  );
+  rmSync(join(needsDir, record.file), { force: true });
+}
+
 // --- Runner-state enforcement (stop/backup/edit/restart) ----------------------
 
 export interface RunnerEdit {
@@ -1046,12 +1275,18 @@ export interface TickOptions {
   stateDir: string;
   deploysDir: string;
   failuresDir: string;
+  /** The Orchestrator's mem20-needs inbox (needs/*.json). */
+  needsDir: string;
   controlPlane: string;
   runnerStateUrl: string | null;
   dryRun: boolean;
   log: (message: string) => void;
   createFeedbackDreamFn?: (record: DeployRecord) => Promise<{ dream_id: string }>;
   createProblemDreamFn?: (failure: ProblemFailure) => Promise<{ dream_id: string }>;
+  createNeedDreamFn?: (need: Mem20Need) => Promise<{ dream_id: string }>;
+  startDreamRunFn?: (dreamId: string, iterations: number) => Promise<DreamRun>;
+  idleStatsFn?: () => Promise<{ active_run: string | null }>;
+  dreamIterationsFn?: (dreamId: string) => Promise<number>;
   liveCheckFn?: (url: string, marker: string | null) => Promise<LiveCheck>;
   fetchRunnerStateFn?: () => Promise<RunnerStateData>;
   applyEditsFn?: (edits: RunnerEdit[]) => Promise<EnforcementResult>;
@@ -1173,6 +1408,11 @@ export async function tick(options: TickOptions): Promise<TickResult> {
     jobs_disabled: 0,
     notified: 0,
     feedback_created: 0,
+    stuck_jobs_seen: 0,
+    stuck_dreams_seeded: 0,
+    need_dreams_seeded: 0,
+    dream_runs_started: 0,
+    dream_runs_completed: 0,
     errors: [],
   };
   const enforcements: RunnerEdit[] = [];
@@ -1419,7 +1659,106 @@ export async function tick(options: TickOptions): Promise<TickResult> {
           options.log(`loop-driver: ${message}`);
         }
       }
+
+      // 3e. Stuck jobs outside any loop cycle: the fleet cannot get
+      // through them (2+ consecutive failed runs of one stage). Seed at
+      // most one stuck-job dream per tick. The job is NOT marked failed
+      // — it stays active, triage keeps its path, and the dream's fix
+      // returns as a new invention → a new job. Fingerprint dedup: a
+      // job re-seeds only on a NEW fingerprint (a new last error).
+      const stuck = detectStuckJobs(runner.jobs, state);
+      summary.stuck_jobs_seen = stuck.length;
+      for (const finding of stuck) {
+        const fingerprint = failureFingerprint('teamz', finding.lastError, '');
+        const seen = state.stuck_seeds[finding.job.id];
+        if (seen && seen.fingerprint === fingerprint) continue;
+        if (summary.stuck_dreams_seeded >= MAX_STUCK_DREAMS_PER_TICK) break;
+        const problem = stuckJobToProblemFailure({
+          jobId: finding.job.id,
+          jobName: finding.job.name,
+          stage: finding.stage,
+          consecutive: finding.consecutive,
+          lastError: finding.lastError,
+          runIds: finding.runIds,
+          brief: (finding.job.description ?? '').slice(0, 1000),
+        });
+        if (options.dryRun) {
+          options.log(
+            `[dry-run] would seed stuck-job dream for ${finding.job.id} (${finding.stage} x${finding.consecutive})`,
+          );
+          break;
+        }
+        try {
+          const created = options.createProblemDreamFn
+            ? await options.createProblemDreamFn(problem)
+            : await createProblemDream(problem, { controlPlane: options.controlPlane });
+          state.stuck_seeds[finding.job.id] = {
+            job_id: finding.job.id,
+            stage: finding.stage,
+            consecutive: finding.consecutive,
+            fingerprint,
+            dream_id: created.dream_id,
+            seeded_at: now,
+          };
+          state.pending_dream_runs.push({
+            dream_id: created.dream_id,
+            kind: 'stuck-job',
+            job_id: finding.job.id,
+            seeded_at: now,
+            started_at: null,
+            run_job_id: null,
+            status: 'pending',
+            note: '',
+          });
+          summary.stuck_dreams_seeded += 1;
+          options.log(
+            `loop-driver: stuck job ${finding.job.id} (${finding.stage} x${finding.consecutive}) — dream ${created.dream_id}`,
+          );
+        } catch (err) {
+          const message = `stuck-job dream POST failed for ${finding.job.id}: ${err instanceof Error ? err.message : String(err)}`;
+          summary.errors.push(message);
+          options.log(`loop-driver: ${message}`);
+        }
+        break; // one new stuck-job seed per tick
+      }
     }
+  }
+
+  // 3f. mem20 needs the Orchestrator wrote to the needs inbox
+  // (needs/*.json). At most one per tick, oldest first. A seeded need
+  // moves to needs/done/ with the dream recorded; a malformed file is
+  // reported and left in place, never seeded.
+  const { needs, errors: needErrors } = readNeeds(options.needsDir);
+  for (const error of needErrors) summary.errors.push(error);
+  for (const item of needs) {
+    if (summary.need_dreams_seeded >= MAX_NEED_DREAMS_PER_TICK) break;
+    if (options.dryRun) {
+      options.log(`[dry-run] would seed need dream from ${item.file}`);
+      break;
+    }
+    try {
+      const created = options.createNeedDreamFn
+        ? await options.createNeedDreamFn(item.need)
+        : await createNeedDream(item.need, { controlPlane: options.controlPlane });
+      consumeNeedFile(options.needsDir, item, created.dream_id);
+      state.pending_dream_runs.push({
+        dream_id: created.dream_id,
+        kind: 'need',
+        job_id: item.need.job_id ?? null,
+        seeded_at: now,
+        started_at: null,
+        run_job_id: null,
+        status: 'pending',
+        note: '',
+      });
+      summary.need_dreams_seeded += 1;
+      options.log(`loop-driver: need ${item.file} — dream ${created.dream_id}`);
+    } catch (err) {
+      const message = `need dream POST failed for ${item.file}: ${err instanceof Error ? err.message : String(err)}`;
+      summary.errors.push(message);
+      options.log(`loop-driver: ${message}`);
+    }
+    break; // one need per tick
   }
 
   // 4. Advance open cycles through the driver-owned stage (feedback).
@@ -1438,6 +1777,7 @@ export async function tick(options: TickOptions): Promise<TickResult> {
           ? await options.createFeedbackDreamFn(cycle.record)
           : await createFeedbackDream(cycle.record, { controlPlane: options.controlPlane });
         cycle.stages.feedback = doneStage(now, `feedback dream ${created.dream_id}`);
+        cycle.feedback_dream_id = created.dream_id;
         cycle.status = 'complete';
         cycle.completed_at = now;
         summary.feedback_created += 1;
@@ -1459,6 +1799,149 @@ export async function tick(options: TickOptions): Promise<TickResult> {
           options,
           summary,
         );
+      }
+    }
+  }
+
+  // 4b. Start runs for driver-seeded dreams (stuck-job, need, and
+  // pending feedback dreams). Seeding without running is proven dead:
+  // both Dec 2 feedback dreams sit at 0 iterations, because idle
+  // dreaming creates its own dreams and never picks up unrun ones. At
+  // most one run per tick, only when idle-stats shows no active run.
+  // The control plane enforces the lock (409 when held), so a raced
+  // start fails safe — never force past a live run.
+  {
+    const pendingRuns = state.pending_dream_runs.filter(
+      (run) => run.status === 'pending' || run.status === 'running',
+    );
+    const hasCompleteFeedback = Object.values(state.cycles).some(
+      (cycle) => cycle.status === 'complete' && cycle.feedback_dream_id !== null,
+    );
+    if (pendingRuns.length > 0 || hasCompleteFeedback) {
+      if (options.dryRun) {
+        const next = pendingRuns
+          .filter((run) => run.status === 'pending')
+          .sort((a, b) => a.seeded_at.localeCompare(b.seeded_at))[0];
+        if (next) {
+          options.log(`[dry-run] would start a run for dream ${next.dream_id} (${next.kind})`);
+        }
+      } else {
+        const iterationsFn =
+          options.dreamIterationsFn ??
+          ((dreamId: string) =>
+            getDreamIterations(dreamId, { controlPlane: options.controlPlane }));
+        // Enqueue pending feedback dreams: complete cycles whose
+        // feedback dream has <2 committed iterations and no run queued.
+        for (const cycle of Object.values(state.cycles)) {
+          if (cycle.status !== 'complete' || cycle.feedback_dream_id === null) continue;
+          if (
+            state.pending_dream_runs.some((run) => run.dream_id === cycle.feedback_dream_id)
+          ) {
+            continue;
+          }
+          try {
+            const iterations = await iterationsFn(cycle.feedback_dream_id);
+            if (iterations < DREAM_RUN_ITERATIONS) {
+              state.pending_dream_runs.push({
+                dream_id: cycle.feedback_dream_id,
+                kind: 'feedback',
+                job_id: cycle.job_id,
+                seeded_at: cycle.completed_at ?? now,
+                started_at: null,
+                run_job_id: null,
+                status: 'pending',
+                note: '',
+              });
+              options.log(
+                `loop-driver: feedback dream ${cycle.feedback_dream_id} queued for a run (${iterations} iterations so far)`,
+              );
+            }
+          } catch (err) {
+            const message = `chain read failed for feedback dream ${cycle.feedback_dream_id}: ${err instanceof Error ? err.message : String(err)}`;
+            summary.errors.push(message);
+            options.log(`loop-driver: ${message}`);
+          }
+        }
+        // Refresh running runs: done at 2 iterations; stale (older
+        // than the retry window, still <2) re-queues.
+        for (const run of state.pending_dream_runs) {
+          if (run.status !== 'running') continue;
+          try {
+            const iterations = await iterationsFn(run.dream_id);
+            if (iterations >= DREAM_RUN_ITERATIONS) {
+              run.status = 'done';
+              summary.dream_runs_completed += 1;
+              options.log(
+                `loop-driver: run for ${run.dream_id} done (${iterations} iterations)`,
+              );
+            } else if (
+              run.started_at !== null &&
+              Date.now() - Date.parse(run.started_at) > DREAM_RUN_RETRY_AFTER_MS
+            ) {
+              run.status = 'pending';
+              run.started_at = null;
+              run.run_job_id = null;
+              run.note = 'run exceeded the 2h retry window with <2 iterations — re-queued';
+              options.log(`loop-driver: run for ${run.dream_id} stale, re-queued`);
+            }
+          } catch (err) {
+            const message = `chain read failed for run ${run.dream_id}: ${err instanceof Error ? err.message : String(err)}`;
+            summary.errors.push(message);
+            options.log(`loop-driver: ${message}`);
+          }
+        }
+        // Start one pending run, oldest first, when the lock is free.
+        if (summary.dream_runs_started < MAX_DREAM_RUNS_STARTED_PER_TICK) {
+          const next = state.pending_dream_runs
+            .filter((run) => run.status === 'pending')
+            .sort((a, b) => a.seeded_at.localeCompare(b.seeded_at))[0];
+          if (next) {
+            const idleStatsFn =
+              options.idleStatsFn ?? (() => getIdleStats({ controlPlane: options.controlPlane }));
+            try {
+              const stats = await idleStatsFn();
+              if (stats.active_run !== null) {
+                options.log(
+                  `loop-driver: dream lock held by ${stats.active_run} — no run started this tick`,
+                );
+              } else {
+                const startFn =
+                  options.startDreamRunFn ??
+                  ((dreamId: string, iterations: number) =>
+                    startDreamRun(dreamId, iterations, {
+                      controlPlane: options.controlPlane,
+                    }));
+                try {
+                  const run = await startFn(next.dream_id, DREAM_RUN_ITERATIONS);
+                  next.status = 'running';
+                  next.started_at = now;
+                  next.run_job_id = run.job_id;
+                  summary.dream_runs_started += 1;
+                  options.log(
+                    `loop-driver: started run ${run.job_id} for dream ${next.dream_id} (2 iterations)`,
+                  );
+                } catch (err) {
+                  const message = `run start failed for ${next.dream_id}: ${err instanceof Error ? err.message : String(err)}`;
+                  // A lock-held / already-in-flight refusal is "try
+                  // later": leave it pending. Anything else (hollow,
+                  // done, no such dream) is terminal for this dream.
+                  if (/lock|already in flight|in flight/i.test(message)) {
+                    options.log(`loop-driver: ${message} — left pending`);
+                  } else {
+                    next.status = 'skipped';
+                    next.note = message;
+                    summary.errors.push(message);
+                    options.log(`loop-driver: ${message}`);
+                  }
+                }
+              }
+            } catch (err) {
+              const message = `idle-stats read failed: ${err instanceof Error ? err.message : String(err)} — no run started this tick`;
+              summary.errors.push(message);
+              options.log(`loop-driver: ${message}`);
+            }
+          }
+        }
       }
     }
   }
@@ -1572,6 +2055,7 @@ function parseArgs(argv: string[]): TickOptions {
     stateDir: argValue(argv, '--state-dir') ?? DEFAULT_STATE_DIR,
     deploysDir: argValue(argv, '--deploys-dir') ?? DEFAULT_DEPLOYS_DIR,
     failuresDir: argValue(argv, '--failures-dir') ?? DEFAULT_FAILURES_DIR,
+    needsDir: argValue(argv, '--needs-dir') ?? DEFAULT_NEEDS_DIR,
     controlPlane: argValue(argv, '--control-plane') ?? DEFAULT_CONTROL_PLANE,
     runnerStateUrl: argv.includes('--skip-runner-state')
       ? null
@@ -1600,7 +2084,10 @@ async function main(): Promise<number> {
       `loop-driver: tick done — ${summary.cycles_new} new, ${summary.problem_reports_seen} problem reports, ` +
         `${summary.failures_handled} failures handled, ${summary.problem_dreams_created} problem dreams, ` +
         `${summary.jobs_failed} jobs failed, ${summary.jobs_disabled} jobs disabled, ` +
-        `${summary.feedback_created} feedback dreams, ${summary.errors.length} errors`,
+        `${summary.feedback_created} feedback dreams, ${summary.stuck_jobs_seen} stuck jobs seen, ` +
+        `${summary.stuck_dreams_seeded} stuck dreams seeded, ${summary.need_dreams_seeded} need dreams seeded, ` +
+        `${summary.dream_runs_started} runs started, ${summary.dream_runs_completed} runs completed, ` +
+        `${summary.errors.length} errors`,
     );
     return 0;
   } catch (err) {
