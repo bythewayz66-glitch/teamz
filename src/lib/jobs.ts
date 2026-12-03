@@ -159,6 +159,15 @@ export interface ProductJob {
   /** Epoch ms of the last auto-reset to a fresh cycle, or null if never reset. */
   lastResetAt: number | null;
   /**
+   * The just-finished run of the last completed cycle, kept across the
+   * auto-reset so external readers (the election tally) can still see
+   * what the job did. Never used for prompt context — `lastGoodRun`
+   * reads `runs` only — so a new cycle never inherits a previous
+   * cycle's output. Null when no cycle has completed yet; absent on
+   * jobs written before this field existed.
+   */
+  lastCompletedRun?: StageRun | null;
+  /**
    * Working directory command stages run in — a checked-out repo on the
    * server runner. Prompt stages ignore it. Empty means "the runner's own
    * working directory".
@@ -296,6 +305,7 @@ export function createJob(input: CreateJobInput, nowMs: number = Date.now()): Pr
     updatedAt: nowMs,
     cyclesCompleted: 0,
     lastResetAt: null,
+    lastCompletedRun: null,
     workdir: input.workdir,
     allowedCommands: allowlist.length > 0 ? allowlist.map((a) => [...a]) : undefined,
   };
@@ -435,7 +445,11 @@ export function isRecurringJob(job: ProductJob): boolean {
  * and a failed stage in the new cycle must not fall back to stale output
  * from the old one — so the runs are cleared, not carried over. The
  * cycle counter and reset time are kept so the reset is visible in state.
- * Callers must only reset a job that just completed its last stage.
+ * The just-finished run is kept separately in `lastCompletedRun` so
+ * external readers (the election tally) can still see what the job did;
+ * `lastGoodRun` never reads that field, so the new cycle still starts
+ * with no context. Callers must only reset a job that just completed
+ * its last stage.
  */
 export function resetJobCycle(job: ProductJob, nowMs: number = Date.now()): ProductJob {
   return {
@@ -443,6 +457,8 @@ export function resetJobCycle(job: ProductJob, nowMs: number = Date.now()): Prod
     currentStageIndex: 0,
     status: 'active',
     runs: [],
+    lastCompletedRun:
+      job.runs.length > 0 ? job.runs[job.runs.length - 1] : (job.lastCompletedRun ?? null),
     cyclesCompleted: (job.cyclesCompleted ?? 0) + 1,
     lastResetAt: nowMs,
     updatedAt: nowMs,
@@ -632,6 +648,7 @@ export function deserializeJob(raw: unknown): ProductJob {
     updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : job.createdAt,
     cyclesCompleted: typeof d.cyclesCompleted === 'number' ? Math.max(0, d.cyclesCompleted) : 0,
     lastResetAt: typeof d.lastResetAt === 'number' ? d.lastResetAt : null,
+    lastCompletedRun: isStageRun(d.lastCompletedRun) ? (d.lastCompletedRun as StageRun) : null,
   };
 }
 
@@ -647,6 +664,19 @@ function isJobSchedule(v: unknown): v is JobSchedule {
 function isJobStatus(v: unknown): v is JobStatus {
   return (
     v === 'active' || v === 'paused' || v === 'awaiting_approval' || v === 'done' || v === 'failed'
+  );
+}
+
+/** Minimal shape check for a persisted stage run (e.g. `lastCompletedRun`). */
+function isStageRun(v: unknown): v is StageRun {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.stage === 'string' &&
+    (PRODUCT_STAGES as readonly string[]).includes(r.stage) &&
+    typeof r.status === 'string' &&
+    ['dispatched', 'ok', 'failed', 'blocked'].includes(r.status)
   );
 }
 

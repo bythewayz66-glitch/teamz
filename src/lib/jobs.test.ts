@@ -8,6 +8,7 @@ import {
   isCommandAllowed,
   isJobDue,
   isRecurringJob,
+  lastGoodRun,
   parkForApproval,
   pauseJob,
   publishDocsTemplate,
@@ -638,5 +639,44 @@ describe('recurring job auto-reset', () => {
     expect(restored.runs).toHaveLength(0);
     // The restored job can run its next cycle.
     expect(startStage(restored, [], T0 + 4000).ok).toBe(true);
+  });
+
+  it('resetJobCycle keeps the just-finished run for external readers, not for context', () => {
+    let job = recurringJob({ kind: 'cron', expr: '0 */6 * * *' });
+    const first = runStage(job, T0, true, 'designed');
+    const last = runStage(first.job, T0 + 2000, true, 'implemented');
+    expect(last.reset).toBe(true);
+    job = last.job;
+    expect(job.runs).toHaveLength(0);
+    expect(job.lastCompletedRun?.status).toBe('ok');
+    expect(job.lastCompletedRun?.stage).toBe('implement');
+    expect(job.lastCompletedRun?.output).toBe('implemented');
+    // The new cycle builds no context from the previous cycle.
+    expect(lastGoodRun(job, 'design')).toBeUndefined();
+    expect(lastGoodRun(job, 'implement')).toBeUndefined();
+    expect(buildStagePrompt(job, currentStage(job)!)).not.toContain('implemented');
+    // Run the new cycle's design stage: the implement prompt that follows
+    // quotes only the new design output, never the old cycle's.
+    const redesigned = runStage(job, T0 + 4000, true, 'redesigned');
+    expect(redesigned.reset).toBe(false);
+    const implementPrompt = buildStagePrompt(redesigned.job, currentStage(redesigned.job)!);
+    expect(implementPrompt).toContain('redesigned');
+    expect(implementPrompt).not.toContain('implemented');
+  });
+
+  it('deserializeJob preserves lastCompletedRun across the reset', () => {
+    let job = recurringJob({ kind: 'cron', expr: '0 */6 * * *' });
+    const first = runStage(job, T0, true, 'designed');
+    const last = runStage(first.job, T0 + 2000, true, 'implemented');
+    expect(last.reset).toBe(true);
+    const restored = deserializeJob(JSON.parse(serializeJob(last.job)));
+    expect(restored.lastCompletedRun?.output).toBe('implemented');
+    expect(restored.lastCompletedRun?.status).toBe('ok');
+    expect(restored.runs).toHaveLength(0);
+    expect(restored.cyclesCompleted).toBe(1);
+    // A malformed field is dropped, not trusted.
+    const raw = JSON.parse(serializeJob(last.job));
+    raw.lastCompletedRun = 'junk';
+    expect(deserializeJob(raw).lastCompletedRun).toBeNull();
   });
 });
