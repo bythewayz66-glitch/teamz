@@ -181,6 +181,20 @@ def test_build_remaining_jobs_empty_when_all_balloted():
     assert ballot.build_remaining_jobs(state) == []
 
 
+def test_build_remaining_jobs_keeps_original_voter_reasons():
+    # The original 7 keep their specific reasons when rebuilt; the rest
+    # get the fleet reason.
+    state = {
+        "agents": [{"id": a} for a, _s, _r in ballot.VOTERS] + [{"id": "agent-fleet-001"}],
+        "jobs": [],
+    }
+    jobs = ballot.build_remaining_jobs(state, ts=1796260000000)
+    assert len(jobs) == 8
+    by_agent = {j["stages"][0]["agentId"]: j for j in jobs}
+    assert "designs the dreamworks builds" in by_agent["agent-backend-architect"]["stages"][0]["prompt"]
+    assert "member of the 107-agent Teamz fleet" in by_agent["agent-fleet-001"]["stages"][0]["prompt"]
+
+
 def test_build_remaining_jobs_rejects_short_collision():
     # Two different agent ids mapping to the same short must raise, never
     # silently overwrite a ballot.

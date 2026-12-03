@@ -304,6 +304,9 @@ def build_remaining_jobs(state, ts=None):
         for jid in existing_ids
         if jid.startswith("job-elect-panel-")
     }
+    # The original 7 keep their specific reasons; everyone else gets the
+    # fleet reason. The prompt names why each voter votes.
+    voter_reasons = {a: r for a, _s, r in VOTERS}
     jobs = []
     for agent in state.get("agents", []):
         agent_id = agent["id"]
@@ -315,7 +318,9 @@ def build_remaining_jobs(state, ts=None):
             raise ValueError(
                 "ballot short id %r collides for agent %r" % (short, agent_id))
         existing_shorts.add(short)
-        jobs.append(build_job(agent_id, short, FLEET_VOTER_REASON, ts))
+        jobs.append(build_job(
+            agent_id, short,
+            voter_reasons.get(agent_id, FLEET_VOTER_REASON), ts))
     return jobs
 
 
