@@ -138,3 +138,56 @@ def test_validate_rejects_manual_schedule():
     job["schedule"] = {"kind": "manual"}
     with pytest.raises(ValueError):
         ballot.validate_job(job, AGENT_IDS)
+
+
+def test_short_for_agent_strips_prefix():
+    assert ballot.short_for_agent("agent-backend-architect") == "backend-architect"
+    assert ballot.short_for_agent("agent-ceo-assistant") == "ceo-assistant"
+    assert ballot.short_for_agent("agent-a-b-c") == "a-b-c"
+
+
+def test_short_for_agent_rejects_empty():
+    with pytest.raises(ValueError):
+        ballot.short_for_agent("agent-")
+
+
+def test_build_remaining_jobs_skips_already_balloted():
+    # State with 10 agents; the original 7 already have ballot jobs.
+    state = {
+        "agents": [{"id": a} for a, _s, _r in ballot.VOTERS]
+        + [{"id": "agent-fleet-001"}, {"id": "agent-fleet-002"}, {"id": "agent-fleet-003"}],
+        "jobs": ballot.build_all_jobs(ts=1796260000000),
+    }
+    jobs = ballot.build_remaining_jobs(state, ts=1796260000000)
+    assert len(jobs) == 3
+    assert {j["id"] for j in jobs} == {
+        "job-elect-panel-fleet-001",
+        "job-elect-panel-fleet-002",
+        "job-elect-panel-fleet-003",
+    }
+    for job in jobs:
+        assert job["stages"][0]["agentId"] in {
+            "agent-fleet-001", "agent-fleet-002", "agent-fleet-003",
+        }
+        assert ballot.JOB_ID_RE.match(job["id"])
+        ballot.validate_job(job, {a["id"] for a in state["agents"]} | {ballot.MANAGER_AGENT_ID})
+
+
+def test_build_remaining_jobs_empty_when_all_balloted():
+    state = {
+        "agents": [{"id": a} for a, _s, _r in ballot.VOTERS],
+        "jobs": ballot.build_all_jobs(ts=1796260000000),
+    }
+    assert ballot.build_remaining_jobs(state) == []
+
+
+def test_build_remaining_jobs_rejects_short_collision():
+    # Two different agent ids mapping to the same short must raise, never
+    # silently overwrite a ballot.
+    state = {
+        "agents": [{"id": "agent-foo-bar"}, {"id": "agent-foo_bar"}],
+        "jobs": [],
+    }
+    # "agent-foo_bar" -> short "foo-bar" after sanitising; collides.
+    with pytest.raises(ValueError):
+        ballot.build_remaining_jobs(state)

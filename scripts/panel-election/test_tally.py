@@ -19,6 +19,16 @@ VOTE: researcher=Qwen/Qwen3.8-27B
 VOTE: critic=deepseek-ai/DeepSeek-V4.1-Flash
 """
 
+# Playto's ballot: deepinfra for all six contested roles, with her reasons
+# verbatim (Jesse order Dec 3 ~02:41 MST: 108 votes including hers).
+PLAYTO_REASONS = (
+    "DeepInfra is proven at the dreamer's call volume running the whole "
+    "fleet; OpenRouter free's 50 req/day cap would throttle dreaming to "
+    "~2-3 dreams/day; several free models were overloaded at the Dec 2 "
+    "probe; cost ~$0.03-0.05/iteration from the existing $30 credit, no "
+    "new spend."
+)
+
 
 def _run(run_id, output, status="ok"):
     return {
@@ -44,6 +54,24 @@ def _state_with_ballots(ballot_texts):
         runs = [_run("run-%s" % short, text)] if text is not None else []
         jobs.append(_job_with_runs(agent_id, short, runs))
     return {"jobs": jobs, "agents": [{"id": a} for a, _s, _r in ballot.VOTERS]}
+
+
+def _state_with_agents(agent_ids, ballot_texts):
+    """State with an arbitrary agent list; ballot_texts as above."""
+    jobs = []
+    for agent_id in agent_ids:
+        short = ballot.short_for_agent(agent_id)
+        text = ballot_texts.get(agent_id)
+        runs = [_run("run-%s" % short, text)] if text is not None else []
+        jobs.append(_job_with_runs(agent_id, short, runs))
+    return {"jobs": jobs, "agents": [{"id": a} for a in agent_ids]}
+
+
+def _write_playto_ballot(path):
+    Path(path).write_text(json.dumps({
+        "voter": "playto", "election_id": tally.ELECTION_ID,
+        "raw": CLEAN_BALLOT, "reasons": PLAYTO_REASONS,
+    }))
 
 
 # --- parsing ---------------------------------------------------------------
@@ -196,33 +224,78 @@ def test_tick_dry_run_partial(tmp_path, monkeypatch):
     monkeypatch.setattr(tally, "ELECTIONS_DIR", str(tmp_path))
     summary = tally.tick(state_path=str(state_path), dry_run=True)
     assert summary["recorded"] == 3
-    assert summary["pending"] == 4
+    assert summary["pending"] == 105  # 108 expected - 3 recorded
     assert summary["finalized"] is False
     assert not (tmp_path / "elect.json").exists()  # dry run writes nothing
 
 
-def test_tick_dry_run_all_seven_would_finalize(tmp_path, monkeypatch):
+def test_tick_dry_run_seven_does_not_finalize(tmp_path, monkeypatch):
+    """Regression: the expansion to 108 voters (Jesse order Dec 3 ~02:41
+    MST) means seven votes in must NOT finalize. Early finalization at
+    7 was possible until tally.py was updated; this test locks the fix."""
     state = _state_with_ballots({a: CLEAN_BALLOT for a, _s, _r in ballot.VOTERS})
     state_path = tmp_path / "state.json"
     state_path.write_text(json.dumps(state))
     monkeypatch.setattr(tally, "RECORD_PATH", str(tmp_path / "elect.json"))
     monkeypatch.setattr(tally, "ELECTIONS_DIR", str(tmp_path))
     summary = tally.tick(state_path=str(state_path), dry_run=True)
+    assert summary["expected"] == 108
     assert summary["recorded"] == 7
-    assert summary["would_finalize"] is True
-    assert summary["tally_preview"]["product"]["winner"] == "meta-llama/Llama-3.3-70B-Instruct"
+    assert summary["pending"] == 101
+    assert summary["finalized"] is False
+    assert summary.get("would_finalize") is not True
+    assert not (tmp_path / "elect.json").exists()
 
 
-def test_finalize_writes_record_and_elected_panel(tmp_path, monkeypatch):
+def test_playto_ballot_counted(tmp_path, monkeypatch):
+    """Playto's ballot file counts exactly like any voter's ballot."""
+    _write_playto_ballot(tmp_path / (tally.ELECTION_ID + ".playto.json"))
+    state = _state_with_ballots({"agent-backend-architect": CLEAN_BALLOT})
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(state))
+    monkeypatch.setattr(tally, "RECORD_PATH", str(tmp_path / "elect.json"))
+    monkeypatch.setattr(tally, "ELECTIONS_DIR", str(tmp_path))
+    monkeypatch.setattr(tally, "disable_jobs", lambda ids, state_path=None: list(ids))
+    summary = tally.tick(state_path=str(state_path), dry_run=False)
+    assert summary["recorded"] == 2
+    assert summary["pending"] == 106
+    assert summary["finalized"] is False
+    assert "playto" in summary["newly_voted"]
+    record = json.loads((tmp_path / "elect.json").read_text())
+    playto = record["ballots"]["playto"]
+    assert playto["source"] == "playto-ballot-file"
+    assert playto["status"] == "valid"
+    assert playto["votes"] == {
+        "systems_inventor": "deepseek-ai/DeepSeek-V3.2",
+        "skeptic": "Qwen/Qwen3-235B-A22B-Instruct-2507",
+        "product": "meta-llama/Llama-3.3-70B-Instruct",
+        "architect": "deepseek-ai/DeepSeek-V3",
+        "researcher": "Qwen/Qwen3.8-27B",
+        "critic": "deepseek-ai/DeepSeek-V4.1-Flash",
+    }
+    assert playto["reasons"] == PLAYTO_REASONS
+    assert playto["abstentions"] == []
+    assert record["voters"][-1] == "playto"
+    assert len(record["voters"]) == 8  # 7 agents in this test state + playto
+
+
+def test_tick_finalizes_at_108_including_playto(tmp_path, monkeypatch):
+    """Full electorate: 107 agent ballots + Playto's file -> finalize."""
+    agent_ids = ["agent-fleet-%03d" % i for i in range(1, 108)]
+    state = _state_with_agents(agent_ids, {a: CLEAN_BALLOT for a in agent_ids})
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(state))
     store = tmp_path / "store"
+    (store / "elections").mkdir(parents=True, exist_ok=True)
+    _write_playto_ballot(store / "elections" / (tally.ELECTION_ID + ".playto.json"))
     monkeypatch.setattr(tally, "ELECTIONS_DIR", str(store / "elections"))
     monkeypatch.setattr(tally, "RECORD_PATH", str(store / "elections" / (tally.ELECTION_ID + ".json")))
     monkeypatch.setattr(tally, "ELECTED_PANEL_PATH", str(store / "elected-panel.json"))
     monkeypatch.setattr(tally, "disable_jobs", lambda ids, state_path=None: list(ids))
-    state = _state_with_ballots({a: CLEAN_BALLOT for a, _s, _r in ballot.VOTERS})
-    state_path = tmp_path / "state.json"
-    state_path.write_text(json.dumps(state))
     summary = tally.tick(state_path=str(state_path), dry_run=False)
+    assert summary["expected"] == 108
+    assert summary["recorded"] == 108
+    assert summary["pending"] == 0
     assert summary["finalized"] is True
     assert summary["elected_panel"]["critic"] == "deepseek-ai/DeepSeek-V4.1-Flash"
     assert summary["elected_panel"]["implementer"] == "openai/gpt-oss-120b"
@@ -231,8 +304,11 @@ def test_finalize_writes_record_and_elected_panel(tmp_path, monkeypatch):
     assert summary["spend_guard"]["passed"] is True
     record = json.loads((store / "elections" / (tally.ELECTION_ID + ".json")).read_text())
     assert record["status"] == "final"
-    assert len(record["ballots"]) == 7
-    assert record["ballots"]["agent-atlas"]["raw"] == CLEAN_BALLOT
+    assert len(record["ballots"]) == 108
+    assert len(record["voters"]) == 108
+    assert record["ballots"]["playto"]["raw"] == CLEAN_BALLOT
+    assert record["ballots"]["playto"]["reasons"] == PLAYTO_REASONS
+    assert record["ballots"]["agent-fleet-001"]["raw"] == CLEAN_BALLOT
     elected = json.loads((store / "elected-panel.json").read_text())
     assert elected["election_id"] == tally.ELECTION_ID
     assert elected["panel"] == summary["elected_panel"]

@@ -24,13 +24,16 @@ Rules (Jesse-ordered election, Dec 3, 2026):
     credit) or openrouter-:free ($0). Anything else -> do NOT apply the
     panel; record the anomaly for the Reviewer. In practice the guard
     cannot trigger from valid candidates; it runs and is recorded anyway.
-  - When all 7 votes are in, the tally writes the final election record
+  - When all 108 votes are in (107 Teamz agents + Playto, Jesse order
+    Dec 3 ~02:41 MST), the tally writes the final election record
     (elections/elect-20261203-001.json) and the elected roster
     (elected-panel.json) that panel.py reads. Both live in the dreams
-    store, so the result survives restarts.
+    store, so the result survives restarts. Seven votes in must NOT
+    finalize — the election was expanded from 7 voters to 108 before
+    any ballot was cast, and the tally waits for all 108.
 
 Usage (run on jnet1 from /opt/teamz-runner/panel-election):
-  python3 tally.py --tick      # record new votes, disable voted jobs, finalize when all 7 in
+  python3 tally.py --tick      # record new votes, disable voted jobs, finalize when all 108 in
   python3 tally.py --status    # print the current election record, no changes
   python3 tally.py --dry-run   # print what --tick would do, no changes
 A finalized election makes --tick a no-op (it exits silently), so the cron
@@ -62,6 +65,7 @@ from ballot import (  # noqa: E402
     candidate_models,
     load_state,
     now_ms,
+    short_for_agent,
 )
 
 STATE_PATH = "/var/lib/teamz-runner/state.json"
@@ -70,6 +74,13 @@ STORE = os.environ.get("MEM20DREAM_STORE") or os.path.join(ESTATE_ROOT, "store",
 ELECTIONS_DIR = os.path.join(STORE, "elections")
 RECORD_PATH = os.path.join(ELECTIONS_DIR, ELECTION_ID + ".json")
 ELECTED_PANEL_PATH = os.path.join(STORE, "elected-panel.json")
+
+BALLOT_JOB_PREFIX = "job-elect-panel-"
+PLAYTO_VOTER_ID = "playto"
+PLAYTO_BALLOT_FILENAME = ELECTION_ID + ".playto.json"
+# Jesse order Dec 3 ~02:41 MST: "I want 108 votes including yours" — the
+# 107-agent Teamz fleet plus Playto. Finalization waits for all 108.
+EXPECTED_BALLOTS = 108
 
 VOTE_RE = re.compile(r"^\s*VOTE:\s*([a-z_]+)\s*=\s*(\S+)\s*$", re.MULTILINE)
 ALLOWED_PROVIDERS = {"deepinfra", "openrouter"}
@@ -131,6 +142,42 @@ def first_ok_run(job, stage="design"):
     return None
 
 
+def ballot_jobs_in_state(state):
+    """Every ballot job in runner state, keyed by voter agent id.
+
+    Discovered by job-id prefix, not from a hardcoded voter list, so the
+    tally follows the electorate as it grows (7 original ballots, then the
+    remaining 100). The voter is the agent on the job's design stage.
+    """
+    out = {}
+    for job in state.get("jobs", []):
+        job_id = job.get("id", "")
+        if not job_id.startswith(BALLOT_JOB_PREFIX):
+            continue
+        stages = job.get("stages") or []
+        if not stages:
+            continue
+        agent_id = stages[0].get("agentId")
+        if agent_id:
+            out[agent_id] = job
+    return out
+
+
+def load_playto_ballot():
+    """Playto's ballot file, or None if it is not present yet.
+
+    Playto votes by file, not by job: she is not a Teamz agent, so no
+    ballot job can be dispatched to her. The file holds her raw VOTE:
+    lines plus her reasons, verbatim; the tally parses and counts it
+    exactly like any voter's ballot.
+    """
+    path = os.path.join(ELECTIONS_DIR, PLAYTO_BALLOT_FILENAME)
+    if not os.path.exists(path):
+        return None
+    with open(path) as fh:
+        return json.load(fh)
+
+
 # ---------------------------------------------------------------------------
 # Election record
 # ---------------------------------------------------------------------------
@@ -143,7 +190,9 @@ def blank_record():
         "reason": (
             "Gemini 503 overload Dec 2-3, 2026; Jesse ordered an agent "
             "election Dec 3 ~02:08 MST: the Teamz agents elect the dream "
-            "model panel."
+            "model panel. Expanded Dec 3 ~02:41 MST by Jesse's order "
+            "('I want 108 votes including yours') to the whole 107-agent "
+            "fleet plus Playto."
         ),
         "voters": [a for a, _s, _r in VOTERS],
         "ballot_jobs": {"job-elect-panel-%s" % s: a for a, s, _r in VOTERS},
@@ -237,7 +286,7 @@ def spend_guard(elected):
 
 
 def finalize(record):
-    """All 7 votes in: compute the tally, guard the spend, write the panel."""
+    """All 108 votes in: compute the tally, guard the spend, write the panel."""
     record["tally"] = compute_tally(record)
     elected_panel = {}
     providers = {}
@@ -355,11 +404,18 @@ def tick(state_path=STATE_PATH, dry_run=False):
     if record.get("status") == "final":
         return {"election": ELECTION_ID, "status": "final", "note": "already finalized; nothing to do"}
     state = load_state_retry(state_path)
-    by_id = {j["id"]: j for j in state.get("jobs", [])}
+    jobs_by_voter = ballot_jobs_in_state(state)
+    agent_ids = sorted({a["id"] for a in state.get("agents", [])})
+    # The record lists the full electorate: every agent in live state plus
+    # Playto. Refreshed on every tick so the on-disk record (written when
+    # the election was 7 voters) migrates to the 108-voter electorate.
+    record["voters"] = agent_ids + [PLAYTO_VOTER_ID]
+    record["ballot_jobs"] = {job["id"]: agent_id for agent_id, job in jobs_by_voter.items()}
     newly_voted = []
     summary = {
         "election": ELECTION_ID,
         "status": record.get("status", "open"),
+        "expected": EXPECTED_BALLOTS,
         "recorded": 0,
         "pending": 0,
         "missing_jobs": [],
@@ -368,24 +424,18 @@ def tick(state_path=STATE_PATH, dry_run=False):
         "finalized": False,
         "dry_run": dry_run,
     }
-    for agent_id, short, _reason in VOTERS:
-        job_id = "job-elect-panel-%s" % short
-        existing = record["ballots"].get(agent_id)
-        if existing is not None:
-            continue
-        job = by_id.get(job_id)
-        if job is None:
-            summary["missing_jobs"].append(job_id)
-            summary["pending"] += 1
+    # Agent ballots: every job-elect-panel-* job in state, by voter.
+    for agent_id, job in sorted(jobs_by_voter.items()):
+        if agent_id in record["ballots"]:
             continue
         run = first_ok_run(job)
         if run is None:
-            summary["pending"] += 1
             continue
         parsed = parse_ballot(run.get("output") or "")
         record["ballots"][agent_id] = {
-            "job_id": job_id,
+            "job_id": job["id"],
             "run_id": run.get("id"),
+            "source": "ballot-job",
             "status": parsed["status"],
             "raw": run.get("output") or "",
             "votes": parsed["votes"],
@@ -393,14 +443,38 @@ def tick(state_path=STATE_PATH, dry_run=False):
             "abstentions": parsed["abstentions"],
             "recorded_at": utc_now_iso(),
         }
-        newly_voted.append(job_id)
+        newly_voted.append(job["id"])
         summary["newly_voted"].append(agent_id)
+    # Agents in state with no ballot job yet (before injection, or an agent
+    # added after injection). Listed, not an error — the tally waits.
+    for agent_id in agent_ids:
+        if agent_id not in jobs_by_voter and agent_id not in record["ballots"]:
+            summary["missing_jobs"].append(
+                "job-elect-panel-%s" % short_for_agent(agent_id))
+    # Playto's ballot: a file, not a job — counted exactly like any voter.
+    playto = load_playto_ballot()
+    if playto is not None and PLAYTO_VOTER_ID not in record["ballots"]:
+        parsed = parse_ballot(playto.get("raw") or "")
+        record["ballots"][PLAYTO_VOTER_ID] = {
+            "job_id": None,
+            "run_id": None,
+            "source": "playto-ballot-file",
+            "status": parsed["status"],
+            "raw": playto.get("raw") or "",
+            "votes": parsed["votes"],
+            "invalid_lines": parsed["invalid_lines"],
+            "abstentions": parsed["abstentions"],
+            "reasons": playto.get("reasons"),
+            "recorded_at": utc_now_iso(),
+        }
+        summary["newly_voted"].append(PLAYTO_VOTER_ID)
     summary["recorded"] = len(record["ballots"])
+    summary["pending"] = EXPECTED_BALLOTS - summary["recorded"]
     if newly_voted and not dry_run:
         summary["disabled"] = disable_jobs(newly_voted, state_path)
     if not dry_run:
         save_record(record)
-    if len(record["ballots"]) == len(VOTERS):
+    if len(record["ballots"]) >= EXPECTED_BALLOTS:
         if dry_run:
             preview = dict(record)
             preview["tally"] = compute_tally(record)
@@ -438,8 +512,9 @@ def main(argv=None):
         print(json.dumps({
             "election": ELECTION_ID,
             "status": record["status"],
+            "expected": EXPECTED_BALLOTS,
             "recorded": len(record["ballots"]),
-            "voters": [a for a, _s, _r in VOTERS],
+            "voters": record.get("voters") or [a for a, _s, _r in VOTERS],
             "ballots": {
                 a: {"status": b["status"], "votes": b["votes"],
                     "abstentions": b["abstentions"]}

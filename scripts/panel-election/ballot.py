@@ -33,6 +33,12 @@ Design (full rationale lives in the delivery report; the short version):
   - Tie -> DeepInfra (uncapped reliability; the loop must keep running).
     Zero valid votes for a role -> DeepInfra default. Both recorded.
 
+Expanded Dec 3 ~02:41 MST by Jesse's order ("I want 108 votes
+including yours"): the whole 107-agent fleet votes, plus Playto by
+ballot file. The original 7 ballots (VOTERS) were injected first;
+build_remaining_jobs() builds the other 100 from live runner state,
+and the tally (tally.py) waits for all 108 before finalizing.
+
 Injection follows the dream-bridge pattern (scripts/dream-bridge/
 dream_bridge.py): stop the runner, back up state, insert jobs, atomic
 write, restart, verify. The one difference: FRONT-insertion instead of
@@ -127,6 +133,19 @@ UNCONTESTED = {
 }
 
 CONTESTED_ROLES = list(CANDIDATES.keys())
+
+# Reason recorded for fleet voters beyond the original 7: they are the
+# agents who run the work the dreamer's inventions become.
+FLEET_VOTER_REASON = "member of the 107-agent Teamz fleet"
+
+
+def short_for_agent(agent_id):
+    """Job short id for an agent id: strip the 'agent-' prefix."""
+    short = agent_id[6:] if agent_id.startswith("agent-") else agent_id
+    short = re.sub(r"[^a-z0-9-]", "-", short.lower()).strip("-")
+    if not short:
+        raise ValueError("cannot derive a ballot short id from agent %r" % agent_id)
+    return short
 
 
 def candidate_models(role):
@@ -265,9 +284,39 @@ def build_job(voter_agent_id, voter_short, voter_reason, ts=None):
 
 
 def build_all_jobs(ts=None):
-    """All seven ballot jobs, in voter order (front-insertion order)."""
+    """The original seven ballot jobs, in voter order (front-insertion order)."""
     ts = ts if ts is not None else now_ms()
     return [build_job(a, s, r, ts) for a, s, r in VOTERS]
+
+
+def build_remaining_jobs(state, ts=None):
+    """Ballot jobs for every agent in state that has none yet.
+
+    The original 7 ballots (VOTERS) already exist; this builds the other
+    100 so the whole 107-agent fleet votes (Jesse order Dec 3 ~02:41 MST:
+    108 votes including Playto's). Agents with a ballot job already are
+    skipped; a short-id collision raises instead of silently overwriting.
+    """
+    ts = ts if ts is not None else now_ms()
+    existing_ids = {j["id"] for j in state.get("jobs", [])}
+    existing_shorts = {
+        jid[len("job-elect-panel-"):]
+        for jid in existing_ids
+        if jid.startswith("job-elect-panel-")
+    }
+    jobs = []
+    for agent in state.get("agents", []):
+        agent_id = agent["id"]
+        short = short_for_agent(agent_id)
+        job_id = "job-elect-panel-%s" % short
+        if job_id in existing_ids:
+            continue  # already balloted
+        if short in existing_shorts:
+            raise ValueError(
+                "ballot short id %r collides for agent %r" % (short, agent_id))
+        existing_shorts.add(short)
+        jobs.append(build_job(agent_id, short, FLEET_VOTER_REASON, ts))
+    return jobs
 
 
 # ---------------------------------------------------------------------------
@@ -422,9 +471,26 @@ def _due_count(state):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build/inject panel-election ballots")
     parser.add_argument("--inject", action="store_true", help="inject jobs into live runner state (front-inserted)")
+    parser.add_argument("--inject-remaining", action="store_true",
+                        help="build ballots for agents without one yet and front-inject them")
     parser.add_argument("--dry-run", action="store_true", help="build + validate only")
     parser.add_argument("--state-path", default=STATE_PATH)
     args = parser.parse_args(argv)
+
+    if args.inject_remaining:
+        state = load_state(args.state_path)
+        jobs = build_remaining_jobs(state)
+        agent_ids = {a["id"] for a in state.get("agents", [])}
+        for job in jobs:
+            validate_job(job, agent_ids)
+        print("built %d remaining ballot jobs for election %s" % (len(jobs), ELECTION_ID))
+        for job in jobs:
+            print("  %s -> %s" % (job["id"], job["stages"][0]["agentId"]))
+        if args.dry_run:
+            print(json.dumps(inject_jobs(jobs, dry_run=True), indent=2))
+        else:
+            print(json.dumps(inject_jobs(jobs, state_path=args.state_path, dry_run=False), indent=2))
+        return 0
 
     jobs = build_all_jobs()
     # Validate shape without live agent ids (agent check happens at inject).
