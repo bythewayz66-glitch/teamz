@@ -921,7 +921,7 @@ describe('loop driver — need seeding', () => {
 describe('loop driver — dream run starting', () => {
   it('starts one pending run per tick when the lock is free, and marks it done at 2 iterations', async () => {
     const fetchRunnerStateFn = async () => runnerState([stuckJob()]);
-    const startDreamRunFn = vi.fn(async (dreamId: string) => ({
+    const startDreamRunFn = vi.fn(async (dreamId: string, _iterations: number) => ({
       job_id: 'run-stuck-1',
       dream_id: dreamId,
       status: 'running',

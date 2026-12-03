@@ -199,7 +199,6 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseDeployRecord, type DeployRecord } from './loop-records';
 import {
-  buildNeedDreamSeed,
   buildProblemDreamSeed,
   createFeedbackDream,
   createNeedDream,
@@ -212,7 +211,6 @@ import {
   type DreamRun,
   type Mem20Need,
   type ProblemFailure,
-  type StuckJob,
 } from './loop-feedback';
 
 export const LOOP_STAGES = [

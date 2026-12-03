@@ -64,6 +64,7 @@ function cycle(overrides: Partial<Cycle>): Cycle {
     },
     failure: null,
     problem_dream_id: null,
+    feedback_dream_id: null,
     handled_fingerprints: [],
     completed_at: null,
   };
@@ -76,6 +77,8 @@ function stateWith(cycles: Cycle[]): LoopState {
     cycles: {},
     digests: [],
     pending_enforcements: [],
+    stuck_seeds: {},
+    pending_dream_runs: [],
     last_tick: null,
   };
   for (const c of cycles) state.cycles[c.record_id] = c;
