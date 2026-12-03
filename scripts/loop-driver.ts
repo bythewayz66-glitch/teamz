@@ -1526,6 +1526,34 @@ export function acquireLock(stateDir: string): boolean {
   return true;
 }
 
+export function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Wait for the pid lock, polling until it frees or the timeout elapses.
+ * The daily digest MUST use this, never acquireLock: the digest runs once
+ * a day at 19:00, which is also a driver-tick minute (every 5 minutes),
+ * so an immediate exit on contention would miss the briefing every day.
+ * The driver tick keeps the immediate acquireLock — it runs every 5
+ * minutes, so skipping one contested tick is harmless.
+ */
+export function acquireLockWait(
+  stateDir: string,
+  timeoutMs: number,
+  log: (message: string) => void = () => {},
+): boolean {
+  const startedAt = Date.now();
+  for (;;) {
+    if (acquireLock(stateDir)) return true;
+    if (Date.now() - startedAt >= timeoutMs) {
+      log(`loop-driver: lock still held after ${timeoutMs}ms — giving up`);
+      return false;
+    }
+    sleepSync(2000);
+  }
+}
+
 export function releaseLock(stateDir: string): void {
   try {
     rmSync(join(stateDir, 'driver.lock'), { force: true });

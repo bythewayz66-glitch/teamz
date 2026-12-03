@@ -40,7 +40,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
-  acquireLock,
+  acquireLockWait,
   loadState,
   releaseLock,
   saveState,
@@ -141,7 +141,7 @@ export function formatDigest(dateStr: string, selection: DigestSelection): strin
   }
   lines.push('');
   lines.push(
-    `_Loop state: /opt/mem20/store/loop/state.json · next digest tomorrow ${DIGEST_TIME} ${DIGEST_TIMEZONE}_`,
+    `_Loop state: /opt/mem20/store/loop/state/state.json · next digest tomorrow ${DIGEST_TIME} ${DIGEST_TIMEZONE}_`,
   );
   return lines.join('\n');
 }
@@ -262,8 +262,11 @@ async function main(): Promise<number> {
   }
   const stateDir = argValue(argv, '--state-dir') ?? DEFAULT_STATE_DIR;
   const dateStr = argValue(argv, '--date') ?? denverDate(new Date());
-  if (!acquireLock(stateDir)) {
-    console.log('loop-digest: another loop job is running — exiting');
+  // The digest runs once a day at 19:00 — which is also a driver-tick
+  // minute — so it waits for the lock instead of exiting on contention:
+  // an immediate exit would miss the briefing every day.
+  if (!acquireLockWait(stateDir, 120_000, (message: string) => console.log(message))) {
+    console.log('loop-digest: lock never freed — exiting without posting');
     return 0;
   }
   try {

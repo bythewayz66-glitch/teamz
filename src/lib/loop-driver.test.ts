@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  acquireLockWait,
   DECISION_ROUTING,
   DREAMZ_DECISIONS,
   FAILURE_DETECTION,
@@ -13,6 +14,7 @@ import {
   newCycle,
   parseFailureRecord,
   parseProblemDreamReport,
+  releaseLock,
   saveState,
   subStageToLoopStage,
   tick,
@@ -200,6 +202,25 @@ describe('loop driver — failure taxonomy', () => {
     expect(failureFingerprint('teamz', 'npm test exited 1', '')).not.toBe(
       failureFingerprint('reviewer', 'npm test exited 1', ''),
     );
+  });
+});
+
+describe('loop driver — lock waiting', () => {
+  it('acquires a free lock, steals a stale one, and waits out a live one instead of exiting at once', () => {
+    const dir = join(h.root, 'lock-test');
+    expect(acquireLockWait(dir, 0)).toBe(true);
+    releaseLock(dir);
+    // Stale lock (dead pid) is stolen.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'driver.lock'), '999999\n', 'utf-8');
+    expect(acquireLockWait(dir, 0)).toBe(true);
+    releaseLock(dir);
+    // Live lock (our own pid) is waited out, not taken: it must take ~2s to give up.
+    writeFileSync(join(dir, 'driver.lock'), `${process.pid}\n`, 'utf-8');
+    const started = Date.now();
+    expect(acquireLockWait(dir, 2100)).toBe(false);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
+    rmSync(join(dir, 'driver.lock'), { force: true });
   });
 });
 
