@@ -104,8 +104,50 @@ describe('processDue — Orchestrator mention flow', () => {
     expect(out.channelMessages[0].channelId).toBe('conv-build-room');
     expect(out.cronJobs[0].runs).toHaveLength(1);
     expect(out.cronJobs[0].runs[0].ok).toBe(true);
-    expect(fired.some((f) => f.includes('orchestrator → @QA Tester'))).toBe(true);
+    expect(fired.some((f) => f.includes('Orchestrator → @QA Tester'))).toBe(true);
     expect(fired.some((f) => f.includes('orchestrator gate: @QA Tester — APPROVED by Reviewer'))).toBe(true);
+  });
+
+  it('a supervisor assigns by @mention exactly like the Orchestrator (Jesse, Dec 3 2026 — the supervisor layer was unwired)', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [...gateAgents(), agent('agent-supervisor-build', 'Build Supervisor')],
+      cronJobs: [
+        createCronJob({
+          name: 'Build Supervisor',
+          schedule: '*/15 * * * *',
+          type: 'prompt',
+          target: 'Find work for your agents.',
+          agentId: 'agent-supervisor-build',
+          channelId: 'conv-build-room',
+        }),
+      ],
+    };
+    const calls: Array<{ agentId: string; prompt: string }> = [];
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a, prompt) => {
+        calls.push({ agentId: a.id, prompt });
+        if (a.id === 'agent-supervisor-build') {
+          return '@QA Tester please write the test plan for the next mem20 change and report back.';
+        }
+        if (a.id === 'agent-prompt-engineer') {
+          return 'Assignment from @Build Supervisor: @QA Tester write the test plan for the next mem20 change and report back with the completed output.';
+        }
+        if (a.id === 'agent-reviewer') return 'APPROVE: clear, bounded task with an explicit expected output.';
+        return 'Test plan done.';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    expect(calls.map((c) => c.agentId)).toEqual([
+      'agent-supervisor-build',
+      'agent-prompt-engineer',
+      'agent-reviewer',
+      'agent-qa-tester',
+    ]);
+    expect(calls[3].prompt).toContain('Assignment from @Build Supervisor');
+    expect(out.channelMessages.map((m) => m.kind)).toEqual(['supervisor', 'mention']);
+    expect(fired.some((f) => f.includes('Build Supervisor → @QA Tester'))).toBe(true);
   });
 
   it('assigns at most 2 mentioned agents per Orchestrator run — the rest stay in the room for the next run (Nov 27, 2026 fleet slowdown)', async () => {

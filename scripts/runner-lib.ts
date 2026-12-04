@@ -131,7 +131,7 @@ export interface ChannelMessage {
   channelId: string;
   agentId: string;
   agentName: string;
-  /** 'cron' | 'orchestrator' | 'mention' | 'researcher' | 'resend' | 'gate' | 'triage' */
+  /** 'cron' | 'orchestrator' | 'supervisor' | 'mention' | 'researcher' | 'resend' | 'gate' | 'triage' */
   kind: string;
   text: string;
   ts: number;
@@ -1780,6 +1780,30 @@ export const MAX_CRONS_PER_TICK = 2;
  */
 export const MAX_ORCHESTRATOR_MENTIONS_PER_TICK = 2;
 
+/** Agents whose @mentions in a cron reply assign work (Jesse, Dec 3
+ * 2026 — the assigning agents: the Orchestrator, the five domain
+ * supervisors, and the zcorps-orchestrator for the creative domain).
+ * Before this, the mention fan-out was hardcoded to the Orchestrator
+ * alone, so a supervisor's assignment was never parsed — the
+ * supervisor layer was unwired. The per-tick mention cap applies per
+ * assigning agent (each has its own cron job). */
+export const ASSIGNING_AGENT_IDS: ReadonlySet<string> = new Set([
+  'agent-orchestrator',
+  'agent-supervisor-build',
+  'agent-supervisor-quality',
+  'agent-supervisor-language',
+  'agent-supervisor-growth',
+  'agent-supervisor-platform',
+  'agent-zcorps-orchestrator',
+]);
+
+/** Channel-message kind for an assigning agent's cron reply. */
+export function assigningAgentKind(agentId: string): 'orchestrator' | 'supervisor' | 'cron' {
+  if (agentId === 'agent-orchestrator') return 'orchestrator';
+  if (ASSIGNING_AGENT_IDS.has(agentId)) return 'supervisor';
+  return 'cron';
+}
+
 /** True when an error is a rate-limit failure (402/429 / FREE_LIMIT). */
 export function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -2014,14 +2038,15 @@ export async function processDue(
         channelId: cron.channelId,
         agentId: agent.id,
         agentName: agent.name,
-        kind: cron.agentId === 'agent-orchestrator' ? 'orchestrator' : 'cron',
+        kind: assigningAgentKind(cron.agentId ?? ''),
         text: reply,
       });
       emit(`cron ${cron.name} → ${agent.name}: ${reply.slice(0, 120)}`);
-      // Orchestrator mention flow: the Orchestrator assigns work by
-      // @mentioning agents in its reply. Dispatch each mentioned agent
-      // once, one level only (max 8) — the same bounds as the UI's
-      // mention flow (depth 4, max 8 replies) in runner form.
+      // Assigning-agent mention flow: the Orchestrator and the domain
+      // supervisors assign work by @mentioning agents in their reply.
+      // Dispatch each mentioned agent once, one level only (max 8) —
+      // the same bounds as the UI's mention flow (depth 4, max 8
+      // replies) in runner form.
       //
       // No assignment reaches the room without passing both gates:
       // the Prompt Engineer optimizes the draft, the Reviewer reviews
@@ -2031,26 +2056,26 @@ export async function processDue(
       // gate failure) means the assignment is NOT sent — it is logged
       // and recorded as a 'gate' message, never silently dropped and
       // never sent unreviewed.
-      if (cron.agentId === 'agent-orchestrator') {
+      if (cron.agentId !== undefined && ASSIGNING_AGENT_IDS.has(cron.agentId)) {
         const mentioned = resolveMentionedAgents(reply, state.agents, agent.id);
         // Mention fan-out cap (Nov 27, 2026 fleet slowdown —
         // MAX_ORCHESTRATOR_MENTIONS_PER_TICK): each mention costs up
         // to 3 gated dispatches, so an 8-mention run would hold the
         // tick for hours at the 15-minute dispatch gap. Mentions past
         // the cap are NOT assigned this tick and NOT dropped — the
-        // Orchestrator's reply is already recorded in the room, so
-        // the next Orchestrator run can pick them up.
+        // assigning agent's reply is already recorded in the room, so
+        // the next run can pick them up.
         let mentionsHandled = 0;
         for (const target of mentioned) {
           if (mentionsHandled >= MAX_ORCHESTRATOR_MENTIONS_PER_TICK) {
             emit(
-              `orchestrator: @${target.name} not assigned this tick — mention cap (${MAX_ORCHESTRATOR_MENTIONS_PER_TICK}) reached; the assignment stays in the room for the next Orchestrator run`,
+              `${agent.name}: @${target.name} not assigned this tick — mention cap (${MAX_ORCHESTRATOR_MENTIONS_PER_TICK}) reached; the assignment stays in the room for the next ${agent.name} run`,
             );
             continue;
           }
           mentionsHandled += 1;
           const draft =
-            `Assignment from @Orchestrator in the Build Room (conv-build-room):\n\n${reply}\n\n` +
+            `Assignment from @${agent.name} in the Build Room (conv-build-room):\n\n${reply}\n\n` +
             `Do the part addressed to you (@${target.name}) and reply with the completed output. Keep it to one reply.`;
           const gated = await gateOrchestratorAssignment(draft, target, {
             dispatch,
@@ -2067,9 +2092,9 @@ export async function processDue(
               agentName: agent.name,
               kind: 'gate',
               text:
-                `Orchestrator assignment for @${target.name} did NOT reach the room: ${gated.reason ?? 'gated'}` +
+                `${agent.name} assignment for @${target.name} did NOT reach the room: ${gated.reason ?? 'gated'}` +
                 `${gated.viaTriage ? ' (after a triage round)' : ''}. ` +
-                `The item was not dropped — it returns to the Orchestrator's next triage run.`,
+                `The item was not dropped — it returns to the ${agent.name}'s next triage run.`,
             });
             continue;
           }
@@ -2083,15 +2108,15 @@ export async function processDue(
               kind: 'mention',
               text: targetReply,
             });
-            emit(`orchestrator → @${finalTarget.name}: ${targetReply.slice(0, 120)}`);
+            emit(`${agent.name} → @${finalTarget.name}: ${targetReply.slice(0, 120)}`);
           } catch (err) {
             emit(
-              `orchestrator → @${finalTarget.name}: FAILED ${err instanceof Error ? err.message : String(err)}`,
+              `${agent.name} → @${finalTarget.name}: FAILED ${err instanceof Error ? err.message : String(err)}`,
             );
           }
         }
         if (mentioned.length === 0) {
-          emit('orchestrator: no @mentions in reply — nothing assigned this run');
+          emit(`${agent.name}: no @mentions in reply — nothing assigned this run`);
         }
       }
       // Checkpoint the cron's completed run (record + channel message)
