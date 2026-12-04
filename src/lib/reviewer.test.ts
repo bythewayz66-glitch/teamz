@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   decideApproval,
+  decideApprovalByDecider,
   decideApprovalByReviewer,
   isHighStakes,
   requestApproval,
@@ -67,5 +68,52 @@ describe('decideApprovalByReviewer — the record says who decided', () => {
     const req = requestApproval('job-1', 'Job', 'release', 'needs a decision', 1000);
     const decided = decideApproval(req, 'approved', 2000);
     expect(decided.decidedBy).toBe('reviewer');
+  });
+});
+
+describe('decideApprovalByDecider — mechanical gate and Jesse bypass are recorded as themselves (LLM-to-runtime rewrite, Dec 3 2026)', () => {
+  it('a mechanical-gate denial is recorded with decidedBy mechanical-gate', () => {
+    const req = requestApproval('job-1', 'Job', 'upgrade', 'needs a decision', 1000);
+    const decided = decideApprovalByDecider(req, 'denied', 'no patch file for job-1', 'mechanical-gate', 2000);
+    expect(decided.status).toBe('denied');
+    expect(decided.decidedBy).toBe('mechanical-gate');
+    expect(decided.decidedAt).toBe(2000);
+    expect(decided.reason).toContain('Mechanical gate denied: no patch file for job-1');
+  });
+
+  it('a Jesse-bypass approval is recorded with decidedBy jesse-bypass', () => {
+    const req = requestApproval('job-1', 'Job', 'upgrade', 'needs a decision', 1000, 'jesse');
+    expect(req.initiatedBy).toBe('jesse');
+    const decided = decideApprovalByDecider(
+      req,
+      'approved',
+      'Jesse-initiated — judgment bypassed (mechanical checks passed)',
+      'jesse-bypass',
+      2000,
+    );
+    expect(decided.status).toBe('approved');
+    expect(decided.decidedBy).toBe('jesse-bypass');
+    expect(decided.reason).toContain('Jesse bypass approved:');
+  });
+
+  it('a reviewer decision through the decider keeps the exact old format', () => {
+    const req = requestApproval('job-1', 'Job', 'build', 'needs a decision', 1000);
+    const decided = decideApprovalByDecider(req, 'approved', 'routine code change', 'reviewer', 2000);
+    expect(decided.decidedBy).toBe('reviewer');
+    expect(decided.reason).toContain('Reviewer approved: routine code change');
+    // And the old wrapper agrees with it.
+    const viaWrapper = decideApprovalByReviewer(
+      requestApproval('job-1', 'Job', 'build', 'needs a decision', 1000),
+      'approved',
+      'routine code change',
+      2000,
+    );
+    expect(viaWrapper.reason).toBe(decided.reason);
+  });
+
+  it('a decided request cannot be decided again, whoever the decider is', () => {
+    const req = requestApproval('job-1', 'Job', 'upgrade', 'needs a decision', 1000);
+    const decided = decideApprovalByDecider(req, 'denied', 'no patch file', 'mechanical-gate', 2000);
+    expect(() => decideApprovalByDecider(decided, 'approved', 'again', 'reviewer', 3000)).toThrow();
   });
 });

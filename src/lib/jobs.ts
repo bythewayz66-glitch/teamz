@@ -180,6 +180,15 @@ export interface ProductJob {
    * The in-tab runner never executes commands at all.
    */
   allowedCommands?: string[][];
+  /**
+   * Who initiated this job: 'jesse' for work Jesse himself created
+   * (manual / Jesse-seeded creation path only — never set by an agent's
+   * @mention or a job file), 'fleet' for everything the fleet created.
+   * Absent means 'fleet'. The Jesse bypass (Reviewer judgment skipped)
+   * reads this flag; it ships DISABLED until the authenticated creation
+   * path exists, so an absent flag never bypasses anything by accident.
+   */
+  initiatedBy?: 'jesse' | 'fleet';
 }
 
 /** Exact-match allowlist check: the argv must equal one entry, element for element. */
@@ -212,6 +221,8 @@ export interface CreateJobInput {
   enabled?: boolean;
   workdir?: string;
   allowedCommands?: string[][];
+  /** Who initiated the job — 'jesse' only from the Jesse-authenticated creation path. Absent means 'fleet'. */
+  initiatedBy?: 'jesse' | 'fleet';
 }
 
 /**
@@ -307,6 +318,7 @@ export function createJob(input: CreateJobInput, nowMs: number = Date.now()): Pr
     lastResetAt: null,
     lastCompletedRun: null,
     workdir: input.workdir,
+    ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}),
     allowedCommands: allowlist.length > 0 ? allowlist.map((a) => [...a]) : undefined,
   };
 }
@@ -649,6 +661,7 @@ export function deserializeJob(raw: unknown): ProductJob {
     cyclesCompleted: typeof d.cyclesCompleted === 'number' ? Math.max(0, d.cyclesCompleted) : 0,
     lastResetAt: typeof d.lastResetAt === 'number' ? d.lastResetAt : null,
     lastCompletedRun: isStageRun(d.lastCompletedRun) ? (d.lastCompletedRun as StageRun) : null,
+    ...(d.initiatedBy === 'jesse' || d.initiatedBy === 'fleet' ? { initiatedBy: d.initiatedBy } : {}),
   };
 }
 

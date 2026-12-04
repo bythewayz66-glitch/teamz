@@ -42,6 +42,8 @@ import {
 } from '../../scripts/loop-driver';
 import type { ProblemFailure } from '../../scripts/loop-feedback';
 import type { DeployRecord } from '../../scripts/loop-records';
+import { emptyRunnerState, routeNeeds } from '../../scripts/runner-lib';
+import { createJob } from './jobs';
 
 function record(overrides: Partial<DeployRecord> = {}): DeployRecord {
   return {
@@ -1565,5 +1567,62 @@ describe('loop driver — dreamwork jobs first in line', () => {
     expect(buildDreamworkJobFn).not.toHaveBeenCalled();
     expect(summary.dreamwork_jobs_created).toBe(0);
     expect(summary.errors.some((error) => error.includes('runner-state read failed'))).toBe(true);
+  });
+});
+
+describe('loop driver — need router chain (LLM-to-runtime rewrite, Dec 3 2026)', () => {
+  it('a problem detected by routeNeeds reaches Dreamz as a seeded dream', async () => {
+    // The runtime Orchestrator (routeNeeds) detects the stuck job and
+    // writes the need file to the inbox; the driver (step 3f, unchanged)
+    // seeds its dream, ≤1 per tick, and starts the run only when idle.
+    // This is the preserved third problem-work path (Jesse, Dec 3 ~19:13).
+    const job = createJob({
+      name: 'Stuck tutorial job',
+      channelId: 'conv-build-room',
+      schedule: { kind: 'manual' },
+      stages: [{ stage: 'build', agentId: 'agent-atlas', prompt: 'Build.', expectedOutput: 'Built.' }],
+    });
+    const failed = (id: string, at: number) => ({
+      id,
+      jobId: job.id,
+      stage: 'build' as const,
+      agentId: 'agent-atlas',
+      prompt: 'Build.',
+      status: 'failed' as const,
+      output: 'vitest exited 1: build failed',
+      conversationId: 'conv-build-room',
+      messageId: null,
+      startedAt: at,
+      finishedAt: at + 1000,
+      blockedReason: null,
+      approvalId: null,
+      kind: 'prompt' as const,
+    });
+    const runnerState = {
+      ...emptyRunnerState(),
+      jobs: [{ ...job, runs: [failed('run-1', Date.now() - 3000), failed('run-2', Date.now() - 1000)] }],
+    };
+    const report = routeNeeds(runnerState, h.needsDir, Date.now(), {});
+    expect(report.needsWritten).toHaveLength(1);
+    expect(report.jobsCreated).toHaveLength(0);
+
+    const createNeedDreamFn = vi.fn(async (_need: { need: string }) => ({ dream_id: 'dream-need-chain-1' }));
+    const { summary } = await tick(h.options({ createNeedDreamFn }));
+    expect(summary.need_dreams_seeded).toBe(1);
+    expect(createNeedDreamFn).toHaveBeenCalledTimes(1);
+    expect(createNeedDreamFn.mock.calls[0]?.[0]?.need).toContain('Stuck job');
+    // Consumed to done/, not left in the inbox.
+    expect(existsSync(join(h.needsDir, report.needsWritten[0]))).toBe(false);
+    expect(existsSync(join(h.needsDir, 'done', report.needsWritten[0]))).toBe(true);
+    // Idle, so the run started in the same tick.
+    const state = loadState(h.stateDir);
+    expect(state.pending_dream_runs).toEqual([
+      expect.objectContaining({
+        dream_id: 'dream-need-chain-1',
+        kind: 'need',
+        status: 'running',
+        run_job_id: 'run-abc123',
+      }),
+    ]);
   });
 });

@@ -158,6 +158,12 @@ async function runOneTick(
     // or unreadable registry: the sweep still catches agents with no
     // provider at all.
     providerIds: loadProviderIds(),
+    // Needs inbox for the need router (LLM-to-runtime rewrite, Dec 3
+    // 2026): routeNeeds writes at most one need file per tick here;
+    // the loop driver seeds its dream (step 3f). Patch dir / repo root
+    // stay at the mechanical gate's defaults (PATCH_DIR env or
+    // /var/lib/teamz-runner/patches, /opt/mem20).
+    needsDir: '/opt/mem20/store/loop/needs',
     dispatchPrompt: async (agent, prompt, channelId) => {
       openTick(loaded.state);
       const id = (ctx.dispatchSeq += 1);

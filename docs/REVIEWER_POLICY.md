@@ -30,10 +30,13 @@ something public (`publishesPublic`), or destroy something
 (`destructive`), or it is marked `requiresReview` — see
 `src/lib/governance.ts` (`stageRequiresApproval`, `GateFlags`).
 
-The Reviewer also reviews **Orchestrator assignment prompts** before
-they reach the room (see `docs/ORCHESTRATOR.md`): an Orchestrator
-draft is optimized by the Prompt Engineer, then reviewed by the
-Reviewer, and only an approved prompt is sent to the room.
+The Reviewer also judges **assignment prompts** before they reach
+the room (see `docs/ORCHESTRATOR.md`) — but only the gated /
+high-stakes ones, and only after the mechanical checks pass: a
+supervisor's draft is compiled by the Brief Compiler, checked by
+the Mechanical Review Gate, and a routine assignment never reaches
+the Reviewer at all. A gated assignment that passes the mechanical
+gate gets one judgment call, quota-metered (see below).
 
 High-stakes stages — release / advertise / sell, spending, publishing,
 destructive — are flagged by `isHighStakes` in
@@ -43,9 +46,21 @@ evidence actually supports the request.
 
 An approved stage's actions may **execute** — write permission means an
 approved stage's work actually runs (writes, builds, changes), not just
-reads. The approval is recorded in the runner state with
-`decidedBy: 'reviewer'` and the Reviewer's reason. Every approval
-record's `decidedBy` is `'reviewer'`; there is no other approver.
+reads. The approval is recorded in the runner state with the reason
+and who decided it. Most records say `decidedBy: 'reviewer'` — the
+Reviewer is the judgment decider. Two other deciders exist, both
+recorded as themselves so an audit can tell them apart:
+
+- `decidedBy: 'mechanical-gate'` — a mechanical denial: the patch
+  was missing, malformed, or did not apply cleanly, the tests were
+  never run or failed, or the item asked for high-stakes work in an
+  ungated assignment. The Reviewer is never called for these.
+- `decidedBy: 'jesse-bypass'` — a Jesse-initiated stage approved
+  without a Reviewer judgment call, because the mechanical checks
+  passed and Jesse initiated the work. This ships DISABLED
+  (`JESSE_BYPASS_ENABLED = false` in `scripts/runner-lib.ts`) until
+  a Jesse-authenticated creation path exists to set
+  `initiatedBy: 'jesse'` — nothing bypasses by accident.
 
 ## Standing rules the Reviewer must apply
 
@@ -93,80 +108,110 @@ first, as tool calls, and only then the verdict.
 ## Low-risk fast path
 
 Docs-only and internal-report work gets a lighter check, not a
-different decision-maker: the review prompt carries a
+different decision-maker: the stage review prompt carries a
 `LOW-RISK FAST PATH` marker for a `document` stage, or an `upgrade`
 stage on a docs/report job — never for a high-stakes stage. The
-Reviewer still decides every request; the marker only says the work
-is low-risk so it decides quickly instead of running the full
-gauntlet on it. It never approves anything by itself.
+marker only says the work is low-risk so the Reviewer decides
+quickly instead of running the full gauntlet on it. It never
+approves anything by itself. (Routine *assignments* skip the
+Reviewer entirely — the compiler + mechanical gate pass them with
+no judgment call; the fast-path marker is for gated stage reviews.)
+
+## Judgment quota — 5 per reviewer per hour
+
+The Reviewer is rare and reserved now, so its judgment calls are
+metered: at most 5 per reviewer per rolling hour
+(`JUDGMENT_QUOTA_PER_HOUR`, `countJudgmentCalls` in
+`scripts/runner-lib.ts`). The meter counts actual judgment
+dispatches in `state.judgmentCalls`; mechanical checks are NOT
+metered. At the cap the item waits — the job parks without an
+approval filed and retries the Reviewer on a later tick. It is
+never auto-approved and never routed elsewhere; the tick log says
+`judgment quota exhausted — <n> items waiting`. One reviewer
+exists in code today (`agent-reviewer`); the meter is keyed by
+reviewer id, so additional reviewers slot in without a rewrite.
 
 ## How a review runs (runner side, `scripts/runner-lib.ts`)
 
 1. A product-job stage is blocked on `startStage` with `needsApproval`.
 2. If a pending approval already exists for that job + stage, the job
    stays parked — the Reviewer is not asked twice.
-3. Otherwise the runner dispatches the stage details to the Reviewer
-   agent with one instruction: you are the SOLE decision-maker for this
-   stage — there is no other approver, no human approval, no escalation,
-   no one else to route it to; reply with exactly one line,
-   `APPROVE: <reason>` or `DENY: <reason> — FIX BY: @<agent-id>`. On a
-   denial the Reviewer MUST name the agent who has to fix it — the
-   agent whose skills match the fix, never the agent who did the failed
-   work. A denial with no fix assignment leaves the work stuck: just
-   denying does no good, the work has to be reworked. The request
-   carries the completed stage outputs (`reviewContext` in
+3. Otherwise the **mechanical gate runs first** (`mechanicalReview`):
+   for the push (`upgrade`) stage it checks the staged patch exists
+   in `PATCH_DIR`, is well-formed, and applies cleanly
+   (`oldText` exactly once, ≤ 50 lines, no blocked path); a code
+   patch needs test evidence from a `run-patch-tests.py` run, and a
+   docs-only patch needs none. A mechanical denial is recorded with
+   `decidedBy: 'mechanical-gate'` and routed to the denial router —
+   the Reviewer is never called for it. A mechanical pass on a
+   Jesse-initiated job bypasses the Reviewer (disabled until
+   authenticated — see above) and the stage starts.
+4. On a mechanical pass the runner dispatches the stage details to
+   the Reviewer agent — one judgment call, quota-metered — with one
+   instruction: you are the SOLE decision-maker for this stage —
+   there is no other approver, no human approval, no escalation, no
+   one else to route it to; reply with exactly one line,
+   `APPROVE: <reason>` or `DENY: <reason> — FIX BY: @<agent-id>`.
+   The prompt notes the mechanical checks already passed, so the
+   Reviewer judges only whether the stage is GOOD. On a denial the
+   Reviewer MUST name the agent who has to fix it — the agent whose
+   skills match the fix, never the agent who did the failed work. A
+   denial with no fix assignment leaves the work stuck: just denying
+   does no good, the work has to be reworked. The request carries
+   the completed stage outputs (`reviewContext` in
    `scripts/runner-lib.ts`), so the Reviewer judges the actual work —
    e.g. the staged patch summary from the implement stage — not just
    the stage description. High-stakes requests are marked
    `HIGH-STAKES` in the prompt. The prompt also carries the standing
    rules above.
-4. **Approve** → an approval record is written (`status: 'approved'`,
+5. **Approve** → an approval record is written (`status: 'approved'`,
    `decidedBy: 'reviewer'`, reason attached) and the stage starts
    immediately in the same tick.
-5. **Deny** → a denied approval record is written (`decidedBy:
+6. **Deny** → a denied approval record is written (`decidedBy:
    'reviewer'`) and the job parks in `awaiting_approval`. The denied
-   item is NOT silently dropped: the runner dispatches the **Triage
-   Agent** with the denied item and the Reviewer's reason, and the
-   triage reply is recorded in the Build Room as a `kind: 'triage'`
-   channel message. The triage prompt requires the Triage Agent to
-   list the specific denial issues (numbered), name a DIFFERENT agent
-   than the one that did the failed work, and verify any factual
-   claim in the corrected assignment against the live repo. Then the
-   rework is routed **inline, in the same tick** — through one gate
-   round (Prompt Engineer → Reviewer) and, on approval, dispatched
-   to the reassigned agent in the channel. The agent the Reviewer
-   named in its verdict (`FIX BY: @<agent-id>`) is the one the rework
-   goes to — the Reviewer's call wins over triage's pick, and if
-   triage's reply cannot be parsed the fallback assignment still
-   routes to the Reviewer-named fixer instead of dropping the item.
-   This does NOT wait for the Orchestrator's triage cron: on Nov 27,
-   2026 that cron failed ~16 times on Gemini 429s and denied jobs
-   piled up unassigned. A second denial means the rework is NOT sent
-   — it is recorded as a `kind: 'gate'` message. The job stays parked
-   either way — a denied stage never re-runs on its own, and triage
-   never un-parks it. If there is no Triage Agent configured, the
-   denial is logged and the job parks; nothing is sent anywhere.
-6. **Parked-job triage recovery** — a job parked behind a denied
-   approval gets its triage re-run by the runner itself (at most 2
-   recoveries per tick, at most once per job per 6h), because the
-   original triage reply may have scrolled out of the room. The
-   recovery dispatches Triage again and routes the rework through
-   the same inline gates. Triage and gate messages are PINNED in
+   item is NOT silently dropped: the **denial router** (`routeDenial`,
+   Runtime 3) picks the fixer deterministically — the Reviewer's
+   named fixer (`FIX BY: @<agent-id>`) wins, never the agent who did
+   the failed work, never an invented id; else the best skill match
+   + prior-stage ownership; else the supervisor queue (never
+   dropped). The corrected brief is built from a template (numbered
+   denial issues, original brief, expected output, rules), so an
+   "unreadable reply" cannot happen — and if the router cannot build
+   one but the Reviewer named a fixer, the fallback assignment still
+   routes to that fixer instead of dropping the item. Then the rework
+   is routed **inline, in the same tick** — through one gate round
+   (compiler → mechanical gate → judgment only when gated) and, on
+   approval, dispatched to the reassigned agent in the channel. A
+   second denial means the rework is NOT sent — it is recorded as a
+   `kind: 'gate'` message — and after 2 denials of the same stage
+   the job stays parked and waits for a new need/dream cycle. The
+   job stays parked either way — a denied stage never re-runs on its
+   own, and rework never un-parks it. This does NOT wait for any
+   cron: on Nov 27, 2026 the Orchestrator's triage cron failed ~16
+   times on Gemini 429s and denied jobs piled up unassigned.
+7. **Parked-job denial recovery** — a job parked behind a denied
+   approval gets its rework re-routed by the runner itself (at most 1
+   recovery per tick, at most once per job per 6h, skipped after 2
+   denials of the same stage), because the original denial may have
+   scrolled out of the room. The recovery routes through the denial
+   router and the same inline gates. Gate messages are PINNED in
    the channel record (newest 50 always kept) so cron chatter can
    never bury them again — on Nov 27 the 200-message cap buried
    every triage item and `room_read` showed the Orchestrator nothing
    to assign.
-6. **Reviewer unreachable, or reply unreadable** (no `APPROVE:` /
+8. **Reviewer unreachable, or reply unreadable** (no `APPROVE:` /
    `DENY:` line) → the job parks in `awaiting_approval` and NO
    approval request is filed. A later tick resumes the job (a parked
    job with no pending or denied approval for its current stage is
    resumed by `processDue`) and asks the Reviewer again. It never
    silently approves, and it never falls back to anyone else — there
-   is nobody else to fall back to.
-7. **No Reviewer agent configured** → the job parks and the runner
+   is nobody else to fall back to. The same applies when the
+   judgment quota is exhausted or the mechanical gate cannot read
+   its inputs: park without filing, retry on a later tick.
+9. **No Reviewer agent configured** → the job parks and the runner
    logs `NO REVIEWER CONFIGURED` as a config error. No approval
    request is filed. Once a Reviewer is configured, a later tick
-   retries it the same way as (6).
+   retries it the same way as (8).
 
 ## What the Reviewer itself must do
 
@@ -226,14 +271,19 @@ destructive, or release-shaped.
 ## Tests
 
 `src/lib/reviewer.test.ts` (high-stakes flag, review marker, decision
-records) and `src/lib/runner-flows.test.ts` (approve / deny /
-high-stakes-to-Reviewer / unreachable / unreadable / no-Reviewer /
-retry / denial-to-triage / Playto suggestions, all through the real
-`processDue`, plus the Nov 27 direct fixes: inline deny→rework in
-the same tick, same-agent fallback to the Orchestrator, second
-denial never reaching the room, parked-job triage recovery with its
-6h cooldown, the stranded-agent sweep, pinned triage/gate messages,
-and the low-risk fast path).
+records — including `decideApprovalByDecider` for the mechanical
+gate and the Jesse bypass) and `src/lib/runner-flows.test.ts`
+(approve / deny / high-stakes-to-Reviewer / unreachable / unreadable
+/ no-Reviewer / retry / denial-to-denial-router / Playto suggestions,
+all through the real `processDue`, plus the Nov 27 direct fixes:
+inline deny→rework in the same tick, same-agent refusal, second
+denial never reaching the room, parked-job denial recovery with its
+6h cooldown, the stranded-agent sweep, pinned gate messages, and
+the low-risk fast path) and `src/lib/runtime-rewrite.test.ts` (the
+mechanical gate, the judgment quota meter, the disabled Jesse
+bypass, and the upgrade stage end to end: no patch → mechanical
+deny with no Reviewer call; valid patch + passing tests → Reviewer
+judgment → approval → push command).
 
 ## Stranded-agent sweep (rescue's blind spot)
 

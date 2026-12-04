@@ -2,29 +2,38 @@ import { describe, expect, it } from 'vitest';
 import {
   assessDispatchSlots,
   assignmentReviewPrompt,
+  BRIEF_STANDING_RULES,
+  buildDenialBrief,
+  compileBrief,
   emptyRunnerState,
   findStrandedAgents,
   getActiveDispatchSlots,
   isLowRiskReview,
-  optimizerPrompt,
   processDue,
   recordChannelMessage,
   resetDispatchThrottle,
   RESCUE_BACKOFF_BASE_MS,
   stageReviewPrompt,
-  triagePrompt,
   type RateLimitEvent,
   type RunnerAgent,
   type RunnerState,
 } from '../../scripts/runner-lib';
+import type { AgentSkill } from '../types';
 import { decideApprovalByReviewer, requestApproval } from './governance';
 import { createCronJob } from './scheduler';
 import { createJob, currentStage } from './jobs';
 
 const T0 = new Date(2026, 10, 26, 10, 0, 0); // minute 0: hourly + */15 both match
 
-function agent(id: string, name: string): RunnerAgent {
-  return { id, name, endpointUrl: 'http://127.0.0.1:8897/chat', model: 'openai-fast', provider: 'pollinations' };
+function agent(id: string, name: string, skills?: AgentSkill[]): RunnerAgent {
+  return {
+    id,
+    name,
+    endpointUrl: 'http://127.0.0.1:8897/chat',
+    model: 'openai-fast',
+    provider: 'pollinations',
+    ...(skills ? { skills } : {}),
+  };
 }
 
 function silentLog(): (message: string) => void {
@@ -42,86 +51,37 @@ function commandStub() {
   });
 }
 
-describe('processDue — Orchestrator mention flow', () => {
+describe('processDue — supervisor mention flow (LLM-to-runtime rewrite, Dec 3 2026)', () => {
+  // The Orchestrator's 15-min cron is retired: it no longer dispatches,
+  // so it has no reply to fan out. The five supervisors + the
+  // zcorps-orchestrator are the assigning agents now, and routine
+  // assignments pass the brief compiler + mechanical gate with NO
+  // Prompt Engineer and NO Reviewer dispatch.
   function gateAgents() {
     return [
-      agent('agent-orchestrator', 'Orchestrator'),
+      agent('agent-supervisor-build', 'Build Supervisor'),
       agent('agent-qa-tester', 'QA Tester'),
       agent('agent-code-reviewer', 'Code Reviewer'),
-      agent('agent-prompt-engineer', 'Prompt Engineer'),
       agent('agent-reviewer', 'Reviewer'),
-      agent('agent-triage', 'Triage Agent'),
     ];
   }
 
-  it('dispatches each @mentioned agent once, after the optimizer and the Reviewer approve it', async () => {
+  function supervisorCron() {
+    return createCronJob({
+      name: 'Build Supervisor',
+      schedule: '*/15 * * * *',
+      type: 'prompt',
+      target: 'Find work for your agents.',
+      agentId: 'agent-supervisor-build',
+      channelId: 'conv-build-room',
+    });
+  }
+
+  it('dispatches each @mentioned agent once, with no optimizer and no Reviewer call for a routine assignment', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: gateAgents(),
-      cronJobs: [
-        createCronJob({
-          name: 'Orchestrator triage',
-          schedule: '*/15 * * * *',
-          type: 'prompt',
-          target: 'Triage the Build Room.',
-          agentId: 'agent-orchestrator',
-          channelId: 'conv-build-room',
-        }),
-      ],
-    };
-    const calls: Array<{ agentId: string; prompt: string }> = [];
-    const { state: out, fired } = await processDue(state, T0, {
-      dispatchPrompt: async (a, prompt) => {
-        calls.push({ agentId: a.id, prompt });
-        if (a.id === 'agent-orchestrator') {
-          return '@QA Tester please write the test plan for the next mem20 change and report back.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: @QA Tester write the test plan for the next mem20 change and report back with the completed output.';
-        }
-        if (a.id === 'agent-reviewer') return 'APPROVE: clear, bounded task with an explicit expected output.';
-        return 'Test plan done.';
-      },
-      executeCommand: commandStub(),
-      log: silentLog(),
-    });
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-orchestrator',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-qa-tester',
-    ]);
-    // The room receives the OPTIMIZED prompt, not the raw draft.
-    expect(calls[3].prompt).toContain('Assignment from @Orchestrator');
-    expect(calls[3].prompt).toContain('@QA Tester');
-    expect(calls[3].prompt).toContain('report back with the completed output');
-    // The Reviewer saw the optimized prompt and the core drive.
-    expect(calls[2].prompt).toContain('CORE DRIVE');
-    expect(calls[2].prompt).toContain("mem20's success and livelihood");
-    expect(calls[2].prompt).toContain('best product of its kind');
-    expect(calls[2].prompt).toContain('actively making money');
-    expect(out.channelMessages.map((m) => m.kind)).toEqual(['orchestrator', 'mention']);
-    expect(out.channelMessages[0].channelId).toBe('conv-build-room');
-    expect(out.cronJobs[0].runs).toHaveLength(1);
-    expect(out.cronJobs[0].runs[0].ok).toBe(true);
-    expect(fired.some((f) => f.includes('Orchestrator → @QA Tester'))).toBe(true);
-    expect(fired.some((f) => f.includes('orchestrator gate: @QA Tester — APPROVED by Reviewer'))).toBe(true);
-  });
-
-  it('a supervisor assigns by @mention exactly like the Orchestrator (Jesse, Dec 3 2026 — the supervisor layer was unwired)', async () => {
-    const state: RunnerState = {
-      ...emptyRunnerState(),
-      agents: [...gateAgents(), agent('agent-supervisor-build', 'Build Supervisor')],
-      cronJobs: [
-        createCronJob({
-          name: 'Build Supervisor',
-          schedule: '*/15 * * * *',
-          type: 'prompt',
-          target: 'Find work for your agents.',
-          agentId: 'agent-supervisor-build',
-          channelId: 'conv-build-room',
-        }),
-      ],
+      cronJobs: [supervisorCron()],
     };
     const calls: Array<{ agentId: string; prompt: string }> = [];
     const { state: out, fired } = await processDue(state, T0, {
@@ -130,183 +90,29 @@ describe('processDue — Orchestrator mention flow', () => {
         if (a.id === 'agent-supervisor-build') {
           return '@QA Tester please write the test plan for the next mem20 change and report back.';
         }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Build Supervisor: @QA Tester write the test plan for the next mem20 change and report back with the completed output.';
-        }
-        if (a.id === 'agent-reviewer') return 'APPROVE: clear, bounded task with an explicit expected output.';
         return 'Test plan done.';
       },
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-supervisor-build',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-qa-tester',
-    ]);
-    expect(calls[3].prompt).toContain('Assignment from @Build Supervisor');
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-supervisor-build', 'agent-qa-tester']);
+    // The room receives the COMPILED brief, not the raw draft: the
+    // supervisor's reply plus the five standing rules, verbatim.
+    expect(calls[1].prompt).toContain('Assignment from @Build Supervisor');
+    expect(calls[1].prompt).toContain('@QA Tester');
+    expect(calls[1].prompt).toContain('reply with the completed output');
+    expect(calls[1].prompt).toContain('Expected output:');
+    expect(calls[1].prompt).toContain('STAGE ALWAYS');
+    expect(calls[1].prompt).toContain('25 tool iterations');
     expect(out.channelMessages.map((m) => m.kind)).toEqual(['supervisor', 'mention']);
+    expect(out.channelMessages[0].channelId).toBe('conv-build-room');
+    expect(out.cronJobs[0].runs).toHaveLength(1);
+    expect(out.cronJobs[0].runs[0].ok).toBe(true);
     expect(fired.some((f) => f.includes('Build Supervisor → @QA Tester'))).toBe(true);
+    expect(fired.some((f) => f.includes('orchestrator gate: @QA Tester — APPROVED — ready for the room'))).toBe(true);
   });
 
-  it('assigns at most 2 mentioned agents per Orchestrator run — the rest stay in the room for the next run (Nov 27, 2026 fleet slowdown)', async () => {
-    const state: RunnerState = {
-      ...emptyRunnerState(),
-      agents: [...gateAgents(), agent('agent-scout', 'Scout')],
-      cronJobs: [
-        createCronJob({
-          name: 'Orchestrator triage',
-          schedule: '*/15 * * * *',
-          type: 'prompt',
-          target: 'Triage the Build Room.',
-          agentId: 'agent-orchestrator',
-          channelId: 'conv-build-room',
-        }),
-      ],
-    };
-    const calls: Array<{ agentId: string }> = [];
-    const { state: out, fired } = await processDue(state, T0, {
-      dispatchPrompt: async (a) => {
-        calls.push({ agentId: a.id });
-        if (a.id === 'agent-orchestrator') {
-          return '@QA Tester write the test plan. @Code Reviewer write the review checklist. @Scout scout the next change.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: do the addressed part and report back.';
-        }
-        if (a.id === 'agent-reviewer') return 'APPROVE: clear, bounded task.';
-        return 'Done.';
-      },
-      executeCommand: commandStub(),
-      log: silentLog(),
-    });
-    // Two mentions assigned (each: optimizer + Reviewer + target);
-    // the third is deferred, not dropped — the Orchestrator's reply
-    // is recorded in the room, so the next run can pick it up.
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-orchestrator',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-qa-tester',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-code-reviewer',
-    ]);
-    expect(fired.some((f) => f.includes('@Scout not assigned this tick'))).toBe(true);
-    expect(out.channelMessages.filter((m) => m.kind === 'mention')).toHaveLength(2);
-  });
-
-  it('a Reviewer denial sends the item to triage, and the fixed item re-passes the gates before reaching the room', async () => {
-    const state: RunnerState = {
-      ...emptyRunnerState(),
-      agents: gateAgents(),
-      cronJobs: [
-        createCronJob({
-          name: 'Orchestrator triage',
-          schedule: '*/15 * * * *',
-          type: 'prompt',
-          target: 'Triage the Build Room.',
-          agentId: 'agent-orchestrator',
-          channelId: 'conv-build-room',
-        }),
-      ],
-    };
-    const calls: Array<{ agentId: string; prompt: string }> = [];
-    let reviewerCalls = 0;
-    let optimizerCalls = 0;
-    const { state: out, fired } = await processDue(state, T0, {
-      dispatchPrompt: async (a, prompt) => {
-        calls.push({ agentId: a.id, prompt });
-        if (a.id === 'agent-orchestrator') {
-          return '@QA Tester please write the test plan, no details yet.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          optimizerCalls += 1;
-          return optimizerCalls === 1
-            ? 'Assignment from @Orchestrator: @QA Tester write the test plan.'
-            : 'Assignment from @Orchestrator: @Code Reviewer write the test plan for the next mem20 change, with exact steps and the expected result for each test.';
-        }
-        if (a.id === 'agent-reviewer') {
-          reviewerCalls += 1;
-          return reviewerCalls === 1
-            ? 'DENY: too vague — no expected output, no scope.'
-            : 'APPROVE: clear, bounded task with an explicit expected output.';
-        }
-        if (a.id === 'agent-triage') {
-          return 'REASSIGN: @agent-code-reviewer\n@Code Reviewer write the test plan for the next mem20 change, with exact steps and the expected result for each test.';
-        }
-        return 'Test plan done.';
-      },
-      executeCommand: commandStub(),
-      log: silentLog(),
-    });
-    // Orchestrator → optimizer → Reviewer (deny) → triage → optimizer → Reviewer (approve) → reassignee.
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-orchestrator',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-code-reviewer',
-    ]);
-    // The triage dispatch carried the Reviewer's notes.
-    expect(calls[3].prompt).toContain('too vague');
-    expect(calls[3].prompt).toContain('the Reviewer DENIED this work');
-    // The room received the corrected prompt, via the reassignee — never the denied draft, never the original target.
-    expect(calls[6].prompt).toContain('exact steps and the expected result');
-    expect(out.channelMessages.map((m) => m.kind)).toEqual(['orchestrator', 'mention']);
-    expect(out.channelMessages[1].agentId).toBe('agent-code-reviewer');
-    expect(fired.some((f) => f.includes('DENIED by Reviewer'))).toBe(true);
-    expect(fired.some((f) => f.includes('triage replied'))).toBe(true);
-    expect(fired.some((f) => f.includes('APPROVED after triage'))).toBe(true);
-  });
-
-  it('a second Reviewer denial after triage never reaches the room', async () => {
-    const state: RunnerState = {
-      ...emptyRunnerState(),
-      agents: gateAgents(),
-      cronJobs: [
-        createCronJob({
-          name: 'Orchestrator triage',
-          schedule: '*/15 * * * *',
-          type: 'prompt',
-          target: 'Triage the Build Room.',
-          agentId: 'agent-orchestrator',
-          channelId: 'conv-build-room',
-        }),
-      ],
-    };
-    const calls: string[] = [];
-    const { state: out, fired } = await processDue(state, T0, {
-      dispatchPrompt: async (a) => {
-        calls.push(a.id);
-        if (a.id === 'agent-orchestrator') return '@QA Tester do the vague thing.';
-        if (a.id === 'agent-prompt-engineer') return 'Assignment: @QA Tester do the vague thing.';
-        if (a.id === 'agent-reviewer') return 'DENY: still vague, still no scope.';
-        if (a.id === 'agent-triage') return 'REASSIGN: @agent-qa-tester\n@QA Tester do the vague thing, more clearly.';
-        return 'should never run';
-      },
-      executeCommand: commandStub(),
-      log: silentLog(),
-    });
-    expect(calls).toEqual([
-      'agent-orchestrator',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-    ]);
-    // No mention dispatch, no room message for the target — only the
-    // Orchestrator reply and the gate record of the denial.
-    expect(out.channelMessages.map((m) => m.kind)).toEqual(['orchestrator', 'gate']);
-    expect(fired.some((f) => f.includes('DENIED again after triage'))).toBe(true);
-    expect(fired.some((f) => f.includes('assignment NOT sent'))).toBe(true);
-  });
-
-  it('no gate agents configured means no assignment reaches the room', async () => {
+  it('the Orchestrator cron no longer dispatches — it is retired, log-only, and records a gate message', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [agent('agent-orchestrator', 'Orchestrator'), agent('agent-qa-tester', 'QA Tester')],
@@ -330,25 +136,101 @@ describe('processDue — Orchestrator mention flow', () => {
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    expect(calls).toEqual(['agent-orchestrator']);
-    expect(out.channelMessages.map((m) => m.kind)).toEqual(['orchestrator', 'gate']);
-    expect(fired.some((f) => f.includes('NO PROMPT ENGINEER CONFIGURED'))).toBe(true);
+    expect(calls).toEqual([]);
+    expect(out.cronJobs[0].runs).toHaveLength(1);
+    expect(out.cronJobs[0].runs[0].ok).toBe(true);
+    expect(out.cronJobs[0].runs[0].detail).toContain('retired');
+    expect(fired.some((f) => f.includes('retired — needs routed by the need router'))).toBe(true);
+    const gates = out.channelMessages.filter((m) => m.kind === 'gate');
+    expect(gates).toHaveLength(1);
+    expect(gates[0].agentId).toBe('agent-orchestrator');
+    expect(gates[0].text).toContain('retired');
   });
 
-  it('records the Orchestrator reply in the room even when it mentions nobody', async () => {
+  it('assigns at most 2 mentioned agents per supervisor run — the rest stay in the room for the next run (Nov 27, 2026 fleet slowdown)', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
-      agents: [agent('agent-orchestrator', 'Orchestrator')],
-      cronJobs: [
-        createCronJob({
-          name: 'Orchestrator triage',
-          schedule: '*/15 * * * *',
-          type: 'prompt',
-          target: 'Triage the Build Room.',
-          agentId: 'agent-orchestrator',
-          channelId: 'conv-build-room',
-        }),
-      ],
+      agents: [...gateAgents(), agent('agent-scout', 'Scout')],
+      cronJobs: [supervisorCron()],
+    };
+    const calls: Array<{ agentId: string }> = [];
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a) => {
+        calls.push({ agentId: a.id });
+        if (a.id === 'agent-supervisor-build') {
+          return '@QA Tester write the test plan. @Code Reviewer write the review checklist. @Scout scout the next change.';
+        }
+        return 'Done.';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    // Two mentions assigned (each: one dispatch); the third is
+    // deferred, not dropped — the supervisor's reply is recorded in
+    // the room, so the next run can pick it up.
+    expect(calls.map((c) => c.agentId)).toEqual([
+      'agent-supervisor-build',
+      'agent-qa-tester',
+      'agent-code-reviewer',
+    ]);
+    expect(fired.some((f) => f.includes('@Scout not assigned this tick'))).toBe(true);
+    expect(out.channelMessages.filter((m) => m.kind === 'mention')).toHaveLength(2);
+  });
+
+  it('a carve-out assignment is refused by the brief compiler and never reaches the room', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: gateAgents(),
+      cronJobs: [supervisorCron()],
+    };
+    const calls: Array<{ agentId: string }> = [];
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a) => {
+        calls.push({ agentId: a.id });
+        if (a.id === 'agent-supervisor-build') {
+          return '@QA Tester please publish the release notes and announce it.';
+        }
+        return 'should never run';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-supervisor-build']);
+    expect(out.channelMessages.map((m) => m.kind)).toEqual(['supervisor', 'gate']);
+    expect(out.channelMessages[1].text).toContain('high-stakes');
+    expect(fired.some((f) => f.includes('brief refused'))).toBe(true);
+    expect(fired.some((f) => f.includes('assignment NOT sent'))).toBe(true);
+  });
+
+  it('no gate agents configured still lets a routine assignment reach the room — the gates need no LLM', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-supervisor-build', 'Build Supervisor'), agent('agent-qa-tester', 'QA Tester')],
+      cronJobs: [supervisorCron()],
+    };
+    const calls: string[] = [];
+    const { state: out } = await processDue(state, T0, {
+      dispatchPrompt: async (a) => {
+        calls.push(a.id);
+        if (a.id === 'agent-supervisor-build') {
+          return '@QA Tester please write the test plan for the next mem20 change and report back.';
+        }
+        return 'Test plan done.';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    // No Prompt Engineer, no Reviewer, no Triage configured — a routine
+    // assignment still reaches the room through the compiler + gate.
+    expect(calls).toEqual(['agent-supervisor-build', 'agent-qa-tester']);
+    expect(out.channelMessages.map((m) => m.kind)).toEqual(['supervisor', 'mention']);
+  });
+
+  it('records the supervisor reply in the room even when it mentions nobody', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-supervisor-build', 'Build Supervisor')],
+      cronJobs: [supervisorCron()],
     };
     const { state: out, fired } = await processDue(state, T0, {
       dispatchPrompt: async () => 'Nothing to assign this run.',
@@ -356,7 +238,7 @@ describe('processDue — Orchestrator mention flow', () => {
       log: silentLog(),
     });
     expect(out.channelMessages).toHaveLength(1);
-    expect(out.channelMessages[0].kind).toBe('orchestrator');
+    expect(out.channelMessages[0].kind).toBe('supervisor');
     expect(fired.some((f) => f.includes('no @mentions'))).toBe(true);
   });
 });
@@ -446,13 +328,13 @@ describe('processDue — Reviewer approval flow', () => {
     expect(out.jobs[0].currentStageIndex).toBe(0);
   });
 
-  it('a Reviewer denial sends the work to the Triage Agent — recorded, never silently dropped, job stays parked', async () => {
+  it('a Reviewer denial is routed by the denial router to a matching agent — recorded, never silently dropped, job stays parked', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [
         agent('agent-atlas', 'Atlas'),
         agent('agent-reviewer', 'Reviewer'),
-        agent('agent-triage', 'Triage Agent'),
+        agent('agent-scout', 'Scout', [{ key: 'build', label: 'Build', level: 5 }]),
       ],
       jobs: [reviewableJob()],
     };
@@ -461,62 +343,55 @@ describe('processDue — Reviewer approval flow', () => {
       dispatchPrompt: async (a, prompt) => {
         calls.push({ agentId: a.id, prompt });
         if (a.id === 'agent-reviewer') return 'DENY: the build step touches a blocked path.';
-        if (a.id === 'agent-triage') {
-          return 'REASSIGN: @agent-atlas\n@Atlas redo the build step without the blocked path, then report the exact files changed.';
-        }
-        return 'should never run';
+        return 'Build fixed without the blocked path.';
       },
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    // Reviewer decides, then Triage gets the denied item with the notes.
-    expect(calls.map((c) => c.agentId)).toEqual(['agent-reviewer', 'agent-triage']);
+    // Reviewer decides; the denial router matches the fix by skill
+    // (no Triage dispatch, no Prompt Engineer, no second Reviewer call
+    // for a routine rework) and the rework reaches the room.
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-reviewer', 'agent-scout']);
     expect(calls[1].prompt).toContain('the build step touches a blocked path');
-    expect(calls[1].prompt).toContain('the Reviewer DENIED this work');
-    // The denial stands and the job stays parked — triage proposes, it does not un-park.
+    expect(calls[1].prompt).toContain('1. the build step touches a blocked path.');
+    expect(calls[1].prompt).toContain('Original brief:');
+    expect(calls[1].prompt).toContain('Expected output: Built.');
+    // The denial stands and the job stays parked — rework proposes, it does not un-park.
     expect(out.approvals).toHaveLength(1);
     expect(out.approvals[0].status).toBe('denied');
     expect(out.jobs[0].status).toBe('awaiting_approval');
     expect(out.jobs[0].currentStageIndex).toBe(0);
-    // The triage reply is recorded in the room for the Orchestrator to pick up.
-    const triageMsgs = out.channelMessages.filter((m) => m.kind === 'triage');
-    expect(triageMsgs).toHaveLength(1);
-    expect(triageMsgs[0].text).toContain('redo the build step without the blocked path');
-    expect(fired.some((f) => f.includes('triage replied'))).toBe(true);
+    // The rework reply is recorded in the room as a mention.
+    const mentions = out.channelMessages.filter((m) => m.kind === 'mention');
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0].agentId).toBe('agent-scout');
+    expect(fired.some((f) => f.includes('rework dispatched to @Scout'))).toBe(true);
+    // Plumbing fix (Dec 1, 2026): the rework reply is recorded on the
+    // job as an ok run, so the next stage review sees it.
+    expect(out.jobs[0].runs).toHaveLength(1);
+    expect(out.jobs[0].runs[0].status).toBe('ok');
+    expect(out.jobs[0].runs[0].agentId).toBe('agent-scout');
   });
 
-  it('a Reviewer denial that names its fixer routes the rework to that agent, not triage’s pick (Jesse, Dec 3 2026)', async () => {
+  it('a Reviewer denial that names its fixer routes the rework to that agent, not the matcher\'s pick (Jesse, Dec 3 2026)', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [
         agent('agent-atlas', 'Atlas'),
         agent('agent-reviewer', 'Reviewer'),
-        agent('agent-triage', 'Triage Agent'),
         agent('agent-minimal-change-engineer', 'Minimal Change Engineer'),
-        agent('agent-prompt-engineer', 'Prompt Engineer'),
+        // Scout matches the denial by skill — but the Reviewer's
+        // named fixer wins over the matcher.
+        agent('agent-scout', 'Scout', [{ key: 'build', label: 'Build', level: 5 }]),
       ],
       jobs: [reviewableJob()],
     };
     const calls: Array<{ agentId: string; prompt: string }> = [];
-    let reviewerCalls = 0;
     const { state: out, fired } = await processDue(state, T0, {
       dispatchPrompt: async (a, prompt) => {
         calls.push({ agentId: a.id, prompt });
         if (a.id === 'agent-reviewer') {
-          reviewerCalls += 1;
-          if (reviewerCalls === 1) {
-            return 'DENY: the build step touches a blocked path. — FIX BY: @agent-minimal-change-engineer';
-          }
-          return 'APPROVE: clear, bounded fix.';
-        }
-        if (a.id === 'agent-triage') {
-          // Triage names the SAME agent that failed the work — the old
-          // code would fall back to the (absent) Orchestrator and drop
-          // the rework. The Reviewer-named fixer wins instead.
-          return 'REASSIGN: @agent-atlas\n@Atlas redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return '@Minimal Change Engineer redo the build step without the blocked path.';
+          return 'DENY: the build step touches a blocked path. — FIX BY: @agent-minimal-change-engineer';
         }
         if (a.id === 'agent-minimal-change-engineer') return 'Reworked build done, patch staged.';
         return 'should never run';
@@ -526,13 +401,8 @@ describe('processDue — Reviewer approval flow', () => {
     });
     expect(calls.map((c) => c.agentId)).toEqual([
       'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
       'agent-minimal-change-engineer',
     ]);
-    // Triage was told the Reviewer already named the fixer.
-    expect(calls[1].prompt).toContain('The Reviewer has already named @agent-minimal-change-engineer');
     expect(fired.some((f) => f.includes('Reviewer named @Minimal Change Engineer to fix this'))).toBe(true);
     // The rework was dispatched to the Reviewer-named fixer and recorded
     // on the job as its run; the job itself stays parked.
@@ -542,53 +412,37 @@ describe('processDue — Reviewer approval flow', () => {
     expect(out.jobs[0].status).toBe('awaiting_approval');
   });
 
-  it('an unreadable triage reply still routes the rework to the Reviewer-named fixer (Jesse, Dec 3 2026)', async () => {
+  it('a denial naming an unknown fixer falls through to the matcher and then the supervisor queue — never an invented id (Jesse, Dec 3 2026)', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [
         agent('agent-atlas', 'Atlas'),
         agent('agent-reviewer', 'Reviewer'),
-        agent('agent-triage', 'Triage Agent'),
-        agent('agent-minimal-change-engineer', 'Minimal Change Engineer'),
-        agent('agent-prompt-engineer', 'Prompt Engineer'),
       ],
       jobs: [reviewableJob()],
     };
     const calls: Array<{ agentId: string; prompt: string }> = [];
-    let reviewerCalls = 0;
     const { state: out, fired } = await processDue(state, T0, {
       dispatchPrompt: async (a, prompt) => {
         calls.push({ agentId: a.id, prompt });
         if (a.id === 'agent-reviewer') {
-          reviewerCalls += 1;
-          if (reviewerCalls === 1) {
-            return 'DENY: the build step touches a blocked path. — FIX BY: @agent-minimal-change-engineer';
-          }
-          return 'APPROVE: clear, bounded fix.';
+          return 'DENY: the build step touches a blocked path. — FIX BY: @agent-ghost';
         }
-        if (a.id === 'agent-triage') return 'I cannot tell what is wrong here.';
-        if (a.id === 'agent-prompt-engineer') {
-          return '@Minimal Change Engineer redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-minimal-change-engineer') return 'Reworked build done, patch staged.';
         return 'should never run';
       },
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-minimal-change-engineer',
-    ]);
-    expect(
-      fired.some((f) => f.includes('triage reply unreadable — routing the Reviewer-named fixer @Minimal Change Engineer')),
-    ).toBe(true);
-    const reworkRuns = out.jobs[0].runs.filter((r) => r.agentId === 'agent-minimal-change-engineer');
-    expect(reworkRuns).toHaveLength(1);
-    expect(reworkRuns[0].status).toBe('ok');
+    // The named fixer does not exist, and nobody matches by skill —
+    // so the item is queued to the supervisor queue, never dropped,
+    // never sent to an invented agent.
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-reviewer']);
+    expect(out.supervisorQueue).toHaveLength(1);
+    expect(out.supervisorQueue[0].jobId).toBe(out.jobs[0].id);
+    expect(out.supervisorQueue[0].stage).toBe('build');
+    expect(fired.some((f) => f.includes('no fixer found'))).toBe(true);
+    const gates = out.channelMessages.filter((m) => m.kind === 'gate');
+    expect(gates.some((m) => m.text.includes('supervisor queue'))).toBe(true);
     expect(out.jobs[0].status).toBe('awaiting_approval');
   });
 
@@ -1548,11 +1402,13 @@ describe('processDue — per-tick product-job cap', () => {
 });
 
 describe('processDue — due crons fire most-frequent-first', () => {
-  it('the 15-min Orchestrator jumps ahead of the hourly crons listed before it', async () => {
-    // Live shape: the Orchestrator cron sits at index 26 in state, after
-    // 26 hourly crons. On a catch-up tick they are all due at once; if
-    // they fired in state order the Orchestrator would wait ~26 minutes
-    // behind the hourly backlog every hour. Most-frequent-first fixes it.
+  it('a 15-min supervisor cron jumps ahead of the hourly crons listed before it', async () => {
+    // Live shape: a 15-min cron sits after 26 hourly crons in state. On
+    // a catch-up tick they are all due at once; if they fired in state
+    // order the 15-min job would wait ~26 minutes behind the hourly
+    // backlog every hour. Most-frequent-first fixes it. (The
+    // Orchestrator's own 15-min cron is retired — log-only — so a
+    // supervisor cron is the 15-min job here.)
     const hourly = {
       ...createCronJob({
         name: 'Hourly drift check',
@@ -1564,22 +1420,22 @@ describe('processDue — due crons fire most-frequent-first', () => {
       }),
       lastRunAt: new Date(2026, 10, 26, 9, 0).getTime(),
     };
-    const orchestrator = {
+    const supervisor = {
       ...createCronJob({
-        name: 'Orchestrator triage',
+        name: 'Build Supervisor',
         schedule: '*/15 * * * *',
         type: 'prompt',
-        target: 'Triage the Build Room.',
-        agentId: 'agent-orchestrator',
+        target: 'Find work for your agents.',
+        agentId: 'agent-supervisor-build',
         channelId: 'conv-build-room',
       }),
       lastRunAt: new Date(2026, 10, 26, 9, 0).getTime(),
     };
     const state: RunnerState = {
       ...emptyRunnerState(),
-      agents: [agent('agent-atlas', 'Atlas'), agent('agent-orchestrator', 'Orchestrator')],
-      // Hourly listed FIRST, Orchestrator second — the sort must flip them.
-      cronJobs: [hourly, orchestrator],
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-supervisor-build', 'Build Supervisor')],
+      // Hourly listed FIRST, supervisor second — the sort must flip them.
+      cronJobs: [hourly, supervisor],
     };
     const calls: string[] = [];
     await processDue(state, T0, {
@@ -1590,8 +1446,8 @@ describe('processDue — due crons fire most-frequent-first', () => {
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    expect(calls).toEqual(['agent-orchestrator', 'agent-atlas']);
-  });
+    expect(calls).toEqual(['agent-supervisor-build', 'agent-atlas']);
+});
 });
 
 describe('processDue — per-tick cron cap (Nov 27, 2026 fleet slowdown)', () => {
@@ -1755,10 +1611,8 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     return [
       agent('agent-orchestrator', 'Orchestrator'),
       agent('agent-atlas', 'Atlas'),
-      agent('agent-scout', 'Scout'),
-      agent('agent-prompt-engineer', 'Prompt Engineer'),
+      agent('agent-scout', 'Scout', [{ key: 'build', label: 'Build', level: 5 }]),
       agent('agent-reviewer', 'Reviewer'),
-      agent('agent-triage', 'Triage Agent'),
       agent('agent-provider-researcher', 'Provider Researcher'),
     ];
   }
@@ -1787,42 +1641,26 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
       jobs: [reviewableJob()],
     };
     const calls: Array<{ agentId: string; prompt: string }> = [];
-    let reviewerCalls = 0;
     const { state: out, fired } = await processDue(state, T0, {
       dispatchPrompt: async (a, prompt) => {
         calls.push({ agentId: a.id, prompt });
-        if (a.id === 'agent-reviewer') {
-          reviewerCalls += 1;
-          return reviewerCalls === 1
-            ? 'DENY: the build step touches a blocked path.'
-            : 'APPROVE: corrected assignment is bounded and verified.';
-        }
-        if (a.id === 'agent-triage') {
-          return '1. The build step touches a blocked path.\nREASSIGN: @agent-scout\n@Scout redo the build step without the blocked path, then report the exact files changed.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: @Scout redo the build step without the blocked path, with exact steps and the expected result for each step.';
-        }
+        if (a.id === 'agent-reviewer') return 'DENY: the build step touches a blocked path.';
         if (a.id === 'agent-scout') return 'Build fixed without the blocked path.';
         return 'should never run';
       },
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    // Reviewer denies, Triage reassigns to a DIFFERENT agent, the fix
-    // goes through the Prompt Engineer and the Reviewer, then out.
+    // Reviewer denies, the denial router matches the fix by skill, the
+    // corrected brief passes the compiler + mechanical gate, then out.
     expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
       'agent-reviewer',
       'agent-scout',
     ]);
-    // The triage prompt names the failure and demands a different agent.
+    // The corrected brief names the failure and lists its issues.
     expect(calls[1].prompt).toContain('the build step touches a blocked path');
-    expect(calls[1].prompt).toContain('DIFFERENT agent');
-    expect(calls[1].prompt).toContain('agent-atlas');
-    expect(calls[1].prompt).toContain('list the specific denial issues');
+    expect(calls[1].prompt).toContain('1. the build step touches a blocked path.');
+    expect(calls[1].prompt).toContain('Original brief:');
     // The Reviewer was told to verify before deciding, and the docs rule.
     expect(calls[0].prompt).toContain('VERIFY BEFORE YOU DECIDE');
     expect(calls[0].prompt).toContain('DOCS RULE');
@@ -1847,89 +1685,58 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(out.jobs[0].runs[0].output).toContain('Build fixed without the blocked path.');
   });
 
-  it('triage reassigning to the same agent that failed falls back to the Orchestrator', async () => {
+  it('the denial router never picks the agent that failed the work — it goes to the supervisor queue instead', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      // Atlas is the ONLY agent whose skills match the denial — and
+      // Atlas is the agent that failed the work.
+      agents: [
+        agent('agent-atlas', 'Atlas', [{ key: 'build', label: 'Build', level: 5 }]),
+        agent('agent-reviewer', 'Reviewer'),
+      ],
+      jobs: [reviewableJob()],
+    };
+    const calls: Array<{ agentId: string }> = [];
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a) => {
+        calls.push({ agentId: a.id });
+        if (a.id === 'agent-reviewer') return 'DENY: the build step touches a blocked path.';
+        return 'should never run';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-reviewer']);
+    expect(out.supervisorQueue).toHaveLength(1);
+    expect(fired.some((f) => f.includes('no fixer found'))).toBe(true);
+    expect(out.jobs[0].status).toBe('awaiting_approval');
+  });
+
+  it('a denial naming an unknown fixer falls through to the matcher — a real agent gets the rework, never an invented id', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: gateAgents(),
       jobs: [reviewableJob()],
     };
     const calls: Array<{ agentId: string }> = [];
-    let reviewerCalls = 0;
     const { state: out, fired } = await processDue(state, T0, {
       dispatchPrompt: async (a) => {
         calls.push({ agentId: a.id });
         if (a.id === 'agent-reviewer') {
-          reviewerCalls += 1;
-          return reviewerCalls === 1
-            ? 'DENY: the build step touches a blocked path.'
-            : 'APPROVE: re-draft is bounded.';
+          return 'DENY: the build step touches a blocked path. — FIX BY: @agent-webpage-builder';
         }
-        if (a.id === 'agent-triage') {
-          return 'REASSIGN: @agent-atlas\n@Atlas redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: @Orchestrator re-draft the build step without the blocked path.';
-        }
-        if (a.id === 'agent-orchestrator') return 'Re-drafted the build step.';
+        if (a.id === 'agent-scout') return 'Build fixed without the blocked path.';
         return 'should never run';
       },
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-orchestrator',
-    ]);
-    expect(fired.some((f) => f.includes('falling back to @Orchestrator'))).toBe(true);
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-reviewer', 'agent-scout']);
+    expect(fired.some((f) => f.includes('rework dispatched to @Scout'))).toBe(true);
     expect(out.jobs[0].status).toBe('awaiting_approval');
   });
 
-  it('triage naming an invented agent id falls back to the Orchestrator (Nov 27, 2026: nemotron named agent-webpage-builder)', async () => {
-    const state: RunnerState = {
-      ...emptyRunnerState(),
-      agents: gateAgents(),
-      jobs: [reviewableJob()],
-    };
-    const calls: Array<{ agentId: string }> = [];
-    let reviewerCalls = 0;
-    const { state: out, fired } = await processDue(state, T0, {
-      dispatchPrompt: async (a) => {
-        calls.push({ agentId: a.id });
-        if (a.id === 'agent-reviewer') {
-          reviewerCalls += 1;
-          return reviewerCalls === 1
-            ? 'DENY: the build step touches a blocked path.'
-            : 'APPROVE: re-draft is bounded.';
-        }
-        if (a.id === 'agent-triage') {
-          return 'REASSIGN: @agent-webpage-builder\n@Webpage Builder redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: @Orchestrator re-draft the build step without the blocked path.';
-        }
-        if (a.id === 'agent-orchestrator') return 'Re-drafted the build step.';
-        return 'should never run';
-      },
-      executeCommand: commandStub(),
-      log: silentLog(),
-    });
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-orchestrator',
-    ]);
-    expect(fired.some((f) => f.includes('named unknown agent agent-webpage-builder'))).toBe(true);
-    expect(fired.some((f) => f.includes('falling back to @Orchestrator'))).toBe(true);
-    expect(fired.some((f) => f.includes('rework dispatched to @Orchestrator'))).toBe(true);
-    expect(out.jobs[0].status).toBe('awaiting_approval');
-  });
-
-  it('a second denial after triage never reaches the room — recorded as a gate message', async () => {
+  it('a rework whose corrected brief asks for high-stakes work never reaches the room — recorded as a gate message', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: gateAgents(),
@@ -1939,36 +1746,27 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     const { state: out, fired } = await processDue(state, T0, {
       dispatchPrompt: async (a) => {
         calls.push({ agentId: a.id });
-        if (a.id === 'agent-reviewer') return 'DENY: still wrong, the blocked path is still in it.';
-        if (a.id === 'agent-triage') {
-          return 'REASSIGN: @agent-scout\n@Scout redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: @Scout redo the build step without the blocked path.';
-        }
+        if (a.id === 'agent-reviewer') return 'DENY: the build step tries to publish the release notes.';
         return 'should never run';
       },
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-reviewer',
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-    ]);
-    // Scout was never dispatched: the second denial stops the send.
+    // The Reviewer denies; the router matches Scout by skill — but the
+    // corrected brief still carries the carve-out words, so the brief
+    // compiler refuses it and the rework is never sent.
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-reviewer']);
     expect(calls.some((c) => c.agentId === 'agent-scout')).toBe(false);
     const gates = out.channelMessages.filter((m) => m.kind === 'gate');
     expect(gates).toHaveLength(1);
     expect(gates[0].text).toContain('did NOT reach the room');
     expect(out.jobs[0].status).toBe('awaiting_approval');
-    expect(fired.some((f) => f.includes('DENIED again after triage'))).toBe(true);
+    expect(fired.some((f) => f.includes('NOT sent to the room'))).toBe(true);
     // Gated rework never reaches the job either — no run is recorded.
     expect(out.jobs[0].runs).toHaveLength(0);
   });
 
-  it('a job parked behind a denied approval gets its triage re-run by recovery, then stays parked', async () => {
+  it('a job parked behind a denied approval gets its rework routed by recovery, then stays parked', async () => {
     const job = reviewableJob();
     const denied = decideApprovalByReviewer(
       requestApproval(job.id, job.name, 'build', 'Stage "build" needs a decision', T0.getTime()),
@@ -1982,19 +1780,10 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
       jobs: [{ ...job, status: 'awaiting_approval' }],
       approvals: [denied],
     };
-    let triageCalls = 0;
     const calls: Array<{ agentId: string }> = [];
     const deps = {
       dispatchPrompt: async (a: RunnerAgent) => {
         calls.push({ agentId: a.id });
-        if (a.id === 'agent-triage') {
-          triageCalls += 1;
-          return 'REASSIGN: @agent-scout\n@Scout redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-prompt-engineer') {
-          return 'Assignment from @Orchestrator: @Scout redo the build step without the blocked path.';
-        }
-        if (a.id === 'agent-reviewer') return 'APPROVE: corrected assignment is bounded and verified.';
         if (a.id === 'agent-scout') return 'Build fixed without the blocked path.';
         return 'should never run';
       },
@@ -2002,18 +1791,13 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
       log: silentLog(),
     };
     const first = await processDue(parked, T0, deps);
-    expect(triageCalls).toBe(1);
-    expect(calls.map((c) => c.agentId)).toEqual([
-      'agent-triage',
-      'agent-prompt-engineer',
-      'agent-reviewer',
-      'agent-scout',
-    ]);
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-scout']);
     expect(first.state.triageRecovery[job.id]).toBeGreaterThan(0);
     expect(first.state.jobs[0].status).toBe('awaiting_approval');
-    const triageMsgs = first.state.channelMessages.filter((m) => m.kind === 'triage');
-    expect(triageMsgs).toHaveLength(1);
-    expect(triageMsgs[0].text).toContain('(recovery)');
+    // The recovery rework is recorded as a mention, not a triage message.
+    const mentions = first.state.channelMessages.filter((m) => m.kind === 'mention');
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0].agentId).toBe('agent-scout');
     // Plumbing fix (Dec 1, 2026): the recovery rework reply is recorded
     // on the job as an ok run, so the next stage review sees it.
     expect(first.state.jobs[0].runs).toHaveLength(1);
@@ -2023,8 +1807,42 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(first.state.jobs[0].runs[0].output).toContain('Build fixed without the blocked path.');
     // Second tick: the 6h cooldown means no re-run.
     const second = await processDue(first.state, new Date(T0.getTime() + 2000), deps);
-    expect(triageCalls).toBe(1);
+    expect(calls.map((c) => c.agentId)).toEqual(['agent-scout']);
     expect(second.state.jobs[0].status).toBe('awaiting_approval');
+  });
+
+  it('a job denied twice is skipped by recovery — it waits for a new need/dream cycle', async () => {
+    const job = reviewableJob();
+    const denied1 = decideApprovalByReviewer(
+      requestApproval(job.id, job.name, 'build', 'Stage "build" needs a decision', T0.getTime()),
+      'denied',
+      'the build step touches a blocked path.',
+      T0.getTime(),
+    );
+    const denied2 = decideApprovalByReviewer(
+      requestApproval(job.id, job.name, 'build', 'Stage "build" needs a decision', T0.getTime() + 1000),
+      'denied',
+      'the build step still touches a blocked path.',
+      T0.getTime() + 1000,
+    );
+    const parked: RunnerState = {
+      ...emptyRunnerState(),
+      agents: gateAgents(),
+      jobs: [{ ...job, status: 'awaiting_approval' }],
+      approvals: [denied1, denied2],
+    };
+    const calls: Array<{ agentId: string }> = [];
+    const { state: out, fired } = await processDue(parked, T0, {
+      dispatchPrompt: async (a: RunnerAgent) => {
+        calls.push({ agentId: a.id });
+        return 'should never run';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    expect(calls).toEqual([]);
+    expect(fired.some((f) => f.includes('denied twice — recovery skipped'))).toBe(true);
+    expect(out.jobs[0].status).toBe('awaiting_approval');
   });
 
   it('findStrandedAgents catches no-provider and dead-provider agents, not healthy ones', () => {
@@ -2163,17 +1981,31 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     expect(releasePrompt).toContain('VERIFY BEFORE YOU DECIDE');
   });
 
-  it('prompt builders carry the working rules: stage always, small scope, verify, docs rule, act', () => {
+  it('the brief compiler carries the working rules: stage always, small scope, verify, docs rule, act', () => {
+    // The five standing rules live verbatim in BRIEF_STANDING_RULES
+    // (the old optimizer prompt's rules, byte-for-byte) and the
+    // compiler appends them to every brief.
+    expect(BRIEF_STANDING_RULES).toContain('STAGE ALWAYS');
+    expect(BRIEF_STANDING_RULES).toContain('staged patch, not a chat comment');
+    expect(BRIEF_STANDING_RULES).toContain('25 tool iterations');
+    expect(BRIEF_STANDING_RULES).toContain('VERIFY FIRST');
+    expect(BRIEF_STANDING_RULES).toContain('DOCS RULE');
+    expect(BRIEF_STANDING_RULES).toContain('trust ONLY a document you wrote yourself');
+    expect(BRIEF_STANDING_RULES).toContain("ACT, DON'T DELIBERATE");
+    expect(BRIEF_STANDING_RULES).toContain('deaf, dumb, or blind');
+
     const target = agent('agent-atlas', 'Atlas');
-    const optimized = optimizerPrompt('Draft the build.', target);
-    expect(optimized).toContain('STAGE ALWAYS');
-    expect(optimized).toContain('staged patch, not a chat comment');
-    expect(optimized).toContain('25 tool iterations');
-    expect(optimized).toContain('VERIFY FIRST');
-    expect(optimized).toContain('DOCS RULE');
-    expect(optimized).toContain('trust ONLY a document you wrote yourself');
-    expect(optimized).toContain("ACT, DON'T DELIBERATE");
-    expect(optimized).toContain('deaf, dumb, or blind');
+    const compiled = compileBrief(
+      '@Atlas Draft the build plan for the next mem20 change, with exact steps.\nExpected output: a build plan.',
+      target,
+    );
+    expect(compiled.ok).toBe(true);
+    expect(compiled.briefs).toHaveLength(1);
+    expect(compiled.briefs[0]).toContain('STAGE ALWAYS');
+    expect(compiled.briefs[0]).toContain('25 tool iterations');
+    expect(compiled.briefs[0]).toContain('VERIFY FIRST');
+    expect(compiled.briefs[0]).toContain('DOCS RULE');
+    expect(compiled.briefs[0]).toContain("ACT, DON'T DELIBERATE");
 
     const review = assignmentReviewPrompt('Update the docs reference page.', target);
     expect(review).toContain('VERIFY BEFORE YOU DECIDE');
@@ -2191,14 +2023,33 @@ describe('processDue — deny→rework loop, triage recovery, stranded sweep (No
     const highStakesReview = assignmentReviewPrompt('Spend $100 on ads and publish the announcement.', target);
     expect(highStakesReview).not.toContain('LOW-RISK FAST PATH');
 
-    const triage = triagePrompt('Stage "build": do the build.', 'the build step touches a blocked path.', {
-      failedAgentId: 'agent-atlas',
-    });
-    expect(triage).toContain('DIFFERENT agent');
-    expect(triage).toContain('agent-atlas');
-    expect(triage).toContain('list the specific denial issues');
-    expect(triage).toContain('REASSIGN: @<agent-id>');
-    expect(triage).toContain('DOCS RULE');
-    expect(triage).toContain('at most two repo_read calls');
+    // The denial brief is built from a template, not an LLM: the
+    // numbered issues, the original brief, the expected output, and
+    // the rules are all in it, byte-deterministic.
+    const denial = buildDenialBrief(
+      {
+        jobId: 'job-1',
+        jobName: 'Reviewable job',
+        stage: 'build',
+        reason: 'the build step touches a blocked path.',
+        failedAgentId: 'agent-atlas',
+        plan: {
+          stage: 'build',
+          agentId: 'agent-atlas',
+          prompt: 'Do the routine build step.',
+          expectedOutput: 'Built.',
+          contextStages: [],
+          humanInput: false,
+        },
+      },
+      'Minimal Change Engineer',
+    );
+    expect(denial).toContain('@Minimal Change Engineer');
+    expect(denial).toContain('Fix stage "build" of job "Reviewable job"');
+    expect(denial).toContain('the Reviewer denied it');
+    expect(denial).toContain('1. the build step touches a blocked path.');
+    expect(denial).toContain('Original brief: Do the routine build step.');
+    expect(denial).toContain('Expected output: Built.');
+    expect(denial).toContain('Rules: STAGE ALWAYS');
   });
 });

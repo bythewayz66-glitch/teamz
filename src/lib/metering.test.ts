@@ -304,8 +304,8 @@ describe('queue drain at the current spacing', () => {
     expect(q.dueJobs).toBe(2);
     expect(q.queued).toBe(4);
     expect(q.slots).toBe(2);
-    expect(q.drainMinMs).toBe(2 * 180_000);
-    expect(q.drainMaxMs).toBe(2 * (180_000 + 330_000));
+    expect(q.drainMinMs).toBe(2 * 30_000);
+    expect(q.drainMaxMs).toBe(2 * (30_000 + 330_000));
     expect(q.neverRunJobs).toBe(2);
     expect(q.totalJobs).toBe(3);
   });

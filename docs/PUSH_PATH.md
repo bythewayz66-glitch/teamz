@@ -8,9 +8,15 @@ absolutely"). It is the only way the runner writes to a repo.
 
 ## The rule
 
-- **Routine code/doc changes** go through the **Reviewer**: approve or
-  deny, recorded with `decidedBy: 'reviewer'`. A push happens only
-  under a live Reviewer approval for that job + push stage.
+- **Routine code/doc changes** go through the **mechanical gate
+  first, then the Reviewer**: the gate checks the staged patch
+  exists in `PATCH_DIR`, is well-formed, applies cleanly
+  (`oldText` exactly once, ≤ 50 lines, no blocked path), and a code
+  patch carries test evidence (`TESTS PASS <jobId>` from a
+  `run-patch-tests.py` run); a mechanical denial is recorded with
+  `decidedBy: 'mechanical-gate'` and the Reviewer is never called
+  for it. A push happens only under a live Reviewer approval for
+  that job + push stage, recorded with `decidedBy: 'reviewer'`.
 - **Releases, public publishing, and destructive changes are
   high-stakes**: they still need the Reviewer's approval, with extra
   scrutiny (`isHighStakes` in `src/lib/governance.ts`). There are no
@@ -57,7 +63,7 @@ stage prompt (`buildStagePrompt` in `src/lib/jobs.ts`).
 |---|---|---|
 | `design` | prompt | Plan which live claims to verify and which exact files prove them. Read-only. |
 | `implement` | prompt | Verify one live claim with `repo_read`; if the file text proves it wrong, stage the smallest correction with `stage_patch`. Otherwise reply `NO-CHANGE`. |
-| `upgrade` | **command, gated** | Run the governed push script. `flags: { requiresReview: true }` — the Reviewer approves this stage (it sees the implement output with the request, so it judges the actual change). |
+| `upgrade` | **command, gated** | Run the governed push script. `flags: { requiresReview: true }` — the mechanical gate checks the patch first (exists, applies cleanly, tests), then the Reviewer approves this stage (it sees the implement output with the request, so it judges the actual change). |
 | `document` | prompt | Report: the change, the push record (commit hash, remote main) or why nothing was pushed, unfinished work, decisions needed. |
 
 The job's allowlist has exactly one entry:
@@ -118,9 +124,14 @@ approval=<id> job=<id>`, or `NOTHING-TO-PUSH`, or
 `ALREADY-PUSHED`), the applied patch is archived under
 `/var/lib/teamz-runner/patches/applied/`, the approval is consumed
 when the stage completes, and the document stage quotes the record.
-The approval record in state.json says who decided it
-(`decidedBy: 'reviewer'`) — every approval is the Reviewer's; there is
-no other approver.
+The approval record in state.json says who decided it:
+approvals are the Reviewer's (`decidedBy: 'reviewer'`) — a push
+needs a live Reviewer approval, no other decider approves a push.
+Mechanical denials are recorded separately
+(`decidedBy: 'mechanical-gate'`), and a Jesse-initiated push
+bypassed in judgment would say `decidedBy: 'jesse-bypass'` — that
+bypass ships disabled until a Jesse-authenticated creation path
+exists.
 
 ## What the push path deliberately cannot do
 
@@ -222,6 +233,9 @@ existing Reviewer approval.
 - `src/lib/runner-flows.test.ts` — the Reviewer request carries
   completed stage outputs; `onBeforeCommand` fires before a gated
   command stage and a failure refuses it.
+- `src/lib/runtime-rewrite.test.ts` — the upgrade stage end to end:
+  no patch → mechanical deny with no Reviewer call; valid patch +
+  passing tests → Reviewer judgment → approval → push command.
 - `src/lib/agentEndpoint.test.ts` — `repo_read` / `stage_patch`
   against a throwaway repo and state: staging, blocked paths,
   oldText counts, job-stage binding, registry wiring.
