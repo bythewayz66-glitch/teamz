@@ -196,6 +196,20 @@ describe('per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak)', () 
     expect(scope?.files).not.toContain('github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md');
   });
 
+  it('path-shaped prose naming no real repo directory yields no scope (live Dec 4, 2026: a job scoped to just "12" had its grep refused)', () => {
+    expect(
+      endpoint.deriveReadScope('See bythewayz66-glitch/mem20/foo/ and the 12/ step in TODO/ for the plan.'),
+    ).toBeNull();
+    expect(endpoint.deriveReadScope('Version 12/34/ of the plan, see es/mock/ns/ for the old shape.')).toBeNull();
+  });
+
+  it('a new file in a real directory still scopes that directory (the file itself is not listed until it exists)', () => {
+    const scope = endpoint.deriveReadScope('Create mem20foo/newtool.py and wire it in mcp/server.py.');
+    expect(scope).not.toBeNull();
+    expect(scope?.dirs).toEqual(['mcp', 'mem20foo']);
+    expect(scope?.files).toEqual(['mcp/server.py']);
+  });
+
   it('isPathInReadScope allows named files and their top-level dirs, nothing else', () => {
     expect(endpoint.isPathInReadScope('docs/series/cartoon/index.html', SCOPE_DOCS)).toBe(true);
     expect(endpoint.isPathInReadScope('docs/other.md', SCOPE_DOCS)).toBe(true);
@@ -305,6 +319,16 @@ describe('per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak)', () 
       { readScope: SCOPE_DOCS },
     );
     expect(res.ok).toBe(true);
+  });
+
+  it('shell ignores .git (version-control metadata, not repo content — a grep -v .git/ exclusion is not a read)', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'grep -r "no episode" docs/ | grep -v .git/', cwd: mem20 }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('no episode has been produced yet');
   });
 
   it('shell refuses a command that reads a repo file outside the scope', async () => {

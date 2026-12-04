@@ -170,7 +170,7 @@
  * request — the failed request is never silently dropped.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -658,6 +658,16 @@ export function extractReadScopeMentions(text) {
   return { files: [...files].sort(), dirs: [...dirs].sort() };
 }
 
+/** True when `top` is a real top-level directory of the repo. */
+function isRealTopDir(top) {
+  if (!top || top.includes('.') || top.includes('/')) return false;
+  try {
+    return statSync(resolve(MEM20_ROOT, top)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The read scope for a brief: the top-level directories of the files
  * the brief names, plus the exact named files. Returns null when the
@@ -665,20 +675,36 @@ export function extractReadScopeMentions(text) {
  * naming nothing at all, yields no scope (graceful degradation: the
  * job reads as before instead of being blocked on a scope that cannot
  * describe what it needs).
+ *
+ * Only mentions that name something real in the repo count. The brief
+ * is prose: it also mentions GitHub paths (bythewayz66-glitch/mem20),
+ * version numbers (12/), TODOs, and other path-shaped tokens that
+ * are not repo directories. Without this filter those junk tokens
+ * become the scope and the agent is refused its own legitimate
+ * reads — seen live Dec 4, 2026: a job scoped to just "12" had its
+ * grep refused. A mention that names a file that does not exist yet
+ * (a brand-new subsystem, or a new file in an existing directory)
+ * still scopes its directory when that directory is real — the
+ * agent cannot read a file that does not exist, and the files it
+ * wires into do exist.
  */
 export function deriveReadScope(text) {
   const { files, dirs } = extractReadScopeMentions(text);
   const scopeDirs = new Set();
+  const scopeFiles = [];
   for (const f of files) {
     const top = f.split('/')[0];
-    if (top && !top.includes('.')) scopeDirs.add(top);
+    if (top && isRealTopDir(top)) {
+      scopeDirs.add(top);
+      if (existsSync(resolve(MEM20_ROOT, f))) scopeFiles.push(f);
+    }
   }
   for (const d of dirs) {
     const top = d.split('/')[0];
-    if (top && !top.includes('.')) scopeDirs.add(top);
+    if (top && isRealTopDir(top)) scopeDirs.add(top);
   }
   if (scopeDirs.size === 0) return null;
-  return { files, dirs: [...scopeDirs].sort() };
+  return { files: scopeFiles, dirs: [...scopeDirs].sort() };
 }
 
 /** True when repo-relative `rel` is inside `scope` (a scope of null means unscoped — allowed). */
@@ -755,6 +781,7 @@ export function shellScopeRefusal(command, cwd, scope) {
   for (const tok of tokens) {
     if (tok.startsWith('-')) continue; // flag
     if (tok.includes('://')) continue; // URL
+    if (tok === '.git' || tok.startsWith('.git/')) continue; // .git is version-control metadata, not repo content — a grep exclusion like `grep -v .git/` is not a read
     if (tok === '.' || tok === './' || tok.startsWith('./')) {
       // A bare '.' is the working directory itself: from the repo root
       // that is the whole repo, which no scope covers.
