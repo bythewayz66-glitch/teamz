@@ -1411,6 +1411,39 @@ export interface EnforcementResult {
   applied: RunnerEdit[];
   backupPath: string | null;
   detail: string;
+  /** True when the apply was deferred without stopping the runner
+   * (dispatches in flight). The caller must not reset its batch
+   * counter on a deferral — the next tick retries at once. */
+  deferred?: boolean;
+}
+
+/** A dispatch is in flight while its run is recorded as `dispatched`
+ * and younger than the dispatch deadline (the same 320_000 ms the
+ * runner uses in runner-lib.ts). Older dispatched runs are dead — the
+ * runner has already timed them out — and do not block a restart. */
+export const DISPATCH_DEADLINE_MS = 320_000;
+
+export function countInflightDispatches(stateText: string, nowMs: number = Date.now()): number {
+  let parsed: { jobs?: Array<{ runs?: Array<{ status?: string; startedAt?: number }> }> };
+  try {
+    parsed = JSON.parse(stateText);
+  } catch {
+    return 0;
+  }
+  if (!Array.isArray(parsed.jobs)) return 0;
+  let count = 0;
+  for (const job of parsed.jobs) {
+    for (const run of job.runs ?? []) {
+      if (
+        run.status === 'dispatched' &&
+        typeof run.startedAt === 'number' &&
+        nowMs - run.startedAt < DISPATCH_DEADLINE_MS
+      ) {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }
 
 const execFileAsync = promisify(execFile);
@@ -1426,6 +1459,9 @@ export interface EnforcerOptions {
   writeState?: (text: string) => void;
   /** Copies the state file to a backup path; defaults to a real copy. Injectable for tests. */
   backupState?: (backupPath: string) => void;
+  /** Counts dispatches currently in flight; defaults to reading the
+   * runner state for young dispatched runs. Injectable for tests. */
+  inflightDispatchesFn?: () => number;
   log?: (message: string) => void;
 }
 
@@ -1455,6 +1491,25 @@ export async function applyRunnerEdits(
   const backupPath = `${statePath}.bak-${Date.now()}`;
   const backupState =
     options.backupState ?? ((path: string) => copyFileSync(statePath, path));
+
+  // Never reset a working runner (Jesse, Dec 3, 2026): a stop
+  // mid-dispatch kills the in-flight work. If any dispatch is in
+  // flight, defer the whole apply — the edits stay pending and the
+  // next tick retries. A read failure here is not a deferral: the
+  // edit below surfaces the real error.
+  let inflight = 0;
+  try {
+    inflight = options.inflightDispatchesFn
+      ? options.inflightDispatchesFn()
+      : countInflightDispatches(readState());
+  } catch {
+    inflight = 0;
+  }
+  if (inflight > 0) {
+    const detail = `deferred — ${inflight} dispatch(es) in flight; runner not stopped, edits stay pending`;
+    log(`loop-driver: ${detail}`);
+    return { applied: [], backupPath: null, detail, deferred: true };
+  }
 
   log(`loop-driver: stopping ${service} to enforce ${edits.length} runner edit(s)`);
   await execFn('systemctl', ['stop', service]);
@@ -2356,11 +2411,19 @@ export async function tick(options: TickOptions): Promise<TickResult> {
             options.log(`loop-driver: dreamwork job ${edit.jobId} created and front-inserted`);
           }
         }
-        options.log(`loop-driver: enforcement applied — ${result.detail}`);
+        if (result.deferred) {
+          options.log(`loop-driver: enforcement deferred — ${result.detail}`);
+        } else {
+          options.log(`loop-driver: enforcement applied — ${result.detail}`);
+        }
         // Batch window resets only on a successful apply: a failed
         // apply leaves the counter past the window, so the next tick
-        // retries at once instead of deferring for another window.
-        state.enforcement_ticks_since_apply = 0;
+        // retries at once instead of deferring for another window. A
+        // deferral (dispatches in flight) likewise leaves the counter
+        // past the window — the next tick retries at once.
+        if (!result.deferred) {
+          state.enforcement_ticks_since_apply = 0;
+        }
       } catch (err) {
         const message = `runner enforcement failed (edits stay pending): ${err instanceof Error ? err.message : String(err)}`;
         summary.errors.push(message);

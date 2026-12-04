@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireLockWait,
   applyRunnerEdits,
+  countInflightDispatches,
   DECISION_ROUTING,
+  DISPATCH_DEADLINE_MS,
+  type EnforcementResult,
   DREAMZ_DECISIONS,
   dreamworkJobId,
   dreamworkSlug,
@@ -710,6 +713,123 @@ describe('loop driver — enforcement batching', () => {
     await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
     expect(applyEditsFn).toHaveBeenCalledTimes(2);
     expect(loadState(h.stateDir).pending_enforcements).toEqual([]);
+  });
+});
+
+describe('loop driver — never reset a working runner', () => {
+  function seedEnforcements(count: number, counter = 0): void {
+    const state = emptyState();
+    state.pending_enforcements = Array.from({ length: count }, (_, i) => ({
+      job_id: `job-batch-${i}`,
+      status: 'failed' as const,
+      reason: 'test',
+      first_seen: '2026-12-03T00:00:00.000Z',
+    }));
+    state.enforcement_ticks_since_apply = counter;
+    saveState(h.stateDir, state);
+  }
+
+  function runnerStateText(runs: Array<{ status: string; startedAt: number }>): string {
+    return JSON.stringify({
+      jobs: [{ id: 'job-x', runs }],
+    });
+  }
+
+  it('counts only young dispatched runs as in flight', () => {
+    const now = Date.now();
+    expect(countInflightDispatches(runnerStateText([]), now)).toBe(0);
+    expect(
+      countInflightDispatches(
+        runnerStateText([{ status: 'dispatched', startedAt: now - 10_000 }]),
+        now,
+      ),
+    ).toBe(1);
+    // A dispatched run older than the deadline is dead, not in flight.
+    expect(
+      countInflightDispatches(
+        runnerStateText([{ status: 'dispatched', startedAt: now - DISPATCH_DEADLINE_MS - 1 }]),
+        now,
+      ),
+    ).toBe(0);
+    // Completed runs never count, and bad JSON counts as none.
+    expect(
+      countInflightDispatches(
+        runnerStateText([{ status: 'ok', startedAt: now - 10_000 }]),
+        now,
+      ),
+    ).toBe(0);
+    expect(countInflightDispatches('not json', now)).toBe(0);
+  });
+
+  it('defers the apply without stopping the runner while a dispatch is in flight', async () => {
+    const execFn = vi.fn(async () => ({ stdout: '', stderr: '' }));
+    const writeState = vi.fn();
+    const result = await applyRunnerEdits(
+      [{ jobId: 'job-x', status: 'failed' }],
+      {
+        statePath: '/tmp/never-used-state.json',
+        service: 'teamz-runner.service',
+        execFn,
+        readState: () => runnerStateText([{ status: 'dispatched', startedAt: Date.now() }]),
+        writeState,
+        backupState: vi.fn(),
+        log: () => {},
+      },
+    );
+    expect(result.deferred).toBe(true);
+    expect(result.applied).toEqual([]);
+    expect(execFn).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
+  });
+
+  it('proceeds with the stop/edit/restart once nothing is in flight', async () => {
+    const execFn = vi.fn(async () => ({ stdout: '', stderr: '' }));
+    let written = '';
+    const result = await applyRunnerEdits(
+      [{ jobId: 'job-x', status: 'failed' }],
+      {
+        statePath: '/tmp/never-used-state.json',
+        service: 'teamz-runner.service',
+        execFn,
+        readState: () =>
+          JSON.stringify({ jobs: [{ id: 'job-x', status: 'active', runs: [] }] }),
+        writeState: (text: string) => {
+          written = text;
+        },
+        backupState: vi.fn(),
+        log: () => {},
+      },
+    );
+    expect(result.deferred).toBeFalsy();
+    expect(result.applied).toHaveLength(1);
+    expect(execFn).toHaveBeenCalledTimes(2); // stop, then start
+    expect(JSON.parse(written).jobs[0].status).toBe('failed');
+  });
+
+  it('a deferred apply leaves the batch counter past the window, so the next tick retries at once', async () => {
+    const applyEditsFn = vi.fn(
+      async (_edits: RunnerEdit[]): Promise<EnforcementResult> => ({
+        applied: [],
+        backupPath: null,
+        detail: 'deferred — 1 dispatch(es) in flight; runner not stopped, edits stay pending',
+        deferred: true,
+      }),
+    );
+    seedEnforcements(1, 3);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).toHaveBeenCalledTimes(1);
+    expect(loadState(h.stateDir).pending_enforcements).toHaveLength(1);
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBeGreaterThanOrEqual(3);
+    applyEditsFn.mockImplementationOnce(async (edits: RunnerEdit[]) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+      deferred: false,
+    }));
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).toHaveBeenCalledTimes(2);
+    expect(loadState(h.stateDir).pending_enforcements).toEqual([]);
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBe(0);
   });
 });
 
