@@ -50,7 +50,7 @@ export const METERING = {
 
 /** Mirrors scripts/runner.ts and scripts/runner-lib.ts; a test fails if they drift. */
 export const RUNNER_PACING = {
-  minDispatchGapMs: 900_000,
+  minDispatchGapMs: 180_000, // Jesse, Dec 3 2026: dispatch gap 15 min -> 3 min
   dispatchTimeoutMs: 330_000,
   baseSlots: 1,
   maxSlots: 2,
