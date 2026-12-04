@@ -443,6 +443,113 @@ describe('processDue — Reviewer approval flow', () => {
     expect(fired.some((f) => f.includes('triage replied'))).toBe(true);
   });
 
+  it('a Reviewer denial that names its fixer routes the rework to that agent, not triage’s pick (Jesse, Dec 3 2026)', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [
+        agent('agent-atlas', 'Atlas'),
+        agent('agent-reviewer', 'Reviewer'),
+        agent('agent-triage', 'Triage Agent'),
+        agent('agent-minimal-change-engineer', 'Minimal Change Engineer'),
+        agent('agent-prompt-engineer', 'Prompt Engineer'),
+      ],
+      jobs: [reviewableJob()],
+    };
+    const calls: Array<{ agentId: string; prompt: string }> = [];
+    let reviewerCalls = 0;
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a, prompt) => {
+        calls.push({ agentId: a.id, prompt });
+        if (a.id === 'agent-reviewer') {
+          reviewerCalls += 1;
+          if (reviewerCalls === 1) {
+            return 'DENY: the build step touches a blocked path. — FIX BY: @agent-minimal-change-engineer';
+          }
+          return 'APPROVE: clear, bounded fix.';
+        }
+        if (a.id === 'agent-triage') {
+          // Triage names the SAME agent that failed the work — the old
+          // code would fall back to the (absent) Orchestrator and drop
+          // the rework. The Reviewer-named fixer wins instead.
+          return 'REASSIGN: @agent-atlas\n@Atlas redo the build step without the blocked path.';
+        }
+        if (a.id === 'agent-prompt-engineer') {
+          return '@Minimal Change Engineer redo the build step without the blocked path.';
+        }
+        if (a.id === 'agent-minimal-change-engineer') return 'Reworked build done, patch staged.';
+        return 'should never run';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    expect(calls.map((c) => c.agentId)).toEqual([
+      'agent-reviewer',
+      'agent-triage',
+      'agent-prompt-engineer',
+      'agent-reviewer',
+      'agent-minimal-change-engineer',
+    ]);
+    // Triage was told the Reviewer already named the fixer.
+    expect(calls[1].prompt).toContain('The Reviewer has already named @agent-minimal-change-engineer');
+    expect(fired.some((f) => f.includes('Reviewer named @Minimal Change Engineer to fix this'))).toBe(true);
+    // The rework was dispatched to the Reviewer-named fixer and recorded
+    // on the job as its run; the job itself stays parked.
+    const reworkRuns = out.jobs[0].runs.filter((r) => r.agentId === 'agent-minimal-change-engineer');
+    expect(reworkRuns).toHaveLength(1);
+    expect(reworkRuns[0].status).toBe('ok');
+    expect(out.jobs[0].status).toBe('awaiting_approval');
+  });
+
+  it('an unreadable triage reply still routes the rework to the Reviewer-named fixer (Jesse, Dec 3 2026)', async () => {
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [
+        agent('agent-atlas', 'Atlas'),
+        agent('agent-reviewer', 'Reviewer'),
+        agent('agent-triage', 'Triage Agent'),
+        agent('agent-minimal-change-engineer', 'Minimal Change Engineer'),
+        agent('agent-prompt-engineer', 'Prompt Engineer'),
+      ],
+      jobs: [reviewableJob()],
+    };
+    const calls: Array<{ agentId: string; prompt: string }> = [];
+    let reviewerCalls = 0;
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a, prompt) => {
+        calls.push({ agentId: a.id, prompt });
+        if (a.id === 'agent-reviewer') {
+          reviewerCalls += 1;
+          if (reviewerCalls === 1) {
+            return 'DENY: the build step touches a blocked path. — FIX BY: @agent-minimal-change-engineer';
+          }
+          return 'APPROVE: clear, bounded fix.';
+        }
+        if (a.id === 'agent-triage') return 'I cannot tell what is wrong here.';
+        if (a.id === 'agent-prompt-engineer') {
+          return '@Minimal Change Engineer redo the build step without the blocked path.';
+        }
+        if (a.id === 'agent-minimal-change-engineer') return 'Reworked build done, patch staged.';
+        return 'should never run';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    });
+    expect(calls.map((c) => c.agentId)).toEqual([
+      'agent-reviewer',
+      'agent-triage',
+      'agent-prompt-engineer',
+      'agent-reviewer',
+      'agent-minimal-change-engineer',
+    ]);
+    expect(
+      fired.some((f) => f.includes('triage reply unreadable — routing the Reviewer-named fixer @Minimal Change Engineer')),
+    ).toBe(true);
+    const reworkRuns = out.jobs[0].runs.filter((r) => r.agentId === 'agent-minimal-change-engineer');
+    expect(reworkRuns).toHaveLength(1);
+    expect(reworkRuns[0].status).toBe('ok');
+    expect(out.jobs[0].status).toBe('awaiting_approval');
+  });
+
   it('a release stage goes to the Reviewer like any other gated stage — the Reviewer is the sole decision-maker', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),

@@ -631,16 +631,41 @@ export function reviewContext(job: ProductJob): string {
   return blocks.join('\n\n');
 }
 
+/** The agent the Reviewer named to fix denied work, from a `FIX BY: @<agent-id>` clause in the verdict. */
+export function parseFixByAgentId(text: string): string | undefined {
+  const fixBy = /FIX BY:\s*@([A-Za-z][A-Za-z0-9_-]*)/i.exec(text);
+  return fixBy?.[1];
+}
+
 /** The Reviewer's verdict, from a one-line `APPROVE: <reason>` / `DENY: <reason>` reply. */
 export function parseReviewerReply(
   reply: string,
-): { decision: 'approve' | 'deny'; reason: string } | null {
+): { decision: 'approve' | 'deny'; reason: string; fixByAgentId?: string } | null {
+  const fixByAgentId = parseFixByAgentId(reply);
   const approve = /^APPROVE[D]?:\s*(.+)$/im.exec(reply);
-  if (approve) return { decision: 'approve', reason: approve[1].trim().slice(0, 500) };
+  if (approve) {
+    return {
+      decision: 'approve',
+      reason: approve[1].trim().slice(0, 500),
+      ...(fixByAgentId ? { fixByAgentId } : {}),
+    };
+  }
   const deny = /^DEN(?:Y|IED):\s*(.+)$/im.exec(reply);
-  if (deny) return { decision: 'deny', reason: deny[1].trim().slice(0, 500) };
+  if (deny) {
+    return {
+      decision: 'deny',
+      reason: deny[1].trim().slice(0, 500),
+      ...(fixByAgentId ? { fixByAgentId } : {}),
+    };
+  }
   const denyBare = /^\s*DENY\b/im.exec(reply);
-  if (denyBare) return { decision: 'deny', reason: reply.trim().slice(0, 500) };
+  if (denyBare) {
+    return {
+      decision: 'deny',
+      reason: reply.trim().slice(0, 500),
+      ...(fixByAgentId ? { fixByAgentId } : {}),
+    };
+  }
   return null;
 }
 
@@ -830,7 +855,7 @@ export function assignmentReviewPrompt(optimized: string, target: RunnerAgent): 
     `Assignment prompt:\n${optimized}\n` +
     `Standing rules you must apply: never remove a feature and never fake one — completion only. ` +
     `The repo-root AGENTS.md is canonical and trumps all other rules docs. mem20core and mem20corez are distinct components — never merge them.\n` +
-    `Reply with exactly one line: "APPROVE: <reason>" or "DENY: <reason>". Your decision and its reason are recorded.`
+    `Reply with exactly one line: "APPROVE: <reason>" or "DENY: <reason> — FIX BY: @<agent-id>". When you DENY, you MUST name the agent who has to fix it — the agent whose skills match the fix, never the agent who did the failed work. A denial with no fix assignment leaves the work stuck: just denying does no good, the work has to be reworked, so always name the fixer. Your decision and its reason are recorded.`
   );
 }
 
@@ -856,7 +881,7 @@ export function stageReviewPrompt(
     `Stage prompt: ${plan.prompt}\nExpected output: ${plan.expectedOutput}\n` +
     `What has happened so far in this job (completed stage outputs — judge the actual change, not just the description):\n${reviewContext(job) || '(nothing yet)'}\n` +
     `Standing rules you must apply: never remove a feature and never fake one — completion only. Verify every claim against the real code, tree, and git history. The repo-root AGENTS.md is canonical and trumps all other rules docs. mem20core and mem20corez are distinct components — never merge them.\n` +
-    `Reply with exactly one line: "APPROVE: <reason>" or "DENY: <reason>". Your decision and its reason are recorded — every decision is recorded with its reason. ` +
+    `Reply with exactly one line: "APPROVE: <reason>" or "DENY: <reason> — FIX BY: @<agent-id>". When you DENY, you MUST name the agent who has to fix it — the agent whose skills match the fix, never the agent who did the failed work. A denial with no fix assignment leaves the work stuck: just denying does no good, the work has to be reworked, so always name the fixer. Your decision and its reason are recorded — every decision is recorded with its reason. ` +
     `One distinction: pushing a routine code or doc change to the team's own repo through the ` +
     `governed push script is NOT a public release — a release is release notes, an announcement, ` +
     `publishing the docs site, or selling something. The push script only commits one small staged ` +
@@ -870,10 +895,13 @@ export function stageReviewPrompt(
 export function triagePrompt(
   deniedPrompt: string,
   reason: string,
-  opts: { failedAgentId?: string } = {},
+  opts: { failedAgentId?: string; fixByAgentId?: string } = {},
 ): string {
   const failedLine = opts.failedAgentId
     ? `The agent who did the failed work is @${opts.failedAgentId} — assign a DIFFERENT agent to fix it. Never reassign to the same agent; a second try by the same agent is refused.\n`
+    : '';
+  const fixByLine = opts.fixByAgentId
+    ? `The Reviewer has already named @${opts.fixByAgentId} to fix this — write the corrected assignment for THAT agent. Do not reassign elsewhere unless that agent cannot do the fix.\n`
     : '';
   return (
     `TRIAGE — the Reviewer DENIED this work. It must not be dropped and must not go to the room unreviewed.\n` +
@@ -881,6 +909,7 @@ export function triagePrompt(
     `Reviewer's reason: ${reason}\n` +
     `Your job: list the specific denial issues first (numbered, one per problem in the Reviewer's reason), then decide which agent should fix them, then hand back a corrected assignment.\n` +
     failedLine +
+    fixByLine +
     `Verify any factual claim in the corrected assignment against the live repo with repo_read before you write it — never copy a claim out of a document. ${DOCS_RULE}\n` +
     `Check ONLY the paths named in the Reviewer's reason (at most two repo_read calls) — then stop reading and answer. Do not browse the repo.\n` +
     `Reply in this exact format:\n` +
@@ -923,7 +952,7 @@ export async function gateRound(
   draft: string,
   target: RunnerAgent,
   deps: AssignmentGateDeps,
-): Promise<AssignmentGateResult & { denied?: boolean }> {
+): Promise<AssignmentGateResult & { denied?: boolean; fixByAgentId?: string }> {
   const optimizer = deps.agentsById.get('agent-prompt-engineer');
   const reviewer = deps.agentsById.get('agent-reviewer');
   if (!optimizer) {
@@ -957,7 +986,7 @@ export async function gateRound(
     return { ok: false, reason: 'reviewer unavailable' };
   }
   if (verdict.decision === 'deny') {
-    return { ok: false, denied: true, reason: verdict.reason };
+    return { ok: false, denied: true, reason: verdict.reason, fixByAgentId: verdict.fixByAgentId };
   }
   deps.emit(`orchestrator gate: @${target.name} — APPROVED by Reviewer — ${verdict.reason}`);
   return { ok: true, prompt: optimized, agentId: target.id };
@@ -988,7 +1017,7 @@ export async function gateOrchestratorAssignment(
   }
   let triageReply: string;
   try {
-    triageReply = await deps.dispatch(triage, triagePrompt(draft, first.reason ?? ''), deps.channelId);
+    triageReply = await deps.dispatch(triage, triagePrompt(draft, first.reason ?? '', { fixByAgentId: first.fixByAgentId }), deps.channelId);
   } catch (err) {
     deps.emit(
       `orchestrator gate: @${target.name} — triage dispatch FAILED (${err instanceof Error ? err.message : String(err)}) — assignment NOT sent`,
@@ -1046,6 +1075,10 @@ export interface TriageReworkDeps {
   jobId?: string;
   /** Stage whose work the rework redid (usually the denied stage's context stage). */
   reworkStage?: JobStage;
+  /** Agent the Reviewer named to fix this work (FIX BY clause in the verdict). When valid, the Reviewer's call wins over triage's pick. */
+  preferredAgentId?: string;
+  /** Corrected assignment to route when triage's reply is unreadable — the item is routed to the Reviewer-named fixer instead of being dropped. */
+  fallbackPrompt?: string;
 }
 
 export async function runTriageRework(
@@ -1055,11 +1088,35 @@ export async function runTriageRework(
   deps: TriageReworkDeps,
 ): Promise<{ ok: boolean; agentId?: string; reason?: string }> {
   const parsed = parseTriageReply(triageReply);
+  // The Reviewer's named fixer (FIX BY clause in the verdict) wins over
+  // triage's pick — the Reviewer is the sole decision-maker; triage's
+  // job is the corrected assignment, not re-picking the agent. A named
+  // fixer equal to the failed agent is not valid: the failed agent
+  // never gets the fix.
+  const preferred =
+    deps.preferredAgentId && deps.preferredAgentId !== failedAgentId
+      ? deps.agentsById.get(deps.preferredAgentId)
+      : undefined;
+  let assignment: { agentId: string; prompt: string };
   if (!parsed) {
-    deps.emit(`${contextLabel}: triage reply unreadable — rework NOT sent (item stays parked)`);
-    return { ok: false, reason: 'triage reply unreadable' };
+    if (preferred && deps.fallbackPrompt?.trim()) {
+      // Triage could not be parsed — but the Reviewer already named the
+      // fixer, so route the fallback assignment to that agent instead of
+      // dropping the item. A dropped denial is how jobs sat parked for
+      // 122+ hours.
+      deps.emit(`${contextLabel}: triage reply unreadable — routing the Reviewer-named fixer @${preferred.name} with a fallback assignment instead of dropping the item`);
+      assignment = { agentId: preferred.id, prompt: deps.fallbackPrompt };
+    } else {
+      deps.emit(`${contextLabel}: triage reply unreadable — rework NOT sent (item stays parked)`);
+      return { ok: false, reason: 'triage reply unreadable' };
+    }
+  } else if (preferred && parsed.agentId !== preferred.id) {
+    deps.emit(`${contextLabel}: Reviewer named @${preferred.name} to fix this — using that agent with triage's corrected assignment (triage named @${parsed.agentId})`);
+    assignment = { agentId: preferred.id, prompt: parsed.prompt };
+  } else {
+    assignment = parsed;
   }
-  let reassignee = deps.agentsById.get(parsed.agentId);
+  let reassignee = deps.agentsById.get(assignment.agentId);
   if (!reassignee) {
     // A weak model may invent an agent id that does not exist (Nov 27,
     // 2026: nemotron named agent-webpage-builder, which is not a real
@@ -1068,10 +1125,10 @@ export async function runTriageRework(
     // fallback for unfixable items).
     const orchestrator = deps.agentsById.get('agent-orchestrator');
     if (!orchestrator) {
-      deps.emit(`${contextLabel}: triage named unknown agent ${parsed.agentId} — rework NOT sent`);
-      return { ok: false, reason: `triage named unknown agent ${parsed.agentId}` };
+      deps.emit(`${contextLabel}: triage named unknown agent ${assignment.agentId} — rework NOT sent`);
+      return { ok: false, reason: `triage named unknown agent ${assignment.agentId}` };
     }
-    deps.emit(`${contextLabel}: triage named unknown agent ${parsed.agentId} — falling back to @Orchestrator to re-draft`);
+    deps.emit(`${contextLabel}: triage named unknown agent ${assignment.agentId} — falling back to @Orchestrator to re-draft`);
     reassignee = orchestrator;
   }
   if (failedAgentId && reassignee.id === failedAgentId) {
@@ -1086,7 +1143,7 @@ export async function runTriageRework(
     deps.emit(`${contextLabel}: triage reassigned to the same agent that failed it — falling back to @Orchestrator to re-draft`);
     reassignee = orchestrator;
   }
-  const gated = await gateRound(parsed.prompt, reassignee, {
+  const gated = await gateRound(assignment.prompt, reassignee, {
     dispatch: deps.dispatch,
     dispatchReview: deps.dispatchReview,
     agentsById: deps.agentsById,
@@ -1108,7 +1165,7 @@ export async function runTriageRework(
   }
   try {
     const reworkStartedAt = Date.now();
-    const targetReply = await deps.dispatch(reassignee, gated.prompt ?? parsed.prompt, deps.channelId);
+    const targetReply = await deps.dispatch(reassignee, gated.prompt ?? assignment.prompt, deps.channelId);
     recordChannelMessage(deps.state, {
       channelId: deps.channelId,
       agentId: reassignee.id,
@@ -1131,7 +1188,7 @@ export async function runTriageRework(
           jobId: job.id,
           stage: deps.reworkStage,
           agentId: reassignee.id,
-          prompt: gated.prompt ?? parsed.prompt,
+          prompt: gated.prompt ?? assignment.prompt,
           status: 'ok',
           output: targetReply.slice(0, 8000),
           conversationId: deps.channelId,
@@ -2290,12 +2347,17 @@ export async function processDue(
       state.triageRecovery[job.id] = nowMs;
       recoveries += 1;
       try {
+        const deniedItem = `Stage "${plan.stage}" of job "${job.name}": ${plan.prompt}\nExpected output: ${plan.expectedOutput}`;
+        // A denial recorded after the FIX BY change names its fixer in
+        // the reason — the recovery routes the rework to that agent
+        // instead of asking triage to pick again.
+        const fixBy = parseFixByAgentId(denied.reason);
         const triageReply = await dispatch(
           triage,
           triagePrompt(
-            `Stage "${plan.stage}" of job "${job.name}": ${plan.prompt}\nExpected output: ${plan.expectedOutput}`,
+            deniedItem,
             denied.reason,
-            { failedAgentId: plan.agentId },
+            { failedAgentId: plan.agentId, fixByAgentId: fixBy },
           ),
           job.channelId,
         );
@@ -2317,6 +2379,9 @@ export async function processDue(
           emit,
           jobId: job.id,
           reworkStage: plan.contextStages[0] ?? plan.stage,
+          preferredAgentId: fixBy,
+          fallbackPrompt:
+            `Fix stage "${plan.stage}" of job "${job.name}" — the Reviewer denied it: ${denied.reason}\nOriginal brief: ${plan.prompt}\nExpected output: ${plan.expectedOutput}`,
         });
       } catch (err) {
         emit(
@@ -2531,12 +2596,13 @@ export async function processDue(
             emit(`job ${job.name} / ${plan.stage}: NO TRIAGE AGENT CONFIGURED — denial stands, job parked`);
           } else {
             try {
+              const deniedItem = `Stage "${plan.stage}" of job "${job.name}": ${plan.prompt}\nExpected output: ${plan.expectedOutput}`;
               const triageReply = await dispatch(
                 triage,
                 triagePrompt(
-                  `Stage "${plan.stage}" of job "${job.name}": ${plan.prompt}\nExpected output: ${plan.expectedOutput}`,
+                  deniedItem,
                   verdict.reason,
-                  { failedAgentId: plan.agentId },
+                  { failedAgentId: plan.agentId, fixByAgentId: verdict.fixByAgentId },
                 ),
                 job.channelId,
               );
@@ -2558,6 +2624,13 @@ export async function processDue(
                 emit,
                 jobId: job.id,
                 reworkStage: plan.contextStages[0] ?? plan.stage,
+                // The Reviewer's verdict names the fixer (FIX BY clause) —
+                // the rework goes to that agent, and if triage's reply
+                // cannot be parsed the fallback assignment still routes
+                // there instead of dropping the denial.
+                preferredAgentId: verdict.fixByAgentId,
+                fallbackPrompt:
+                  `Fix stage "${plan.stage}" of job "${job.name}" — the Reviewer denied it: ${verdict.reason}\nOriginal brief: ${plan.prompt}\nExpected output: ${plan.expectedOutput}`,
               });
             } catch (err) {
               emit(

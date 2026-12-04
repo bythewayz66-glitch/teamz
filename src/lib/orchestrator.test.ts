@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assignmentReviewPrompt,
   createAutomationFromProposal,
+  parseFixByAgentId,
   parseOptimizedPrompt,
   parseReviewerReply,
   parseTriageReply,
   resolveMentionedAgents,
+  stageReviewPrompt,
+  triagePrompt,
   validateAutomationProposal,
   type RunnerAgent,
 } from '../../scripts/runner-lib';
@@ -133,6 +137,88 @@ describe('parseReviewerReply — one-line verdicts only', () => {
   it('rejects prose with no verdict — the runner parks the job and retries the Reviewer', () => {
     expect(parseReviewerReply('Looks fine to me, go ahead I suppose.')).toBeNull();
     expect(parseReviewerReply('')).toBeNull();
+  });
+
+  it('a DENY that names its fixer carries the fix assignment (Jesse, Dec 3 2026)', () => {
+    expect(
+      parseReviewerReply('DENY: no patch staged. — FIX BY: @agent-minimal-change-engineer'),
+    ).toEqual({
+      decision: 'deny',
+      reason: 'no patch staged. — FIX BY: @agent-minimal-change-engineer',
+      fixByAgentId: 'agent-minimal-change-engineer',
+    });
+  });
+
+  it('a DENY without FIX BY has no fix assignment', () => {
+    expect(parseReviewerReply('DENY: too risky, needs rework.')).toEqual({
+      decision: 'deny',
+      reason: 'too risky, needs rework.',
+    });
+  });
+
+  it('FIX BY without an @agent is not a fix assignment', () => {
+    expect(parseReviewerReply('DENY: no patch staged. FIX BY: minimal-change-engineer')).toEqual({
+      decision: 'deny',
+      reason: 'no patch staged. FIX BY: minimal-change-engineer',
+    });
+  });
+});
+
+describe('parseFixByAgentId — the Reviewer-named fixer survives in the recorded reason', () => {
+  it('extracts the named agent from a verdict reason', () => {
+    expect(parseFixByAgentId('no patch staged. — FIX BY: @agent-minimal-change-engineer')).toBe(
+      'agent-minimal-change-engineer',
+    );
+  });
+
+  it('returns undefined when the reason names no fixer', () => {
+    expect(parseFixByAgentId('too risky, needs rework.')).toBeUndefined();
+    expect(parseFixByAgentId('')).toBeUndefined();
+  });
+});
+
+describe('stageReviewPrompt and assignmentReviewPrompt — a denial must name its fixer', () => {
+  it('the stage review tells the Reviewer to name the fixing agent on DENY', () => {
+    const prompt = stageReviewPrompt(
+      {
+        id: 'job-1',
+        name: 'Job',
+        channelId: 'conv-build-room',
+        stages: [{ stage: 'build', agentId: 'agent-atlas', prompt: 'Build it.', expectedOutput: 'Built.' }],
+        currentStageIndex: 0,
+        status: 'active',
+        runs: [],
+        schedule: { kind: 'manual' },
+      } as never,
+      { stage: 'build', agentId: 'agent-atlas', prompt: 'Build it.', expectedOutput: 'Built.' } as never,
+      false,
+    );
+    expect(prompt).toContain('FIX BY: @<agent-id>');
+    expect(prompt).toContain('just denying does no good');
+  });
+
+  it('the assignment review tells the Reviewer to name the fixing agent on DENY', () => {
+    const prompt = assignmentReviewPrompt(
+      '@QA Tester write the test plan.',
+      { id: 'agent-qa-tester', name: 'QA Tester', endpointUrl: '', model: '' } as never,
+    );
+    expect(prompt).toContain('FIX BY: @<agent-id>');
+    expect(prompt).toContain('just denying does no good');
+  });
+
+  it('triagePrompt tells triage the Reviewer already named the fixer', () => {
+    const prompt = triagePrompt('Do the thing.', 'No patch staged.', {
+      failedAgentId: 'agent-atlas',
+      fixByAgentId: 'agent-minimal-change-engineer',
+    });
+    expect(prompt).toContain('The Reviewer has already named @agent-minimal-change-engineer');
+    expect(prompt).toContain('write the corrected assignment for THAT agent');
+  });
+
+  it('triagePrompt without a named fixer is unchanged', () => {
+    const prompt = triagePrompt('Do the thing.', 'No patch staged.', { failedAgentId: 'agent-atlas' });
+    expect(prompt).not.toContain('already named');
+    expect(prompt).toContain('@agent-atlas');
   });
 });
 

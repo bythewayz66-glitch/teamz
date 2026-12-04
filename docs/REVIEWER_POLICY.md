@@ -109,8 +109,12 @@ gauntlet on it. It never approves anything by itself.
    agent with one instruction: you are the SOLE decision-maker for this
    stage — there is no other approver, no human approval, no escalation,
    no one else to route it to; reply with exactly one line,
-   `APPROVE: <reason>` or `DENY: <reason>`. The request carries the
-   completed stage outputs (`reviewContext` in
+   `APPROVE: <reason>` or `DENY: <reason> — FIX BY: @<agent-id>`. On a
+   denial the Reviewer MUST name the agent who has to fix it — the
+   agent whose skills match the fix, never the agent who did the failed
+   work. A denial with no fix assignment leaves the work stuck: just
+   denying does no good, the work has to be reworked. The request
+   carries the completed stage outputs (`reviewContext` in
    `scripts/runner-lib.ts`), so the Reviewer judges the actual work —
    e.g. the staged patch summary from the implement stage — not just
    the stage description. High-stakes requests are marked
@@ -130,14 +134,18 @@ gauntlet on it. It never approves anything by itself.
    claim in the corrected assignment against the live repo. Then the
    rework is routed **inline, in the same tick** — through one gate
    round (Prompt Engineer → Reviewer) and, on approval, dispatched
-   to the reassigned agent in the channel. This does NOT wait for the
-   Orchestrator's triage cron: on Nov 27, 2026 that cron failed ~16
-   times on Gemini 429s and denied jobs piled up unassigned. A second
-   denial means the rework is NOT sent — it is recorded as a `kind:
-   'gate'` message. The job stays parked either way — a denied stage
-   never re-runs on its own, and triage never un-parks it. If there
-   is no Triage Agent configured, the denial is logged and the job
-   parks; nothing is sent anywhere.
+   to the reassigned agent in the channel. The agent the Reviewer
+   named in its verdict (`FIX BY: @<agent-id>`) is the one the rework
+   goes to — the Reviewer's call wins over triage's pick, and if
+   triage's reply cannot be parsed the fallback assignment still
+   routes to the Reviewer-named fixer instead of dropping the item.
+   This does NOT wait for the Orchestrator's triage cron: on Nov 27,
+   2026 that cron failed ~16 times on Gemini 429s and denied jobs
+   piled up unassigned. A second denial means the rework is NOT sent
+   — it is recorded as a `kind: 'gate'` message. The job stays parked
+   either way — a denied stage never re-runs on its own, and triage
+   never un-parks it. If there is no Triage Agent configured, the
+   denial is logged and the job parks; nothing is sent anywhere.
 6. **Parked-job triage recovery** — a job parked behind a denied
    approval gets its triage re-run by the runner itself (at most 2
    recoveries per tick, at most once per job per 6h), because the

@@ -104,6 +104,20 @@ record (newest 50 always kept) so cron chatter can never bury them:
 on Nov 27, 2026 the 200-message cap buried every triage item and
 `room_read` showed the Orchestrator nothing to assign.
 
+## Need-based jobs — a dream is an idea, a job is work (Jesse, Dec 3 2026)
+
+Sending a need to dreamz is NOT the same thing as assigning the work.
+When the Orchestrator spots a mem20 need no job covers — a gap, a
+missing capability, a recurring pain — it does BOTH: it writes the
+needs file for dreamz (see DREAMZ SEEDING in its system prompt), AND
+it creates the need-based job itself: it works out which agent's
+skills match the work (via `room_read {"what": "agents", "role":
+"<keyword>"}`) and assigns it in the Build Room by @mentioning that
+agent, with a clear brief and the expected output. That @mention IS
+the job: the runner dispatches the agent with the brief. A need with
+no agent assigned is a need the Orchestrator has not finished
+handling — never a dream alone, never unassigned.
+
 ## The Orchestrator's output reaches the room
 
 Every cron reply is recorded as a channel message in the runner state

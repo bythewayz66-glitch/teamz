@@ -136,6 +136,16 @@ describe('UI seed — mock.ts matches the roster exactly', () => {
     expect(mockText).toContain("'agent-orchestrator',\n    ),");
   });
 
+  it('the Orchestrator creates need-based jobs directly, not only dreams (Jesse, Dec 3 2026)', () => {
+    // A dream is an idea; a job is concrete work for a matching agent.
+    // The Orchestrator must do both: seed the need to dreamz AND assign
+    // the job himself by @mention.
+    expect(mockText).toContain('NEED-BASED JOBS');
+    expect(mockText).toContain('sending a need to dreamz is NOT the same thing as assigning the work');
+    expect(mockText).toContain('That @mention IS the job');
+    expect(mockText).toContain('never leave a need as a dream alone');
+  });
+
   it('every new agent has skills and the tool set', () => {
     // The 4 original agents are defined by id constant (AGENT_SCOUT, …);
     // every other roster agent uses its literal id.
