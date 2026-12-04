@@ -112,7 +112,7 @@ describe('processDue — supervisor mention flow (LLM-to-runtime rewrite, Dec 3 
     expect(fired.some((f) => f.includes('orchestrator gate: @QA Tester — APPROVED — ready for the room'))).toBe(true);
   });
 
-  it('the Orchestrator cron no longer dispatches — it is retired, log-only, and records a gate message', async () => {
+  it('the Orchestrator cron no longer dispatches — it is retired, log-only, and posts nothing to the room', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [agent('agent-orchestrator', 'Orchestrator'), agent('agent-qa-tester', 'QA Tester')],
@@ -141,10 +141,13 @@ describe('processDue — supervisor mention flow (LLM-to-runtime rewrite, Dec 3 
     expect(out.cronJobs[0].runs[0].ok).toBe(true);
     expect(out.cronJobs[0].runs[0].detail).toContain('retired');
     expect(fired.some((f) => f.includes('retired — needs routed by the need router'))).toBe(true);
+    // The retirement is recorded in the cron run history and the runner
+    // log only — nothing goes to the room. The retired gate message used
+    // to flood the Build Room (and, via supervisor quotes, Slack); the
+    // agents complained Dec 4 2026 and the room post was removed.
     const gates = out.channelMessages.filter((m) => m.kind === 'gate');
-    expect(gates).toHaveLength(1);
-    expect(gates[0].agentId).toBe('agent-orchestrator');
-    expect(gates[0].text).toContain('retired');
+    expect(gates).toHaveLength(0);
+    expect(out.channelMessages).toHaveLength(0);
   });
 
   it('assigns at most 2 mentioned agents per supervisor run — the rest stay in the room for the next run (Nov 27, 2026 fleet slowdown)', async () => {

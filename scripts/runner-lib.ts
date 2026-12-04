@@ -3596,8 +3596,11 @@ export async function processDue(
     // (LLM-to-runtime rewrite, Dec 3 2026): the need router (routeNeeds,
     // run at the top of this tick) does its work now. The cron entry
     // stays for one week in log-only mode — it is marked run and
-    // recorded, never dispatched — so the room goes quiet by design,
-    // not by accident, and the entry can be deleted once the router has
+    // recorded, never dispatched — and it posts NOTHING to the room: the
+    // retirement is recorded in the cron run history and the runner log
+    // only. (It used to post a "cron retired" gate message to the room
+    // on every firing; the agents complained, Dec 4 2026, and the room
+    // post was removed.) The entry can be deleted once the router has
     // proven itself. It does not count against the per-tick cron cap:
     // it dispatches nothing.
     if (cron.agentId === 'agent-orchestrator') {
@@ -3606,13 +3609,6 @@ export async function processDue(
         { ts: nowMs, ok: true, detail: 'retired: needs routed by the need router (routeNeeds), no Orchestrator dispatch' },
       );
       state.cronJobs = state.cronJobs.map((j) => (j.id === cron.id ? retired : j));
-      recordChannelMessage(state, {
-        channelId: cron.channelId ?? BUILD_ROOM_CHANNEL_ID,
-        agentId: 'agent-orchestrator',
-        agentName: 'Orchestrator',
-        kind: 'gate',
-        text: 'Orchestrator cron retired — needs are routed by the need router (routeNeeds) now; no Orchestrator dispatch this run.',
-      });
       emit(`cron ${cron.name}: retired — needs routed by the need router, no Orchestrator dispatch`);
       continue;
     }
