@@ -304,15 +304,15 @@ describe('queue drain at the current spacing', () => {
     expect(q.dueJobs).toBe(2);
     expect(q.queued).toBe(4);
     expect(q.slots).toBe(2);
-    expect(q.drainMinMs).toBe(2 * 900_000);
-    expect(q.drainMaxMs).toBe(2 * (900_000 + 330_000));
+    expect(q.drainMinMs).toBe(2 * 180_000);
+    expect(q.drainMaxMs).toBe(2 * (180_000 + 330_000));
     expect(q.neverRunJobs).toBe(2);
     expect(q.totalJobs).toBe(3);
   });
 
   it('a longer spacing lengthens the drain; the same queue is shown for both', () => {
     const r = snap({ jobs: [job('1')] });
-    const now900 = queueDrain({ runner: r, now: NOW });
+    const now900 = queueDrain({ runner: r, now: NOW, gapMs: 900_000 });
     const now1800 = queueDrain({ runner: r, now: NOW, gapMs: 1_800_000 });
     expect(now900.slots).toBe(1);
     expect(now1800.drainMinMs).toBe(2 * now900.drainMinMs);
