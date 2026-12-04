@@ -486,6 +486,170 @@ describe('room_read', () => {
   });
 });
 
+describe('room_write (Jesse, Dec 4, 2026 — create the missing room write tool and give it to everyone)', () => {
+  // Same throwaway state file as the room_read tests.
+  function writeRoomState(): void {
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        agents: [
+          { id: 'agent-backend-architect', name: 'Backend Architect', endpointUrl: 'http://127.0.0.1:8897/chat', model: 'kilo-auto/free', provider: 'kilo' },
+          { id: 'agent-qa-tester', name: 'QA Tester', endpointUrl: 'http://127.0.0.1:8897/chat', model: 'qwen/qwen3.8-27b', provider: 'groq' },
+          { id: 'agent-orchestrator', name: 'Orchestrator', endpointUrl: 'http://127.0.0.1:8897/chat', model: 'kilo-auto/free', provider: 'kilo' },
+        ],
+        jobs: [],
+        triggers: [],
+        approvals: [],
+        cronJobs: [],
+        channelMessages: [
+          { id: 'msg-1', channelId: 'conv-build-room', agentId: 'agent-triage', agentName: 'Triage Agent', kind: 'triage', text: 'Triage for denied build of "Verify" (Reviewer: too risky): REASSIGN: @agent-backend-architect — fix the auth check and resubmit.', ts: 1000 },
+        ],
+        rateLimitRescues: [],
+        rateLimitBackoff: {},
+      }),
+      'utf-8',
+    );
+  }
+
+  function readMessages(): Array<{ id: string; channelId: string; agentId: string; agentName: string; kind: string; text: string; ts: number }> {
+    return JSON.parse(readFileSync(statePath, 'utf-8')).channelMessages;
+  }
+
+  it('posts a message and it lands in the room record room_read reads', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool(
+      'room_write',
+      JSON.stringify({ text: 'Build is green — moving on.' }),
+      { agentId: 'agent-orchestrator', agentName: 'Orchestrator' },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('posted to the Build Room as msg-');
+    const messages = readMessages();
+    expect(messages).toHaveLength(2);
+    const posted = messages[1];
+    expect(posted.channelId).toBe('conv-build-room');
+    expect(posted.agentId).toBe('agent-orchestrator');
+    expect(posted.agentName).toBe('Orchestrator');
+    expect(posted.text).toBe('Build is green — moving on.');
+    // And room_read sees it.
+    const read = await endpoint.executeTool('room_read', JSON.stringify({ what: 'room' }));
+    expect(read.output).toContain('Build is green');
+  });
+
+  it('@mentioning a known agent records kind mention and names the agent', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool(
+      'room_write',
+      JSON.stringify({ text: '@agent-qa-tester — test the new login page and report back.' }),
+      { agentId: 'agent-orchestrator', agentName: 'Orchestrator' },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('kind mention');
+    expect(res.output).toContain('QA Tester');
+    const posted = readMessages()[1];
+    expect(posted.kind).toBe('mention');
+  });
+
+  it('a plain post from the Orchestrator records kind orchestrator', async () => {
+    writeRoomState();
+    await endpoint.executeTool('room_write', JSON.stringify({ text: 'No unassigned work right now.' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(readMessages()[1].kind).toBe('orchestrator');
+  });
+
+  it('a plain post from a supervisor records kind supervisor', async () => {
+    writeRoomState();
+    await endpoint.executeTool('room_write', JSON.stringify({ text: 'Quality queue is clear.' }), {
+      agentId: 'agent-supervisor-quality',
+      agentName: 'Quality Supervisor',
+    });
+    expect(readMessages()[1].kind).toBe('supervisor');
+  });
+
+  it('a post with no caller context still lands, as kind cron', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool('room_write', JSON.stringify({ text: 'Hello room.' }));
+    expect(res.ok).toBe(true);
+    const posted = readMessages()[1];
+    expect(posted.kind).toBe('cron');
+    expect(posted.agentName).toBe('Unknown agent');
+  });
+
+  it('missing or empty text is refused, not posted', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool('room_write', JSON.stringify({}), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain('room_write needs');
+    expect(readMessages()).toHaveLength(1);
+    const blank = await endpoint.executeTool('room_write', JSON.stringify({ text: '   ' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(blank.ok).toBe(false);
+    expect(readMessages()).toHaveLength(1);
+  });
+
+  it('invalid JSON and an unknown kind are refused, not posted', async () => {
+    writeRoomState();
+    const bad = await endpoint.executeTool('room_write', 'not json{', {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(bad.ok).toBe(false);
+    expect(bad.output).toContain('room_write needs a JSON object');
+    const kind = await endpoint.executeTool('room_write', JSON.stringify({ text: 'Hi.', kind: 'shout' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(kind.ok).toBe(false);
+    expect(kind.output).toContain('unknown kind');
+    expect(readMessages()).toHaveLength(1);
+  });
+
+  it('text over 4000 chars is truncated to 4000', async () => {
+    writeRoomState();
+    await endpoint.executeTool('room_write', JSON.stringify({ text: 'x'.repeat(5000) }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(readMessages()[1].text).toHaveLength(4000);
+  });
+
+  it('appears in the tool inventory only for agents allowed to call it', () => {
+    expect(endpoint.inventoryText(['room_read', 'room_write'])).toContain('room_write');
+    expect(endpoint.inventoryText(['room_read'])).not.toContain('room_write');
+  });
+
+  it('is declared in OPENAI_TOOLS, so the model can actually call it', () => {
+    const declared = new Set(
+      endpoint.openaiToolsFor(['room_write']).map((t: { function: { name: string } }) => t.function.name),
+    );
+    expect(declared.has('room_write')).toBe(true);
+  });
+
+  it('the roomwrite alias resolves to room_write', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool('roomwrite', JSON.stringify({ text: 'Via alias.' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.tool).toBe('room_write');
+    expect(readMessages()).toHaveLength(2);
+  });
+
+  it('the permission gate refuses it for agents without room_write', () => {
+    expect(endpoint.isToolAllowed('room_write', ['room_read'])).toBe(false);
+    expect(endpoint.isToolAllowed('room_write', ['room_read', 'room_write'])).toBe(true);
+  });
+});
+
 describe('usage tracking (Jesse, Nov 26, 2026 — exact daily totals, not estimates)', () => {
   const usagePath = join(dir, 'usage-daily.json');
 
@@ -1271,7 +1435,7 @@ describe('context accounting (teamz #30)', () => {
 describe('free-API prompt cap (Jesse, Nov 28, 2026 — Pollinations 413, fleet-wide)', () => {
   const { truncateForFreeTier, FREE_PROMPT_CHAR_LIMIT, openaiToolsFor } = endpoint;
   // A real dispatch declares only the tools the agent may call (Dec 1,
-  // 2026 — the full 113-declaration registry is ~31k chars and would
+  // 2026 — the full 114-declaration registry is ~31k chars and would
   // blow the cap on its own, so the cap is measured against the
   // filtered set, exactly as the dispatch does).
   const tools = openaiToolsFor(['room_read', 'calculator', 'wikipedia', 'weather', 'repo_read', 'stage_patch']);
@@ -1334,6 +1498,7 @@ describe('tool declarations (Jesse, Nov 28, 2026 — the Orchestrator was told t
       expect((TOOL_NAMES as string[])).toContain(name);
     }
     expect(declared.has('room_read')).toBe(true);
+    expect(declared.has('room_write')).toBe(true);
     expect(declared.has('repo_read')).toBe(true);
     expect(declared.has('stage_patch')).toBe(true);
     expect(declared.has('fetch_url')).toBe(true);

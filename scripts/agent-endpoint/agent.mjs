@@ -710,6 +710,112 @@ export function runRoomRead(args) {
   return lines.join('\n');
 }
 
+/**
+ * Post a message to the Build Room (conv-build-room) in the runner state.
+ * This is the write half of room_read, which did not exist until Dec 4,
+ * 2026 (Jesse: "If they dont exist create them and give them to
+ * everyone") — the Orchestrator's prompt orders it to assign work "by
+ * @mentioning that agent in the Build Room", and the supervisors assign
+ * the same way, but no agent had any tool that could write to the room,
+ * so assignments "did NOT reach the room" (gate items) and the room only
+ * ever showed the runner's own gate noise. The message lands in the same
+ * channelMessages record room_read reads, with the same id format, the
+ * same 4000-char cap, and the same trim (newest 50 triage/gate, newest
+ * 200 others) as the runner's recordChannelMessage, so the room never
+ * grows unboundedly. The runner's merge-save is append-only for
+ * channelMessages by id, so a message written here survives the next
+ * tick's save. Same load-mutate-save pattern as reassign_agent and the
+ * /automations route — the whole write is synchronous, so the window is
+ * sub-millisecond.
+ *
+ * Args JSON: {"text": "<message, may @mention an agent by name or
+ * @agent-id>", "kind" (optional: one of the room kinds)}.
+ * - kind defaults to "mention" when the text @mentions an agent in the
+ *   runner state, else the caller's role kind ("orchestrator" for the
+ *   Orchestrator, "supervisor" for a supervisor, "cron" for anyone else).
+ * - The caller is identified from the tool context the /chat handler
+ *   threads through (ctx.agentId / ctx.agentName); without one the
+ *   message is recorded as an unknown agent. The @mention fan-out still
+ *   runs off the agent's reply text, as before — room_write is the
+ *   assignment reaching the room, not a new dispatch path.
+ * Returns a confirmation naming the message id and any @mentioned agents.
+ */
+const ROOM_KINDS = new Set([
+  'cron',
+  'orchestrator',
+  'supervisor',
+  'mention',
+  'researcher',
+  'resend',
+  'gate',
+  'triage',
+]);
+
+export function runRoomWrite(args, ctx) {
+  let input = {};
+  if (typeof args === 'string' && args.trim()) {
+    try {
+      input = JSON.parse(args);
+    } catch {
+      throw new Error('room_write needs a JSON object like {"text": "@agent-qa-tester — ..."}');
+    }
+  }
+  const text = typeof input.text === 'string' ? input.text.trim() : '';
+  if (!text) {
+    throw new Error('room_write needs {"text": "<message to post to the Build Room>"} — text was missing or empty');
+  }
+  let state;
+  try {
+    state = loadRunnerStateJson();
+  } catch (err) {
+    throw new Error(`room_write: cannot read runner state — ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const agents = Array.isArray(state.agents) ? state.agents : [];
+  const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // @mentions that resolve to a real agent, by name or @agent-id
+  // (case-insensitive; longest name wins is the UI parser's rule, but a
+  // post that names two agents genuinely mentions both).
+  const mentioned = [];
+  for (const a of agents) {
+    const name = String(a.name ?? '').trim();
+    const id = String(a.id ?? '').trim();
+    if (name && new RegExp(`@${escapeRegExp(name)}(?![A-Za-z0-9_-])`, 'i').test(text)) mentioned.push(a);
+    else if (id && new RegExp(`@${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'i').test(text)) mentioned.push(a);
+  }
+  const callerId = String(ctx?.agentId ?? input.agentId ?? '').trim();
+  const callerName = String(ctx?.agentName ?? input.agentName ?? '').trim() || 'Unknown agent';
+  let kind = typeof input.kind === 'string' ? input.kind.trim() : '';
+  if (kind && !ROOM_KINDS.has(kind)) {
+    throw new Error(`room_write: unknown kind ${JSON.stringify(kind)} — use one of ${[...ROOM_KINDS].join(', ')}`);
+  }
+  if (!kind) {
+    if (mentioned.length) kind = 'mention';
+    else if (callerId === 'agent-orchestrator') kind = 'orchestrator';
+    else if (callerId.startsWith('agent-supervisor-')) kind = 'supervisor';
+    else kind = 'cron';
+  }
+  const full = {
+    id: `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    ts: Date.now(),
+    channelId: 'conv-build-room',
+    agentId: callerId || 'unknown',
+    agentName: callerName,
+    kind,
+    text: text.slice(0, 4000),
+  };
+  const next = [...(Array.isArray(state.channelMessages) ? state.channelMessages : []), full];
+  // Same trim as the runner's recordChannelMessage: newest 50
+  // triage/gate, newest 200 others, back in chronological order.
+  const indexed = next.map((m, i) => ({ m, i }));
+  const pinned = indexed.filter(({ m }) => m.kind === 'triage' || m.kind === 'gate').slice(-50);
+  const others = indexed.filter(({ m }) => m.kind !== 'triage' && m.kind !== 'gate').slice(-200);
+  state.channelMessages = [...pinned, ...others]
+    .sort((a, b) => a.m.ts - b.m.ts || a.i - b.i)
+    .map(({ m }) => m);
+  saveRunnerStateJson(state);
+  return `posted to the Build Room as ${full.id} (kind ${kind}${mentioned.length ? `, @mentioned ${mentioned.map((a) => a.name).join(', ')}` : ''})`;
+}
+
 /* --- mem20 toolchest gateway (Jesse, Nov 28, 2026) ---------------------- */
 /*
  * The agents only had wikipedia/weather/calculator — three tools each,
@@ -4760,6 +4866,17 @@ const TOOL_DEFS = [
     run: async (args) => runRoomRead(args),
   },
   {
+    name: 'room_write',
+    description:
+      'Post a message to the Build Room (conv-build-room) — the write half of room_read. ' +
+      'Use it to assign work by @mentioning an agent by name or @agent-id with a clear brief, or to report a delivery. ' +
+      'The message lands in the room record room_read reads, so the next triage run can see it. ' +
+      'Args must be a JSON object: {"text": "<message, may @mention an agent>", "kind" (optional: one of cron, orchestrator, supervisor, mention, researcher, resend, gate, triage — defaults to "mention" when the text @mentions an agent, else your role kind)}. ' +
+      'Text is capped at 4000 chars.',
+    usage: 'a JSON object, e.g. {"text": "@agent-qa-tester — test the new login page and report back"}',
+    run: async (args, ctx) => runRoomWrite(args, ctx),
+  },
+  {
     name: 'toolchest_search',
     description:
       'Search the mem20 tool catalog (527 tools) by keyword and/or domain — the gateway that gives Teamz agents the mem20 toolchest. ' +
@@ -4825,6 +4942,8 @@ const TOOL_ALIASES = {
   stagepatch: 'stage_patch',
   roomread: 'room_read',
   readroom: 'room_read',
+  roomwrite: 'room_write',
+  writeroom: 'room_write',
   fetchurl: 'fetch_url',
   fetch: 'fetch_url',
   toolchestsearch: 'toolchest_search',
@@ -4876,9 +4995,11 @@ export function isToolAllowed(name, permissions) {
 /**
  * Run one tool. Never throws: an unknown tool, a network failure, or a
  * tool-side error all come back as { ok: false, output } so the loop can
- * feed the failure to the model as an observation.
+ * feed the failure to the model as an observation. `ctx` (optional) is
+ * the calling agent ({ agentId, agentName }) — only room_write uses it,
+ * to record who posted to the room.
  */
-export async function executeTool(name, args) {
+export async function executeTool(name, args, ctx) {
   const def = resolveToolName(name);
   if (!def) {
     return {
@@ -4891,7 +5012,7 @@ export async function executeTool(name, args) {
     log(`tool alias: "${name}" resolved to "${def.name}"`);
   }
   try {
-    const output = await def.run(args);
+    const output = await def.run(args, ctx);
     return { ok: true, output, tool: def.name };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -5658,7 +5779,7 @@ export async function runToolLoop(propose, opts = {}) {
       log(`tool loop: iteration ${i} tool=${action.tool} PERMISSION DENIED`);
       continue;
     }
-    const result = await executeTool(action.tool, action.args);
+    const result = await executeTool(action.tool, action.args, opts.toolCtx);
     const observation = `[tool ${action.tool}] ${result.output.slice(0, 1200)}`;
     observations.push(observation);
     if (result.ok) lastToolObservation = observation;
@@ -5827,6 +5948,7 @@ const OBJECT_ARG_TOOLS = new Set([
   'repo_read',
   'stage_patch',
   'room_read',
+  'room_write',
   'create_automation',
   'add_provider',
   'reassign_agent',
@@ -6225,6 +6347,21 @@ export const OPENAI_TOOLS = [
         type: 'object',
         properties: {
           args: { type: 'string', description: 'The JSON object for the room read' },
+        },
+        required: ['args'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'room_write',
+      description:
+        'Post a message to the Build Room (conv-build-room) — the write half of room_read. Assign work by @mentioning an agent by name or @agent-id with a clear brief, or report a delivery. The message lands in the room record room_read reads. Args is a JSON object with text (the message, may @mention an agent) and optional kind (one of cron, orchestrator, supervisor, mention, researcher, resend, gate, triage — defaults to "mention" when the text @mentions an agent, else your role kind). Text is capped at 4000 chars.',
+      parameters: {
+        type: 'object',
+        properties: {
+          args: { type: 'string', description: 'The JSON object for the room write' },
         },
         required: ['args'],
       },
@@ -7670,7 +7807,7 @@ export const OPENAI_TOOLS = [
 /**
  * The function-calling declarations the model actually receives for one
  * dispatch (Dec 1, 2026 — the 100-tool build): only the tools that agent
- * is allowed to call. The full OPENAI_TOOLS registry is 113 declarations
+ * is allowed to call. The full OPENAI_TOOLS registry is 114 declarations
  * (~31k chars) — sending all of them on every call would blow the 14k
  * free-API prompt cap before a single message is counted, and would tell
  * the model about tools it is not allowed to use. Absent or empty
@@ -8366,7 +8503,7 @@ const server = createServer(async (req, res) => {
         }
       }
       // Only the tools this agent may call are declared to the model
-      // (Dec 1, 2026 — the 100-tool build): declaring all 113 would
+      // (Dec 1, 2026 — the 100-tool build): declaring all 114 would
       // blow the 14k free-API prompt cap and tell the model about
       // tools it is not allowed to use.
       const tools = openaiToolsFor(agent?.permissions);
@@ -8384,6 +8521,8 @@ const server = createServer(async (req, res) => {
       maxIterations: effectiveMaxIterations,
       deadline,
       permissions: agent?.permissions,
+      // Caller identity for the tools that record who acted (room_write).
+      toolCtx: { agentId: agent?.id, agentName: agent?.name },
     });
     // Team brain (teamz #26): write the run back after the reply is
     // sent — fire and forget, never delaying the response. Usage stats
