@@ -77,6 +77,7 @@ function stateWith(cycles: Cycle[]): LoopState {
     cycles: {},
     digests: [],
     pending_enforcements: [],
+    enforcement_ticks_since_apply: 0,
     stuck_seeds: {},
     pending_dream_runs: [],
     dreamwork_created: {},

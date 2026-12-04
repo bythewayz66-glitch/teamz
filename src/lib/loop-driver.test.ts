@@ -16,6 +16,8 @@ import {
   consumeNeedFile,
   countConsecutiveFailedRuns,
   detectStuckJobs,
+  emptyState,
+  ENFORCEMENT_BATCH_TICKS,
   failureFingerprint,
   loadState,
   LOOP_STAGES,
@@ -153,6 +155,9 @@ function harness(): Harness {
     dreamIterationsFn: async () => 0,
     liveCheckFn: async () => ({ ok: true, detail: 'live verification ok' }),
     applyEditsFn: async (edits) => ({ applied: edits, backupPath: null, detail: 'applied' }),
+    // Immediate enforcement by default in tests; the batching tests
+    // below override this with explicit windows.
+    enforcementBatchTicks: 1,
     ...extra,
   });
   return { root, stateDir, deploysDir, failuresDir, needsDir, log, options };
@@ -628,6 +633,83 @@ describe('loop driver — failure path', () => {
     const { summary } = await tick(h.options());
     expect(summary.errors.length).toBe(1);
     expect(summary.cycles_new).toBe(1);
+  });
+});
+
+describe('loop driver — enforcement batching', () => {
+  function seedEnforcements(count: number, counter = 0): void {
+    const state = emptyState();
+    state.pending_enforcements = Array.from({ length: count }, (_, i) => ({
+      job_id: `job-batch-${i}`,
+      status: 'failed' as const,
+      reason: 'test',
+      first_seen: '2026-12-03T00:00:00.000Z',
+    }));
+    state.enforcement_ticks_since_apply = counter;
+    saveState(h.stateDir, state);
+  }
+
+  function countingApply(): ReturnType<typeof vi.fn> {
+    return vi.fn(async (edits: RunnerEdit[]) => ({
+      applied: edits,
+      backupPath: null,
+      detail: 'applied',
+    }));
+  }
+
+  it('the production batch window is six ticks (30 min)', () => {
+    expect(ENFORCEMENT_BATCH_TICKS).toBe(6);
+  });
+
+  it('defers a queued enforcement until the batch window, then applies it and resets the counter', async () => {
+    const applyEditsFn = countingApply();
+    seedEnforcements(1);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBe(1);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBe(2);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).toHaveBeenCalledTimes(1);
+    expect(applyEditsFn.mock.calls[0]?.[0]).toEqual([{ jobId: 'job-batch-0', status: 'failed' }]);
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBe(0);
+    expect(loadState(h.stateDir).pending_enforcements).toEqual([]);
+  });
+
+  it('applies early when the edit threshold is reached', async () => {
+    const applyEditsFn = countingApply();
+    seedEnforcements(2);
+    await tick(
+      h.options({ applyEditsFn, enforcementBatchTicks: 6, enforcementBatchMaxEdits: 2 }),
+    );
+    expect(applyEditsFn).toHaveBeenCalledTimes(1);
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBe(0);
+  });
+
+  it('applies on the first tick after a quiet stretch longer than the window', async () => {
+    const applyEditsFn = countingApply();
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).not.toHaveBeenCalled();
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBe(3);
+    seedEnforcements(1, 3);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries at once after a failed apply instead of deferring for another window', async () => {
+    const applyEditsFn = countingApply();
+    applyEditsFn.mockRejectedValueOnce(new Error('systemctl stop failed'));
+    seedEnforcements(1, 3);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).toHaveBeenCalledTimes(1);
+    expect(loadState(h.stateDir).pending_enforcements.length).toBe(1);
+    expect(loadState(h.stateDir).enforcement_ticks_since_apply).toBeGreaterThanOrEqual(3);
+    await tick(h.options({ applyEditsFn, enforcementBatchTicks: 3 }));
+    expect(applyEditsFn).toHaveBeenCalledTimes(2);
+    expect(loadState(h.stateDir).pending_enforcements).toEqual([]);
   });
 });
 

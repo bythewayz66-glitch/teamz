@@ -510,6 +510,8 @@ export interface LoopState {
   cycles: Record<string, Cycle>;
   digests: DigestRecord[];
   pending_enforcements: PendingEnforcement[];
+  /** Ticks since runner enforcements were last applied (batching — see step 5). */
+  enforcement_ticks_since_apply: number;
   /** Stuck-job seeds, keyed by job id (dedup + audit trail). */
   stuck_seeds: Record<string, StuckSeed>;
   /** Driver-seeded dreams waiting for (or in) a run. */
@@ -574,6 +576,13 @@ export const MAX_STUCK_DREAMS_PER_TICK = 1;
 export const MAX_NEED_DREAMS_PER_TICK = 1;
 /** New dreamwork jobs created per tick (step 3g). */
 export const MAX_DREAMWORK_JOBS_PER_TICK = 1;
+/** Runner enforcements are batched across ticks: the runner is stopped
+ * for every apply, and a stop mid-tick kills in-flight dispatches
+ * (the ballot/dreamwork starvation — a restart on nearly every 5-min
+ * tick meant no dispatch ever survived a tick). Edits are applied at
+ * most once per batch window, or sooner when the edit threshold is hit. */
+export const ENFORCEMENT_BATCH_TICKS = 6;
+export const ENFORCEMENT_BATCH_MAX_EDITS = 10;
 /** Dream runs started per tick. */
 export const MAX_DREAM_RUNS_STARTED_PER_TICK = 1;
 /** Iterations per driver-started run (a 2-iteration run takes ~70 min). */
@@ -657,6 +666,7 @@ export function emptyState(): LoopState {
     cycles: {},
     digests: [],
     pending_enforcements: [],
+    enforcement_ticks_since_apply: 0,
     stuck_seeds: {},
     pending_dream_runs: [],
     dreamwork_created: {},
@@ -828,6 +838,9 @@ export function loadState(stateDir: string): LoopState {
   const state = parsed as LoopState;
   if (!Array.isArray(state.digests)) state.digests = [];
   if (!Array.isArray(state.pending_enforcements)) state.pending_enforcements = [];
+  if (typeof state.enforcement_ticks_since_apply !== 'number') {
+    state.enforcement_ticks_since_apply = 0;
+  }
   if (typeof state.stuck_seeds !== 'object' || state.stuck_seeds === null) {
     state.stuck_seeds = {};
   }
@@ -1547,6 +1560,10 @@ export interface TickOptions {
   liveCheckFn?: (url: string, marker: string | null) => Promise<LiveCheck>;
   fetchRunnerStateFn?: () => Promise<RunnerStateData>;
   applyEditsFn?: (edits: RunnerEdit[]) => Promise<EnforcementResult>;
+  /** Runner-enforcement batch window in ticks; defaults to ENFORCEMENT_BATCH_TICKS. */
+  enforcementBatchTicks?: number;
+  /** Apply enforcements sooner when this many edits are queued; defaults to ENFORCEMENT_BATCH_MAX_EDITS. */
+  enforcementBatchMaxEdits?: number;
   /** Builds a dreamwork job record via the bridge; defaults to the bridge CLI. */
   buildDreamworkJobFn?: (
     lineagePath: string,
@@ -2269,9 +2286,19 @@ export async function tick(options: TickOptions): Promise<TickResult> {
     }
   }
 
-  // 5. Apply batched runner enforcements (one stop/edit/restart per tick).
+  // 5. Apply batched runner enforcements (one stop/edit/restart per batch window).
   // Dreamwork inserts ride the same window: they were collected by
   // step 3g and are applied here, never in their own stop/restart.
+  // The runner is stopped for every apply, and a stop mid-tick kills
+  // in-flight dispatches — the ballot/dreamwork starvation (a restart
+  // on nearly every 5-min tick meant no dispatch ever survived a tick).
+  // So edits queue across ticks and are applied at most once per
+  // ENFORCEMENT_BATCH_TICKS ticks (30 min), or sooner when
+  // ENFORCEMENT_BATCH_MAX_EDITS edits are queued. A quiet stretch
+  // resets the wait: the counter keeps counting while no edits exist,
+  // so the next edit after a quiet period applies on its first tick.
+  // A deferred dreamwork insert is rebuilt by step 3g on the next tick
+  // (dedup is the job id in live runner state), so nothing is lost.
   const pending = state.pending_enforcements;
   const edits: RunnerEdit[] = pending.map((item) => ({
     jobId: item.job_id,
@@ -2279,7 +2306,19 @@ export async function tick(options: TickOptions): Promise<TickResult> {
     ...(item.enabled !== undefined ? { enabled: item.enabled } : {}),
   }));
   const allEdits = [...edits, ...dreamworkInserts];
-  if (pending.length > 0 || dreamworkInserts.length > 0) {
+  const batchTicks = options.enforcementBatchTicks ?? ENFORCEMENT_BATCH_TICKS;
+  const batchMax = options.enforcementBatchMaxEdits ?? ENFORCEMENT_BATCH_MAX_EDITS;
+  const ticksSinceApply = (state.enforcement_ticks_since_apply ?? 0) + 1;
+  state.enforcement_ticks_since_apply = ticksSinceApply;
+  const batchDue =
+    allEdits.length > 0 &&
+    (ticksSinceApply >= batchTicks || allEdits.length >= batchMax);
+  if (allEdits.length > 0 && !batchDue) {
+    options.log(
+      `loop-driver: deferring ${allEdits.length} runner edit(s) — batch window tick ${ticksSinceApply}/${batchTicks}`,
+    );
+  }
+  if (batchDue) {
     if (options.dryRun) {
       for (const edit of edits) {
         options.log(
@@ -2318,6 +2357,10 @@ export async function tick(options: TickOptions): Promise<TickResult> {
           }
         }
         options.log(`loop-driver: enforcement applied — ${result.detail}`);
+        // Batch window resets only on a successful apply: a failed
+        // apply leaves the counter past the window, so the next tick
+        // retries at once instead of deferring for another window.
+        state.enforcement_ticks_since_apply = 0;
       } catch (err) {
         const message = `runner enforcement failed (edits stay pending): ${err instanceof Error ? err.message : String(err)}`;
         summary.errors.push(message);
