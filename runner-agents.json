@@ -517,7 +517,9 @@
       "stage_patch",
       "shell"
     ],
-    "memoryMethod": "graph"
+    "memoryMethod": "graph",
+    "maxIterations": 500,
+    "statedMaxIterations": 100
   },
   {
     "id": "agent-git-workflow-master",

@@ -240,6 +240,25 @@ const UPSTREAM_TIMEOUT_MS = 45_000;
 /** How many tool iterations a single reply may take before the loop stops. */
 const MAX_TOOL_ITERATIONS = 25;
 
+/**
+ * Iteration budgets for one dispatch (Jesse, Dec 4, 2026): `enforced` is
+ * what the loop actually allows; `stated` is what the system prompt
+ * tells the agent it has. They are the same by default — but an agent
+ * can carry a larger enforced limit than it is told about, so it has
+ * headroom to finish without dying at the limit while still feeling
+ * pressure to be economical. The implement agent runs 500 enforced /
+ * 100 stated: it kept hitting the 25-call limit exploring before it
+ * ever staged a patch.
+ */
+export function resolveIterationBudgets(agent) {
+  const enforced = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
+  // The stated budget can never exceed what the loop allows — telling
+  // an agent it has 100 calls and cutting it off at 25 is the same
+  // silent-limit lie this split exists to avoid, in the other direction.
+  const stated = Math.min(agent?.statedMaxIterations ?? enforced, enforced);
+  return { enforced, stated };
+}
+
 /* ===========================================================================
  * Provider registry — validated providers, keyless or keyed, added only
  * after a live test call.
@@ -8271,17 +8290,20 @@ const server = createServer(async (req, res) => {
     }
     // Per-agent iteration budget (Jesse, Nov 28, 2026): the Orchestrator
     // runs at 50 because the 25 default kept cutting its triage runs off
-    // mid-room-read. Every other agent keeps the 25 default. The budget
-    // is passed into the system prompt so the agent knows it and can
-    // conserve calls (Jesse, Nov 28, 2026).
-    const effectiveMaxIterations = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
+    // mid-room-read. Every other agent keeps the 25 default. The
+    // *stated* budget goes into the system prompt so the agent knows it
+    // and can conserve calls (Jesse, Nov 28, 2026); the *enforced*
+    // budget is what the loop actually allows, and may be larger than
+    // the stated one (Jesse, Dec 4, 2026 — implement runs 500
+    // enforced / 100 stated).
+    const { enforced: effectiveMaxIterations, stated: statedMaxIterations } = resolveIterationBudgets(agent);
     // Team brain (teamz #26): load the agent's self-model + memories
     // before the loop, so the run starts warm. Best-effort — a failed
     // load leaves the prompt unchanged.
     const teamMemory = await loadTeamMemory(agent, retainedPrompt);
     const toolSystemPrompt = buildToolSystemPrompt(
       agent,
-      effectiveMaxIterations,
+      statedMaxIterations,
       teamMemory.text
         ? [
             `## Team memory\nThese are facts the team already verified and stored in mem20. Use them directly instead of searching again — if they answer the question, answer from them and say so. Do not contradict them without new evidence.\n\n${teamMemory.text}`,

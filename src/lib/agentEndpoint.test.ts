@@ -659,6 +659,82 @@ describe('partial output on iteration limit (teamz #28)', () => {
   }, 180_000);
 });
 
+describe('stated vs enforced iteration budget (Jesse, Dec 4, 2026)', () => {
+  it('resolveIterationBudgets splits the enforced limit from the stated one', () => {
+    expect(endpoint.resolveIterationBudgets({ maxIterations: 500, statedMaxIterations: 100 })).toEqual({
+      enforced: 500,
+      stated: 100,
+    });
+    // A stated budget without an enforced one is clamped to what the
+    // loop allows — the agent is never told a number above its real limit.
+    expect(endpoint.resolveIterationBudgets({ statedMaxIterations: 100 })).toEqual({ enforced: 25, stated: 25 });
+    expect(endpoint.resolveIterationBudgets({ maxIterations: 50 })).toEqual({ enforced: 50, stated: 50 });
+    expect(endpoint.resolveIterationBudgets({})).toEqual({ enforced: 25, stated: 25 });
+  });
+
+  it('a /chat dispatch tells the model the stated budget, not the enforced one', async () => {
+    // The model answers "final" on the first propose call, so the loop
+    // ends after one iteration; what matters here is the system prompt
+    // the upstream call carried, captured from the mocked fetch.
+    const payload = JSON.stringify({
+      choices: [{ message: { content: '{"action":"final","final":"done"}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+    const seenBodies: string[] = [];
+    const realFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url: string, init?: unknown) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, init as RequestInit);
+      if (init && typeof init === 'object' && 'body' in init) seenBodies.push(String((init as { body: unknown }).body));
+      return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { server } = endpoint;
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      expect(port).toBeGreaterThan(0);
+      const res = await fetch(`http://127.0.0.1:${port}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent: {
+            id: 'agent-minimal-change-engineer',
+            name: 'Minimal Change Engineer',
+            systemPrompt: 'You are Minimal Change Engineer.',
+            // The real implement permissions (runner-agents.json): with
+            // no permissions the endpoint declares every tool, the
+            // prompt busts the free-tier cap, and the budget line is
+            // truncated off the system message before the model sees it.
+            permissions: ['wikipedia', 'weather', 'calculator', 'web_search', 'fetch_url', 'repo_read', 'room_read', 'toolchest_search', 'toolchest_call', 'stage_patch', 'shell'],
+            skills: [
+              { key: 'code-review', label: 'Code Review', level: 5 },
+              { key: 'debugging', label: 'Debugging', level: 4 },
+              { key: 'testing', label: 'Testing', level: 4 },
+            ],
+            maxIterations: 500,
+            statedMaxIterations: 100,
+          },
+          messages: [{ role: 'user', content: 'Stage the patch.' }],
+          channel: { id: 'conv-build-room' },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.reply).toBe('done');
+      // The model was told 100 — not the 500 the loop actually allows.
+      expect(seenBodies.length).toBeGreaterThan(0);
+      const upstream = JSON.parse(seenBodies[0]) as { messages: Array<{ content: string }> };
+      const systemPrompt = upstream.messages[0]?.content ?? '';
+      expect(systemPrompt).toContain('at most 100 tool calls');
+      expect(systemPrompt).not.toContain('at most 500 tool calls');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      vi.unstubAllGlobals();
+    }
+  }, 180_000);
+});
+
 describe('native-first tool calling (teamz #23)', () => {
   it('the system prompt tells the model to call functions natively, not to emit JSON action blobs', () => {
     const prompt = endpoint.buildToolSystemPrompt(

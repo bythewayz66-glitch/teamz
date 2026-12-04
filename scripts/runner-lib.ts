@@ -126,6 +126,15 @@ export interface RunnerAgent {
    * cutting its triage runs off mid-room-read.
    */
   maxIterations?: number;
+  /**
+   * Stated tool-iteration budget (Jesse, Dec 4, 2026): what the
+   * endpoint tells the agent it has, in the system prompt. Absent means
+   * the enforced budget (maxIterations). The implement agent is told 100
+   * while its enforced limit is 500 — headroom to finish staging a
+   * patch without dying at the limit, while still feeling pressure to
+   * be economical.
+   */
+  statedMaxIterations?: number;
 }
 
 /**
@@ -546,6 +555,7 @@ export function buildAgentRequest(agent: RunnerAgent, prompt: string, channelId:
       permissions: agent.permissions ?? [],
       memoryMethod: agent.memoryMethod ?? 'namespaces',
       maxIterations: agent.maxIterations ?? null,
+      statedMaxIterations: agent.statedMaxIterations ?? null,
     },
     messages: [{ role: 'user', content: prompt }],
     channel: { id: channelId, name: channelId, members: [] },

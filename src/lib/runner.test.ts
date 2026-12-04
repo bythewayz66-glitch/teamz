@@ -708,6 +708,30 @@ describe('skills and permissions (teamz #24)', () => {
     expect(req.agent.skills).toEqual([]);
     expect(req.agent.permissions).toEqual([]);
   });
+
+  it('buildAgentRequest passes the stated iteration budget through (Jesse, Dec 4, 2026)', () => {
+    const agent: RunnerAgent = {
+      id: 'agent-minimal-change-engineer',
+      name: 'Minimal Change Engineer',
+      endpointUrl: 'http://127.0.0.1:8897/chat',
+      maxIterations: 500,
+      statedMaxIterations: 100,
+    };
+    const req = buildAgentRequest(agent, 'hi', 'conv-build-room') as {
+      agent: { maxIterations: unknown; statedMaxIterations: unknown };
+    };
+    expect(req.agent.maxIterations).toBe(500);
+    expect(req.agent.statedMaxIterations).toBe(100);
+  });
+
+  it('buildAgentRequest sends null iteration budgets when the agent has none', () => {
+    const agent: RunnerAgent = { id: 'a', name: 'Atlas', endpointUrl: 'http://127.0.0.1:8001/chat' };
+    const req = buildAgentRequest(agent, 'hi', 'conv-build-room') as {
+      agent: { maxIterations: unknown; statedMaxIterations: unknown };
+    };
+    expect(req.agent.maxIterations).toBeNull();
+    expect(req.agent.statedMaxIterations).toBeNull();
+  });
 });
 
 describe('room context in the dispatch prompt (teamz #30)', () => {
