@@ -187,6 +187,29 @@ describe('stage progression', () => {
     expect(startStage(done2.job, [], T0 + 200_000).ok).toBe(false);
   });
 
+  it('a retry prompt quotes the previous failed attempt, so the agent sees why it failed', () => {
+    let job = twoStageJob();
+    const started = startStage(job, [], T0);
+    expect(started.ok).toBe(true);
+    if (!started.ok) throw new Error('unreachable');
+    job = started.job;
+    const failed = completeStageRun(
+      job,
+      started.run.id,
+      'The design was rejected: it named a file that does not exist.',
+      false,
+      [],
+      T0 + 60_000,
+    );
+    job = failed.job;
+    expect(currentStage(job)?.stage).toBe('design');
+    // The retry prompt for the same stage carries the failure, so the
+    // agent fixes that instead of repeating the same approach.
+    const retryPrompt = buildStagePrompt(job, currentStage(job)!);
+    expect(retryPrompt).toContain('previous attempt at this stage failed');
+    expect(retryPrompt).toContain('named a file that does not exist');
+  });
+
   it('a failed run does not advance the stage, so the next tick retries it', () => {
     let job = twoStageJob();
     const started = startStage(job, [], T0);

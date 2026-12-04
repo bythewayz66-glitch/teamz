@@ -1020,6 +1020,66 @@ export function patchExists(patchDir: string, jobId: string): boolean {
   return existsSync(join(patchDir, `${jobId}.json`));
 }
 
+/**
+ * Marker carried in a run output / approval reason meaning "failed
+ * because no patch was staged". The mechanical gate's denial reason
+ * ("no patch staged for job ...") and the implement failure note below
+ * both carry it, so one counter can count send-backs from either path.
+ */
+export const NO_PATCH_STAGED = 'no patch staged';
+
+/**
+ * Jesse's rule (Dec 4 2026): "They shouldn't pass implement if they
+ * haven't implemented." An implement run that ends with no staged patch
+ * file and no NO-CHANGE claim produced nothing — the upgrade gate would
+ * deny it for having nothing to push, and the job would sit stuck at
+ * upgrade. Fail the run here instead, with a reason that tells the next
+ * attempt exactly what to do (stage a patch via stage_patch), so the
+ * retry is not the same prompt failing the same way. A NO-CHANGE reply
+ * excuses a missing patch: the agent verified there is genuinely
+ * nothing to change, and the gate accepts that claim too. The failure
+ * note is meant to be PREPENDED to the recorded output, so it survives
+ * the 8000-char output cap and the retry prompt quotes it first.
+ */
+export function checkImplementPatch(
+  jobId: string,
+  stage: JobStage,
+  reply: string,
+  patchDir?: string,
+): { ok: boolean; failureNote?: string } {
+  if (stage !== 'implement') return { ok: true };
+  if (/^NO-CHANGE\b/.test(reply.trim())) return { ok: true };
+  if (patchExists(patchDir ?? DEFAULT_PATCH_DIR, jobId)) return { ok: true };
+  return {
+    ok: false,
+    failureNote:
+      `[implement FAILED: no patch staged — you must stage a patch via stage_patch (file, old text, new text, why) before completing implement. ` +
+      `A chat reply on its own counts as nothing delivered. If there is genuinely nothing to change, reply NO-CHANGE.]`,
+  };
+}
+
+/**
+ * How many times this job has already been sent back for a missing
+ * patch: failed implement runs that ended with no patch staged, plus
+ * upgrade denials for a missing patch. One send-back only (Jesse,
+ * Dec 4 2026): a job that still does not implement after its one
+ * send-back goes all the way back to Dreamz, never around again.
+ * Runs are cleared on a cycle reset, so the count is per cycle.
+ */
+export function missingPatchSendBacks(job: ProductJob, approvals: ApprovalRequest[]): number {
+  const implFails = job.runs.filter(
+    (r) => r.stage === 'implement' && r.status === 'failed' && (r.output ?? '').includes(NO_PATCH_STAGED),
+  ).length;
+  const deniedUpgrades = approvals.filter(
+    (a) =>
+      a.jobId === job.id &&
+      a.stage === 'upgrade' &&
+      a.status === 'denied' &&
+      a.reason.includes(NO_PATCH_STAGED),
+  ).length;
+  return implFails + deniedUpgrades;
+}
+
 /** Test evidence for a patch, as recorded by a run-patch-tests command stage's output. */
 export interface TestEvidence {
   status: 'pass' | 'fail' | 'missing';
@@ -4231,6 +4291,49 @@ export async function processDue(
         ];
         state.jobs = state.jobs.map((j) => (j.id === job.id ? parkForApproval(j, nowMs) : j));
         emit(`job ${job.name} / ${plan.stage}: DENIED by mechanical gate — ${mech.reason}`);
+        // Jesse's rule (Dec 4 2026): a "no patch staged" denial means
+        // the implement stage passed without implementing — the job has
+        // nothing to push, so send it back to implement to do the work,
+        // instead of parking it at upgrade behind a denial that can
+        // never be fixed from there. ONE send-back only: if the job
+        // already had its send-back (a prior missing-patch failure or
+        // denial), it goes all the way back to Dreamz instead of
+        // around again. The denial record stays (audit trail, and it
+        // is what the send-back count above reads) — the rewind sets
+        // the job active at implement, so the record cannot park it.
+        if (plan.stage === 'upgrade' && (mech.reason ?? '').startsWith('no patch staged for job')) {
+          // The denial just recorded counts as one send-back already,
+          // so subtract it to get the PRIOR count.
+          const priorSendBacks = missingPatchSendBacks(job, state.approvals) - 1;
+          if (priorSendBacks >= 1 || denialAttempts(state, job.id, plan.stage) >= 2) {
+            emit(
+              `job ${job.name} / ${plan.stage}: no patch staged after its one send-back — sent all the way back to Dreamz`,
+            );
+            parkStuck(
+              job,
+              plan.stage,
+              `upgrade denied for no patch staged after its one send-back: ${mech.reason ?? 'mechanical gate denied'}`,
+            );
+            return;
+          }
+          const implementIdx = job.stages.findIndex((s) => s.stage === 'implement');
+          if (implementIdx >= 0) {
+            const rewound: ProductJob = {
+              ...job,
+              currentStageIndex: implementIdx,
+              status: 'active',
+              lastRunAt: 0,
+              updatedAt: nowMs,
+            };
+            state.jobs = state.jobs.map((j) => (j.id === job.id ? rewound : j));
+            emit(
+              `job ${job.name} / ${plan.stage}: no patch staged — sent back to implement (one send-back; a second miss goes to Dreamz)`,
+            );
+            return;
+          }
+          // No implement stage to rewind to — fall through to the
+          // normal denial flow below.
+        }
         if (denialAttempts(state, job.id, plan.stage) >= 2) {
           emit(`job ${job.name} / ${plan.stage}: denied twice — parked, waits for a new need/dream cycle`);
           const deniedFile = sendStuckJobToDreamz(
@@ -4517,16 +4620,37 @@ export async function processDue(
     }
     try {
       const reply = await dispatch(agent, started.run.prompt, job.channelId);
+      // Jesse's rule (Dec 4 2026): a job must not pass implement
+      // without implementing. Check the staged patch BEFORE recording
+      // the run ok — an implement reply with no patch file (and no
+      // NO-CHANGE claim) is a failed run, and the failure note is
+      // prepended so it survives the output cap and the retry prompt
+      // quotes it first. One send-back only: a second missing-patch
+      // failure goes all the way back to Dreamz, never around again.
+      const priorSendBacks = missingPatchSendBacks(job, state.approvals);
+      const implCheck = checkImplementPatch(job.id, plan.stage, reply, deps.patchDir);
+      const runOk = implCheck.ok;
+      const runOutput = runOk ? reply : `${implCheck.failureNote}\n${reply}`;
       const { job: nextJob, approvals: nextApprovals, reset } = completeStageRun(
         started.job,
         started.run.id,
-        reply,
-        true,
+        runOutput,
+        runOk,
         state.approvals,
         Date.now(),
       );
       state.jobs = state.jobs.map((j) => (j.id === job.id ? nextJob : j));
       state.approvals = nextApprovals;
+      if (!runOk) {
+        emit(`job ${job.name} / ${plan.stage} → ${agent.name}: FAILED — no patch staged`);
+        if (priorSendBacks >= 1) {
+          emit(
+            `job ${job.name} / ${plan.stage}: no patch staged after its one send-back — sent all the way back to Dreamz`,
+          );
+          parkStuck(nextJob, plan.stage, 'implement produced no patch after its one send-back');
+        }
+        return;
+      }
       emit(`job ${job.name} / ${plan.stage} → ${agent.name}: ${reply.slice(0, 120)}`);
       if (reset) {
         emit(

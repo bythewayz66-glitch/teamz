@@ -337,6 +337,15 @@ export function lastGoodRun(job: ProductJob, stage: JobStage): StageRun | undefi
   return undefined;
 }
 
+/** The most recent failed run of one stage, if any (retry feedback). */
+export function lastFailedRun(job: ProductJob, stage: JobStage): StageRun | undefined {
+  for (let i = job.runs.length - 1; i >= 0; i--) {
+    const r = job.runs[i];
+    if (r.stage === stage && r.status === 'failed') return r;
+  }
+  return undefined;
+}
+
 /**
  * Assemble a stage's prompt from its plan plus the recorded outputs of its
  * upstream stages — the Crew sequential rule that each task's output feeds
@@ -357,6 +366,17 @@ export function buildStagePrompt(job: ProductJob, plan: StagePlan): string {
   }
   if (contextBlocks.length > 0) {
     parts.push('Context from earlier stages of this job — build on it, do not redo it:\n' + contextBlocks.join('\n\n'));
+  }
+  // A retry after a failed attempt sees why the last attempt failed, so
+  // the agent can fix that instead of repeating it (Jesse, Dec 4 2026:
+  // the failure reason is the feedback that breaks the loop — a retry
+  // with the same prompt just fails the same way). Quoted and capped so
+  // the prompt stays bounded.
+  const lastFailed = lastFailedRun(job, plan.stage);
+  if (lastFailed?.output) {
+    parts.push(
+      `Your previous attempt at this stage failed: ${lastFailed.output.slice(0, 1000)} Fix that before anything else — do not repeat the same approach.`,
+    );
   }
   parts.push(`Expected output for this stage: ${plan.expectedOutput.trim()}`);
   // Jesse's rule (Dec 1, 2026): every request implies a staged patch, not a

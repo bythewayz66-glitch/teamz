@@ -620,8 +620,8 @@ async function main(): Promise<number> {
     process.on('SIGINT', resolve);
     process.on('SIGTERM', resolve);
   });
-  clearInterval(coordTimer);
-  clearInterval(productTimer);
+  if (coordTimer) clearInterval(coordTimer);
+  if (productTimer) clearInterval(productTimer);
   clearInterval(watchdog);
   log('teamz-runner stopped');
   return 0;

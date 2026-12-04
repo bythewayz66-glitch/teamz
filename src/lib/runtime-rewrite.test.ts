@@ -31,7 +31,7 @@ import {
 } from '../../scripts/runner-lib';
 import { SKILL_ALIASES } from '../../scripts/skill-aliases';
 import { createJob, repoCheckTemplate } from './jobs';
-import { decideApprovalByReviewer, requestApproval } from './governance';
+import { decideApprovalByDecider, decideApprovalByReviewer, requestApproval } from './governance';
 import type { AgentSkill } from '../types';
 
 const T0 = new Date(2026, 10, 26, 10, 0, 0);
@@ -1121,7 +1121,7 @@ describe('processDue — the four runtimes working together', () => {
     return { ...withId, currentStageIndex: 2, runs: [designRun, implementRun] };
   }
 
-  it('an upgrade stage with no patch is denied by the mechanical gate — no Reviewer call, routed to the supervisor queue', async () => {
+  it('an upgrade stage with no patch is denied by the mechanical gate and sent back to implement — no Reviewer call, no supervisor queue', async () => {
     const { root } = fixtureRepo();
     const patchDir = tmpDir();
     const job = upgradeJob(root);
@@ -1142,14 +1142,166 @@ describe('processDue — the four runtimes working together', () => {
       repoRoot: root,
     });
     expect(calls).toEqual([]);
+    // The denial is still recorded (audit trail + send-back count) …
     expect(out.approvals).toHaveLength(1);
     expect(out.approvals[0].status).toBe('denied');
     expect(out.approvals[0].decidedBy).toBe('mechanical-gate');
     expect(out.approvals[0].reason).toContain('no patch staged');
-    expect(out.jobs[0].status).toBe('awaiting_approval');
+    // … but the job is rewound to implement, active and due at once,
+    // instead of parking at upgrade behind a denial that can never be
+    // fixed from there — and nothing goes to the supervisor queue.
+    expect(out.jobs[0].currentStageIndex).toBe(1);
+    expect(out.jobs[0].status).toBe('active');
+    expect(out.jobs[0].lastRunAt).toBe(0);
+    expect(out.supervisorQueue).toHaveLength(0);
     expect(fired.some((f) => f.includes('DENIED by mechanical gate'))).toBe(true);
-    expect(out.supervisorQueue).toHaveLength(1);
-    expect(out.supervisorQueue[0].stage).toBe('upgrade');
+    expect(fired.some((f) => f.includes('sent back to implement'))).toBe(true);
+  });
+
+  it('a second no-patch upgrade denial goes all the way back to Dreamz, not around again', async () => {
+    const { root } = fixtureRepo();
+    const patchDir = tmpDir();
+    const needsDir = tmpDir();
+    const job = upgradeJob(root);
+    const priorDenial = decideApprovalByDecider(
+      requestApproval(job.id, job.name, 'upgrade', 'needs a decision', T0_MS - 1000),
+      'denied',
+      'no patch staged for job job-x (checked /var/lib/teamz-runner/patches/job-x.json)',
+      'mechanical-gate',
+      T0_MS - 500,
+    );
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [job],
+      approvals: [priorDenial],
+    };
+    const calls: string[] = [];
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a) => {
+        calls.push(a.id);
+        return 'should never run';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir,
+      repoRoot: root,
+      needsDir,
+    });
+    expect(calls).toEqual([]);
+    // Send-back already used up: parked, and a need written to Dreamz.
+    expect(out.jobs[0].currentStageIndex).toBe(2);
+    expect(out.jobs[0].status).toBe('paused');
+    expect(readdirSync(needsDir).filter((n) => n.endsWith('.json'))).toHaveLength(1);
+    expect(fired.some((f) => f.includes('sent all the way back to Dreamz'))).toBe(true);
+  });
+
+  it('an implement run with no staged patch is marked failed, with a reason telling the agent to stage a patch', async () => {
+    const { root } = fixtureRepo();
+    const patchDir = tmpDir();
+    const job = upgradeJob(root);
+    const atImplement = { ...job, currentStageIndex: 1, runs: [job.runs[0]] };
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [atImplement],
+    };
+    const calls: string[] = [];
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async (a) => {
+        calls.push(a.id);
+        return 'Did some work, here is a summary of the change.';
+      },
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir,
+      repoRoot: root,
+    });
+    expect(calls).toEqual(['agent-atlas']);
+    const implementRun = out.jobs[0].runs.find((r) => r.stage === 'implement');
+    expect(implementRun?.status).toBe('failed');
+    expect(implementRun?.output).toContain('no patch staged');
+    expect(implementRun?.output).toContain('stage a patch via stage_patch');
+    // Stays at implement to retry — it did not advance to upgrade.
+    expect(out.jobs[0].currentStageIndex).toBe(1);
+    expect(out.jobs[0].status).toBe('active');
+    expect(fired.some((f) => f.includes('FAILED — no patch staged'))).toBe(true);
+  });
+
+  it('an implement run that stages a patch passes, and a NO-CHANGE reply passes without one', async () => {
+    const { root } = fixtureRepo();
+    const patchDir = tmpDir();
+    const job = upgradeJob(root);
+    writePatch(patchDir, codePatch(job.id));
+    const atImplement = { ...job, currentStageIndex: 1, runs: [job.runs[0]] };
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [atImplement],
+    };
+    const { state: out } = await processDue(state, T0, {
+      dispatchPrompt: async () => 'Staged the fix.',
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir,
+      repoRoot: root,
+    });
+    expect(out.jobs[0].runs.find((r) => r.stage === 'implement')?.status).toBe('ok');
+    expect(out.jobs[0].currentStageIndex).toBe(2);
+
+    // NO-CHANGE: no patch file, still passes.
+    const patchDir2 = tmpDir();
+    const atImplement2 = { ...job, currentStageIndex: 1, runs: [job.runs[0]] };
+    const state2: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [atImplement2],
+    };
+    const { state: out2 } = await processDue(state2, T0, {
+      dispatchPrompt: async () => 'NO-CHANGE: nothing verifiably wrong.',
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir: patchDir2,
+      repoRoot: root,
+    });
+    expect(out2.jobs[0].runs.find((r) => r.stage === 'implement')?.status).toBe('ok');
+    expect(out2.jobs[0].currentStageIndex).toBe(2);
+  });
+
+  it('a second implement run with no patch staged goes all the way back to Dreamz', async () => {
+    const { root } = fixtureRepo();
+    const patchDir = tmpDir();
+    const needsDir = tmpDir();
+    const job = upgradeJob(root);
+    const priorFail = {
+      ...job.runs[1],
+      id: 'run-implement-1',
+      status: 'failed' as const,
+      output: '[implement FAILED: no patch staged — you must stage a patch via stage_patch before completing implement.]',
+      startedAt: T0_MS - 2000,
+      finishedAt: T0_MS - 1000,
+    };
+    const atImplement = { ...job, currentStageIndex: 1, runs: [job.runs[0], priorFail] };
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [atImplement],
+    };
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async () => 'Did more work, still no patch.',
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir,
+      repoRoot: root,
+      needsDir,
+    });
+    const implementRuns = out.jobs[0].runs.filter((r) => r.stage === 'implement');
+    expect(implementRuns).toHaveLength(2);
+    expect(implementRuns[1].status).toBe('failed');
+    // Send-back used up: parked, need written to Dreamz.
+    expect(out.jobs[0].status).toBe('paused');
+    expect(readdirSync(needsDir).filter((n) => n.endsWith('.json'))).toHaveLength(1);
+    expect(fired.some((f) => f.includes('sent all the way back to Dreamz'))).toBe(true);
   });
 
   it('an upgrade stage with a valid patch and passing tests goes to the Reviewer, is approved, and the push command runs', async () => {
