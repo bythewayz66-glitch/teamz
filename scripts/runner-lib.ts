@@ -1484,6 +1484,13 @@ export interface ProcessDueResult {
  */
 /** Dispatch slots in normal operation (Jesse, Nov 28, 2026). */
 export const BASE_DISPATCH_SLOTS = 1;
+/** Dreamwork jobs (built from the dreamer's own inventions) dispatch
+ * before any other product job — Jesse, Dec 3, 2026: dreamz first in
+ * line. The driver's front-insert does not hold (the runner's
+ * checkpoint re-persists jobs in dispatch order), so the product loop
+ * itself takes dreamwork jobs first. Twin of the same constant in
+ * scripts/loop-driver.ts. */
+export const DREAMWORK_JOB_PREFIX = 'job-dreamwork-';
 /** Absolute ceiling of the slot pool — the second heavy-hours slot. */
 export const MAX_DISPATCH_SLOTS = 2;
 /**
@@ -2390,7 +2397,17 @@ export async function processDue(
   const maxJobsPerTick = Math.min(deps.maxJobsPerTick ?? activeDispatchSlots, activeDispatchSlots);
   let jobsStarted = 0;
   const dueToStart: ProductJob[] = [];
-  for (let job of state.jobs) {
+  // Dreamwork first (Jesse, Dec 3, 2026): dreamwork jobs dispatch
+  // before any other product job, whatever their position in the file.
+  // File order is kept inside each group (stable sort). The mundane
+  // jobs behind them stay due and drain on later ticks — nothing is
+  // dropped, they are only pushed back.
+  const orderedJobs = [...state.jobs].sort((a, b) => {
+    const ad = a.id.startsWith(DREAMWORK_JOB_PREFIX) ? 0 : 1;
+    const bd = b.id.startsWith(DREAMWORK_JOB_PREFIX) ? 0 : 1;
+    return ad - bd;
+  });
+  for (let job of orderedJobs) {
     // A parked job whose current stage has no pending approval and no
     // denied approval was parked transiently — the Reviewer was
     // unreachable, unreadable, or not configured, and no approval record

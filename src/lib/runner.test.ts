@@ -234,6 +234,48 @@ describe('processDue — one headless tick', () => {
     expect(job.currentStageIndex).toBe(1);
   });
 
+  it('a dreamwork job dispatches before a mundane job, whatever their file order', async () => {
+    const mundane = intervalJob();
+    const dreamwork = createJob({
+      name: 'dreamwork test thing',
+      channelId: 'conv-build-room',
+      stages: [
+        { stage: 'design', agentId: 'agent-atlas', prompt: 'Dreamwork design.', expectedOutput: 'A dreamwork design.' },
+      ],
+      schedule: { kind: 'interval', everyMs: 60_000 },
+    });
+    dreamwork.id = 'job-dreamwork-test-thing';
+    const state = baseState(mundane);
+    state.jobs = [mundane, dreamwork];
+    const calls: string[] = [];
+    const { state: out } = await processDue(state, new Date(T0), {
+      // One slot on purpose: with two open, both jobs would start and
+      // the test could not tell which went first.
+      maxJobsPerTick: 1,
+      dispatchPrompt: async (agent, prompt) => {
+        calls.push(`${agent.id}|${prompt}`);
+        return 'The dreamwork design: one module.';
+      },
+      executeCommand: async () => {
+        throw new Error('should not execute for a prompt stage');
+      },
+      log: () => {},
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('Dreamwork design.');
+    // A one-stage recurring job auto-resets on completion, so its run
+    // history is cleared — the completed run survives in
+    // lastCompletedRun and the cycle counter advances. The mundane job
+    // never started.
+    const started = out.jobs.find((j) => j.id === 'job-dreamwork-test-thing');
+    expect(started?.cyclesCompleted).toBe(1);
+    expect(started?.lastCompletedRun).toBeTruthy();
+    expect(started?.runs).toHaveLength(0);
+    const waiting = out.jobs.find((j) => j.id === mundane.id);
+    expect(waiting?.runs).toHaveLength(0);
+    expect(waiting?.cyclesCompleted).toBe(0);
+  });
+
   it('a gated stage asks the Reviewer and dispatches nothing to the worker until it is approved', async () => {
     const job = createJob({
       name: 'gated job',
