@@ -221,23 +221,26 @@ async function runOneTick(
         return loaded.state.agents;
       }
     },
-    // 15 minutes between dispatches on the same slot (see
-    // RunnerDeps.minDispatchGapMs): the fleet slowdown Jesse ordered
-    // Nov 27, 2026 — "slow them down a lot, don't stop them." The gap
-    // is the master throttle and applies PER SLOT across ticks; the
-    // fleet runs 1 slot normally (~1 dispatch per 16 minutes, ~770
-    // model calls/day at ~10 calls per dispatch), and a second slot
-    // opens only while a backlog of 2+ product jobs is due (Nov 28,
-    // 2026 — Jesse: "go back to 1, with a second during heavy hours";
-    // 3 slots were rejected the same day — they would have tripled
-    // call volume toward ~2,400/day). Every agent and job — Reviewer,
+    // 3 minutes between dispatches on the same slot (see
+    // RunnerDeps.minDispatchGapMs): Jesse changed the gap Dec 3, 2026
+    // from 15 min to 3 min ("change the 15 minute delay to 3 mins") to
+    // unstick the fleet — the 15-min gap plus the driver's 5-min
+    // restarts starved product dispatches (ballots stuck at 1/108, zero
+    // votes in ~4 hours). The gap is the master throttle and applies
+    // PER SLOT across ticks; the fleet runs 1 slot normally (~1 dispatch
+    // per ~4 minutes, ~3,850 model calls/day at ~10 calls per dispatch
+    // — about 5x the 15-min rate, so watch 429s until the model split
+    // lands), and a second slot opens only while a backlog of 2+ product
+    // jobs is due (Nov 28, 2026 — Jesse: "go back to 1, with a second
+    // during heavy hours"; 3 slots were rejected the same day — they
+    // would have tripled call volume). Every agent and job — Reviewer,
     // triage, rescue included — flows through the same dispatch and
     // slows at the same pace; nothing is exempt, nothing is stopped.
     // (The gap's original job still holds: waiting BETWEEN dispatches
     // keeps every dispatch's model call inside its 330s budget.) The
     // tick gets longer; the service skips ticks while one is still
     // running (tick guard in main()).
-    minDispatchGapMs: 900_000,
+    minDispatchGapMs: 180_000,
     // Rhythm-rule events (orphan reaped, approval expired, backlog drain
     // estimate) go to the telemetry log; the backlog line only when it changes.
     onRhythmEvent: (type, fields) => {
