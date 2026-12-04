@@ -33,6 +33,8 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import {
   completeStageRun,
@@ -564,12 +566,64 @@ export function parseAgentReply(payload: unknown): string {
 }
 
 export interface DispatchOptions {
-  /** Per-request timeout in milliseconds (default 330s). */
+  /** Per-request timeout in milliseconds (default 600s). */
   timeoutMs?: number;
 }
 
-/** Default per-dispatch timeout: the agent loop runs up to 320s, plus margin. */
-export const DISPATCH_TIMEOUT_MS = 330_000;
+/** Default per-dispatch timeout: the agent loop runs up to ~10 min for a
+ * design with tool calls (verified live Dec 4, 2026: Job #1's design was
+ * still running at 301s when the fetch died). Jesse, Dec 4, 2026. */
+export const DISPATCH_TIMEOUT_MS = 600_000;
+
+/**
+ * POST a JSON body and return the response status, content-type, and
+ * body text. Uses node:http/https directly instead of fetch: Node's
+ * fetch (undici) gives up waiting for response headers after 300s by
+ * default, and the agent loop takes longer than that for a design — so
+ * the dispatch died with "fetch failed" (UND_ERR_HEADERS_TIMEOUT) before
+ * the runner's own timeout ever fired (verified live Dec 4, 2026: exact
+ * replay of Job #1's design dispatch failed at 301,483ms with
+ * HeadersTimeoutError). node:http has no built-in headers timeout, so
+ * the only clock is the caller's AbortSignal — a slow dispatch now
+ * fails with the clear "did not respond within Xs" message instead.
+ * (Bundling undici was tried first and crashed the runner at startup:
+ * esbuild cannot bundle undici's dynamic require of node:assert.)
+ */
+async function postJson(
+  url: string,
+  body: string,
+  signal: AbortSignal,
+): Promise<{ status: number; statusText: string; contentType: string; text: string }> {
+  const parsed = new URL(url);
+  const requestFn = parsed.protocol === 'https:' ? httpsRequest : httpRequest;
+  return new Promise((resolve, reject) => {
+    const req = requestFn(
+      parsed,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        },
+        signal,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(chunk as Buffer));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            statusText: res.statusMessage ?? '',
+            contentType: res.headers['content-type'] ?? '',
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
 
 /**
  * Send one prompt to one agent over HTTP and return its reply text.
@@ -586,21 +640,18 @@ export async function dispatchPromptToAgent(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(agent.endpointUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildAgentRequest(agent, prompt, channelId)),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`${agent.name} replied ${res.status} ${res.statusText}${detail ? ` — ${detail.slice(0, 240)}` : ''}`);
+    const res = await postJson(
+      agent.endpointUrl,
+      JSON.stringify(buildAgentRequest(agent, prompt, channelId)),
+      controller.signal,
+    );
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`${agent.name} replied ${res.status} ${res.statusText}${res.text ? ` — ${res.text.slice(0, 240)}` : ''}`);
     }
-    const contentType = res.headers.get('content-type') ?? '';
-    if (contentType.includes('application/json')) {
-      return parseAgentReply(await res.json());
+    if (res.contentType.includes('application/json')) {
+      return parseAgentReply(JSON.parse(res.text));
     }
-    const text = (await res.text()).trim();
+    const text = res.text.trim();
     if (!text) throw new Error(`${agent.name} returned an empty reply`);
     return text;
   } catch (err) {
@@ -2848,29 +2899,23 @@ export interface ProcessDueResult {
 }
 
 /**
- * Dispatch slots (Jesse, Nov 28, 2026 — first "3 dispatch slots i want
- * 3", then rejected the same day: the 3-slot pace would roughly triple
- * call volume, ~770/day toward ~2,400/day — "go back to 1, with a
- * second during heavy hours"): the runner runs ONE dispatch at a time
- * normally, and opens a SECOND slot only while a real backlog is due —
- * heavy hours are a backlog, not a clock (see assessDispatchSlots).
- * Each slot carries its own inter-dispatch gap (see
- * RunnerDeps.minDispatchGapMs), so the per-slot rate-limit protection
- * is unchanged. Steady state at the live 15-minute gap stays ~1
- * dispatch per 16 minutes (~770 model calls/day at ~10 calls per
- * dispatch); while a backlog is due the fleet briefly runs at ~2 per
- * 16 minutes until it drains, then the pool closes back to 1. The pool
- * lives at module scope so the gap survives across ticks in the
- * long-lived runner (a restart resets it; the first dispatches after a
- * restart are immediate). Ticks never overlap (tick guard in
- * scripts/runner.ts), so the pool only ever arbitrates within one tick
- * — no cross-tick locking, and no slot is ever held across a tick
- * boundary: a dispatch holds its slot for its whole call and frees it
- * in `finally`, so a failed, timed-out, or killed run never leaks its
- * slot.
+ * Dispatch slots (Jesse, Dec 4, 2026: "i want 6 slots" — the fleet is
+ * down to 17 agents after the Dec 4 cull, from 107, so the runner runs
+ * SIX dispatches at a time now; previously 1 normally with a 2nd under
+ * backlog, Jesse Nov 28, 2026, when the fleet was 107 and 3 slots would
+ * have tripled call volume). Each slot carries its own inter-dispatch
+ * gap (see RunnerDeps.minDispatchGapMs), so the per-slot rate-limit
+ * protection is unchanged. The pool lives at module scope so the gap
+ * survives across ticks in the long-lived runner (a restart resets it;
+ * the first dispatches after a restart are immediate). Ticks never
+ * overlap (tick guard in scripts/runner.ts), so the pool only ever
+ * arbitrates within one tick — no cross-tick locking, and no slot is
+ * ever held across a tick boundary: a dispatch holds its slot for its
+ * whole call and frees it in `finally`, so a failed, timed-out, or
+ * killed run never leaks its slot.
  */
-/** Dispatch slots in normal operation (Jesse, Nov 28, 2026). */
-export const BASE_DISPATCH_SLOTS = 1;
+/** Dispatch slots in normal operation (Jesse, Dec 4, 2026: 6). */
+export const BASE_DISPATCH_SLOTS = 6;
 /** Dreamwork jobs (built from the dreamer's own inventions) dispatch
  * before any other product job — Jesse, Dec 3, 2026: dreamz first in
  * line. The driver's front-insert does not hold (the runner's
@@ -2878,8 +2923,8 @@ export const BASE_DISPATCH_SLOTS = 1;
  * itself takes dreamwork jobs first. Twin of the same constant in
  * scripts/loop-driver.ts. */
 export const DREAMWORK_JOB_PREFIX = 'job-dreamwork-';
-/** Absolute ceiling of the slot pool — the second heavy-hours slot. */
-export const MAX_DISPATCH_SLOTS = 2;
+/** Absolute ceiling of the slot pool — 6 slots (Jesse, Dec 4, 2026). */
+export const MAX_DISPATCH_SLOTS = 6;
 /**
  * Heavy-hours threshold: this many product jobs due at tick start
  * opens the second slot (see assessDispatchSlots).
@@ -2897,10 +2942,10 @@ const dispatchSlots: DispatchSlot[] = Array.from({ length: MAX_DISPATCH_SLOTS },
   lastEndedAtMs: 0,
 }));
 
-/** Slots the pool may hand out this tick — 1 normally, 2 under backlog. */
+/** Slots the pool may hand out this tick — 6 (Jesse, Dec 4, 2026). */
 let activeDispatchSlots = BASE_DISPATCH_SLOTS;
 
-/** How many dispatch slots are open right now (1 normally, 2 under backlog). */
+/** How many dispatch slots are open right now (6). */
 export function getActiveDispatchSlots(): number {
   return activeDispatchSlots;
 }
