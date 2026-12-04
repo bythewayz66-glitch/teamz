@@ -25,6 +25,12 @@ writeFileSync(
 writeFileSync(join(mem20, 'requirements.txt'), 'starlette<0.47\n', 'utf-8');
 writeFileSync(join(mem20, '.github', 'workflows', 'pr-gate.yml'), 'name: gate\n', 'utf-8');
 writeFileSync(join(mem20, 'secrets', 'x.txt'), 'top secret\n', 'utf-8');
+// Second package dir, for the per-job read-scope tests (Jesse, Dec 4, 2026).
+mkdirSync(join(mem20, 'mem20foo'), { recursive: true });
+writeFileSync(join(mem20, 'mem20foo', 'bar.py'), 'VALUE = 1\n', 'utf-8');
+writeFileSync(join(mem20, 'mem20foo', 'other.py'), 'OTHER = 2\n', 'utf-8');
+mkdirSync(join(mem20, 'mcp'), { recursive: true });
+writeFileSync(join(mem20, 'mcp', 'server.py'), 'SERVER = True\n', 'utf-8');
 
 function writeState(currentStageIndex: number, jobId = 'job-push-verify'): void {
   writeFileSync(
@@ -160,6 +166,171 @@ describe('repo_read', () => {
     const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: FILE }));
     expect(res.ok).toBe(true);
     expect(res.output).toContain('no episode has been produced yet');
+  });
+});
+
+describe('per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak)', () => {
+  const SCOPE_DOCS = { files: ['docs/series/cartoon/index.html'], dirs: ['docs'] };
+  const SCOPE_FOO = { files: ['mem20foo/bar.py'], dirs: ['mem20foo'] };
+
+  it('derives a scope from the files a brief names', () => {
+    const scope = endpoint.deriveReadScope(
+      'Implement the change in docs/series/cartoon/index.html and update mcp/server.py to wire it.',
+    );
+    expect(scope).not.toBeNull();
+    expect(scope?.dirs).toEqual(['docs', 'mcp']);
+    expect(scope?.files).toContain('docs/series/cartoon/index.html');
+    expect(scope?.files).toContain('mcp/server.py');
+  });
+
+  it('derives no scope when the brief names no files', () => {
+    expect(endpoint.deriveReadScope('Explore the repo and find what needs changing.')).toBeNull();
+    expect(endpoint.deriveReadScope('')).toBeNull();
+  });
+
+  it('ignores URL hosts when extracting mentions', () => {
+    const scope = endpoint.deriveReadScope(
+      'See https://github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md for context, then edit docs/series/cartoon/index.html.',
+    );
+    expect(scope?.dirs).toEqual(['docs']);
+    expect(scope?.files).not.toContain('github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md');
+  });
+
+  it('isPathInReadScope allows named files and their top-level dirs, nothing else', () => {
+    expect(endpoint.isPathInReadScope('docs/series/cartoon/index.html', SCOPE_DOCS)).toBe(true);
+    expect(endpoint.isPathInReadScope('docs/other.md', SCOPE_DOCS)).toBe(true);
+    expect(endpoint.isPathInReadScope('requirements.txt', SCOPE_DOCS)).toBe(false);
+    expect(endpoint.isPathInReadScope('mem20foo/bar.py', SCOPE_DOCS)).toBe(false);
+    expect(endpoint.isPathInReadScope('docs/series/cartoon/index.html', null)).toBe(true);
+  });
+
+  it('readScopeForJob scopes only implement-stage jobs', () => {
+    const brief = 'Stage the patch for job-scope-test in docs/series/cartoon/index.html.';
+    const stateImplement = {
+      jobs: [
+        {
+          id: 'job-scope-test',
+          stages: [{ stage: 'design' }, { stage: 'implement' }, { stage: 'upgrade' }],
+          currentStageIndex: 1,
+        },
+      ],
+    };
+    expect(endpoint.readScopeForJob(brief, 'job-scope-test', stateImplement)?.dirs).toEqual(['docs']);
+    const stateDesign = {
+      jobs: [
+        {
+          id: 'job-scope-test',
+          stages: [{ stage: 'design' }, { stage: 'implement' }, { stage: 'upgrade' }],
+          currentStageIndex: 0,
+        },
+      ],
+    };
+    expect(endpoint.readScopeForJob(brief, 'job-scope-test', stateDesign)).toBeNull();
+    expect(endpoint.readScopeForJob(brief, 'job-no-such-job', stateImplement)).toBeNull();
+    expect(endpoint.readScopeForJob(brief, '', stateImplement)).toBeNull();
+    expect(endpoint.readScopeForJob(brief, 'job-scope-test', null)).toBeNull();
+  });
+
+  it('jobIdFromDispatchText finds the job id in a brief', () => {
+    expect(endpoint.jobIdFromDispatchText('Implement job-dreamwork-foo for the implement stage.')).toBe(
+      'job-dreamwork-foo',
+    );
+    expect(endpoint.jobIdFromDispatchText('No job here.')).toBeNull();
+  });
+
+  it('the scope block tells the agent what it may read', () => {
+    const block = endpoint.readScopePromptBlock(SCOPE_DOCS);
+    expect(block).toContain('Files you may read');
+    expect(block).toContain('docs/');
+    expect(endpoint.readScopePromptBlock(null)).toBe('');
+  });
+
+  it('repo_read allows a read inside the job scope', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: FILE }), {
+      readScope: SCOPE_DOCS,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('no episode has been produced yet');
+  });
+
+  it('repo_read allows a sibling in the same scoped directory', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'mem20foo/other.py' }), {
+      readScope: SCOPE_FOO,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('OTHER = 2');
+  });
+
+  it('repo_read refuses a read outside the job scope and names what may be read', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'requirements.txt' }), {
+      readScope: SCOPE_DOCS,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain('outside this job');
+    expect(res.output).toContain('docs/');
+    const res2 = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'mem20foo/bar.py' }), {
+      readScope: SCOPE_DOCS,
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.output).toContain('outside this job');
+  });
+
+  it('repo_read without a scope reads as before (graceful degradation)', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'requirements.txt' }));
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('starlette');
+  });
+
+  it('shell allows a command with no repo path and one inside the scope', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'echo hello', cwd: dir }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('hello');
+    const res2 = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: `cat ${FILE}`, cwd: mem20 }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res2.ok).toBe(true);
+    expect(res2.output).toContain('no episode has been produced yet');
+  });
+
+  it('shell ignores URLs (they are not repo paths)', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'echo https://github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md', cwd: dir }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(true);
+  });
+
+  it('shell refuses a command that reads a repo file outside the scope', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'cat requirements.txt', cwd: mem20 }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain('outside this job');
+    const res2 = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: `cat ${join(mem20, 'requirements.txt')}`, cwd: dir }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res2.ok).toBe(false);
+    expect(res2.output).toContain('outside this job');
+  });
+
+  it('shell without a scope runs as before (graceful degradation)', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'cat requirements.txt', cwd: mem20 }),
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('starlette');
   });
 });
 

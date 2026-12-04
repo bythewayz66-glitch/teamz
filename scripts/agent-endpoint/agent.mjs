@@ -573,6 +573,229 @@ function countOccurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
+/* ===========================================================================
+ * Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak).
+ *
+ * The leak: implement agents burn their ~6 iterations (the 320s dispatch
+ * deadline binds first) exploring the whole repo via repo_read and shell
+ * reads instead of implementing and staging a patch, so the stage fails
+ * with "no patch staged". Jesse's order: scope exactly which files they
+ * are allowed to read.
+ *
+ * How it works:
+ *  - The /chat handler derives ONE scope per dispatch and threads it
+ *    through toolCtx (readScope). repo_read and shell enforce it at
+ *    runtime; the scope is also written into the system prompt so the
+ *    agent knows up front (prompt-level as well as runtime).
+ *  - The scope is derived per job from the job's own brief text — the
+ *    implement brief quotes the design/build outputs, which name the
+ *    files to change. It is never a hardcoded global list: a job that
+ *    names no files gets no scope.
+ *  - A scope is a set of top-level directories (the first path segment
+ *    of each file the brief names) plus the exact named files. A read
+ *    is allowed when the path is a named file or sits under a named
+ *    top-level directory. Directory scoping (not exact-file) is
+ *    deliberate: implementing a file needs its siblings — the test next
+ *    to it, the module __init__, the tools it wires — and the goal is
+ *    to stop whole-repo exploration, not to achieve least-privilege
+ *    perfection. The scope is still proportional to the job: a job
+ *    naming one subsystem may read one subsystem, not 140.
+ *  - Enforced on the IMPLEMENT stage only (the stage where the leak
+ *    kills jobs). Design needs to explore to find what to change, and
+ *    build needs the design's files plus test scaffolding; scoping
+ *    those stages would block legitimate work. The stage comes from
+ *    the job record in runner state (the same source stage_patch
+ *    uses), so a dispatch for any other stage — or a dispatch whose
+ *    job cannot be found — is unscoped.
+ *  - Graceful degradation at every step: no job id in the brief, job
+ *    not in runner state, state unreadable, not the implement stage,
+ *    or a brief that names no files — all yield NO scope, and reads
+ *    proceed exactly as before. A scope never blocks a job that has
+ *    no derivable file list.
+ *  - Lines: NOT scoped. The brief names files, not reliable line
+ *    numbers — the design output does not carry line ranges for the
+ *    files to change, and parsing line numbers out of prose would be
+ *    a guess, not a scope. File/directory scoping is what is built;
+ *    line ranges would need the design stage to emit them as data,
+ *    which is a design-stage change, not an endpoint one.
+ *  - Shell scoping is best-effort, not a sandbox: it catches explicit
+ *    path references in the command (absolute repo paths, and
+ *    relative paths that resolve to a repo file). It does not model
+ *    `cd`, variables, or command substitution, so a command that
+ *    changes directory and then reads relatively can slip through.
+ *    The primary enforcement is repo_read, the tool the agent uses
+ *    for reads; shell is a second net, not a guarantee.
+ * ========================================================================= */
+
+// Repo-style file paths a brief names (mirrors runner-lib's
+// briefFileMentions pattern, kept in sync). A match must carry a known
+// extension so version strings and bare words do not count as files.
+const READ_SCOPE_FILE_RE = /[\w./-]+\.(?:ts|tsx|js|mjs|py|md|json|html|css|yml|yaml|toml|txt|sh)\b/g;
+// Repo-style directory paths a brief names (a path ending in '/').
+const READ_SCOPE_DIR_RE = /(?:^|[\s"'(`])([\w.-]+\/[\w./-]*\/)/g;
+// A job id as it appears in a brief ("job-dreamwork-..." / "job-...").
+const READ_SCOPE_JOB_RE = /\bjob-[a-z0-9][a-z0-9-]*/;
+
+/** The file and directory paths a text names, deduplicated. */
+export function extractReadScopeMentions(text) {
+  const src = typeof text === 'string' ? text : '';
+  const files = new Set();
+  const dirs = new Set();
+  for (const m of src.matchAll(READ_SCOPE_FILE_RE)) {
+    const p = m[0].replace(/^\.\//, '');
+    if (!p || p.startsWith('/') || p.includes('://')) continue;
+    // A first segment with a dot is a URL host (github.com/...), not a
+    // repo path — repo top-level dirs never contain a dot.
+    if (p.split('/')[0].includes('.')) continue;
+    files.add(p);
+  }
+  for (const m of src.matchAll(READ_SCOPE_DIR_RE)) {
+    const p = m[1].replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!p || p.startsWith('/') || p.includes('://')) continue;
+    if (p.split('/')[0].includes('.')) continue;
+    dirs.add(p);
+  }
+  return { files: [...files].sort(), dirs: [...dirs].sort() };
+}
+
+/**
+ * The read scope for a brief: the top-level directories of the files
+ * the brief names, plus the exact named files. Returns null when the
+ * brief names no usable directory — a root-file-only brief, or one
+ * naming nothing at all, yields no scope (graceful degradation: the
+ * job reads as before instead of being blocked on a scope that cannot
+ * describe what it needs).
+ */
+export function deriveReadScope(text) {
+  const { files, dirs } = extractReadScopeMentions(text);
+  const scopeDirs = new Set();
+  for (const f of files) {
+    const top = f.split('/')[0];
+    if (top && !top.includes('.')) scopeDirs.add(top);
+  }
+  for (const d of dirs) {
+    const top = d.split('/')[0];
+    if (top && !top.includes('.')) scopeDirs.add(top);
+  }
+  if (scopeDirs.size === 0) return null;
+  return { files, dirs: [...scopeDirs].sort() };
+}
+
+/** True when repo-relative `rel` is inside `scope` (a scope of null means unscoped — allowed). */
+export function isPathInReadScope(rel, scope) {
+  if (!scope) return true;
+  if (scope.files.includes(rel)) return true;
+  const top = rel.split('/')[0];
+  return scope.dirs.includes(top);
+}
+
+/** The refusal an out-of-scope read gets — it names what the job MAY read, so the agent redirects instead of burning iterations. */
+export function readScopeRefusal(rel, scope) {
+  const allowed = [...scope.dirs.map((d) => `${d}/`), ...scope.files.filter((f) => !f.includes('/'))].join(', ');
+  return (
+    `read refused: ${rel} is outside this job's read scope. ` +
+    `This implement job may read only the subsystems its design names: ${allowed}. ` +
+    `Read those files instead — do not explore the rest of the repo. ` +
+    `If a file outside this scope is genuinely needed to implement, say so plainly in your reply instead of reading it.`
+  );
+}
+
+/** The system-prompt block that tells the agent its read scope up front (prompt-level as well as runtime). */
+export function readScopePromptBlock(scope) {
+  if (!scope) return '';
+  const allowed = [...scope.dirs.map((d) => `${d}/`), ...scope.files.filter((f) => !f.includes('/'))].join(', ');
+  return (
+    `## Files you may read\n` +
+    `This implement job is scoped to the files its design names. You may read only: ${allowed}. ` +
+    `Do not read other parts of the repo — a read outside this scope is refused, and the refusal names what you may read instead. ` +
+    `Read the files you need, stage your patch, and answer. If a file outside this scope is genuinely needed to implement, say so plainly in your reply instead of reading it.`
+  );
+}
+
+/**
+ * The read scope for one dispatch, stage-gated: only an implement-stage
+ * job gets a scope, and only from its own brief text. Every failure
+ * mode (no job id, unknown job, not implement, brief names no files)
+ * yields null — unscoped, reads as before. `state` is the parsed runner
+ * state (or null when it could not be read).
+ */
+export function readScopeForJob(text, jobId, state) {
+  if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId)) return null;
+  const job = Array.isArray(state?.jobs) ? state.jobs.find((j) => j.id === jobId) : null;
+  if (!job) return null;
+  const stage = job.stages?.[job.currentStageIndex]?.stage;
+  if (stage !== 'implement') return null;
+  return deriveReadScope(text);
+}
+
+/** The job id a dispatch brief names (first match), or null. */
+export function jobIdFromDispatchText(text) {
+  const m = typeof text === 'string' ? text.match(READ_SCOPE_JOB_RE) : null;
+  return m ? m[0] : null;
+}
+
+/**
+ * The shell counterpart of the read scope: refuse a command that
+ * references a repo path outside the scope. Best-effort — explicit
+ * paths only (see the header comment). Returns the refusal message,
+ * or null when the command is allowed. `cwd` is the command's working
+ * directory (SHELL_HOME when the caller passes none).
+ */
+export function shellScopeRefusal(command, cwd, scope) {
+  if (!scope) return null;
+  const refusal = (tok) => readScopeRefusal(tok, scope).replace(/^read refused:/, 'shell refused:');
+  // A working directory inside the repo is itself a directory read:
+  // refuse when it sits outside the scope (the repo root itself is
+  // fine — the command's own path tokens are checked below).
+  const cwdRel = repoRelPath(cwd);
+  if (cwdRel && cwdRel !== '' && !isPathInReadScope(cwdRel, scope)) {
+    return refusal(cwd);
+  }
+  const tokens = String(command ?? '').split(/[\s|;&<>()$`'"]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (tok.startsWith('-')) continue; // flag
+    if (tok.includes('://')) continue; // URL
+    if (tok === '.' || tok === './' || tok.startsWith('./')) {
+      // A bare '.' is the working directory itself: from the repo root
+      // that is the whole repo, which no scope covers.
+      if (cwdRel === '') return refusal(tok);
+      if (cwdRel && !isPathInReadScope(cwdRel, scope)) return refusal(tok);
+      continue;
+    }
+    let rel = null;
+    if (tok.startsWith(`${MEM20_ROOT}/`)) {
+      rel = tok.slice(MEM20_ROOT.length + 1);
+    } else if (tok.startsWith('/')) {
+      continue; // absolute path outside the repo — not a repo read
+    } else if (tok.includes('/')) {
+      // Relative path: it is a repo read only when it resolves to a
+      // repo file — under the repo root, or under a repo cwd.
+      if (existsSync(resolve(MEM20_ROOT, tok))) rel = tok;
+      else if (cwdRel && existsSync(resolve(cwd, tok))) rel = `${cwdRel}/${tok}`;
+      else continue;
+    } else if (/\.(?:ts|tsx|js|mjs|py|md|json|html|css|yml|yaml|toml|txt|sh)$/.test(tok)) {
+      // Bare filename: a repo-root file, or a file under a repo cwd.
+      if (existsSync(resolve(MEM20_ROOT, tok))) rel = tok;
+      else if (cwdRel && existsSync(resolve(cwd, tok))) rel = `${cwdRel}/${tok}`;
+      else continue;
+    } else {
+      continue; // command name, bare word — not a path
+    }
+    rel = (rel ?? '').replace(/\/+$/, '');
+    if (rel && !isPathInReadScope(rel, scope)) return refusal(tok);
+  }
+  return null;
+}
+
+/** Repo-relative path for an absolute path under MEM20_ROOT ('' for the root itself, null when outside the repo). */
+function repoRelPath(abs) {
+  if (typeof abs !== 'string' || !abs) return null;
+  const norm = resolve(abs);
+  if (norm === MEM20_ROOT) return '';
+  if (norm.startsWith(`${MEM20_ROOT}/`)) return norm.slice(MEM20_ROOT.length + 1);
+  return null;
+}
+
 /**
  * Read a file (or the excerpt around a search string) under MEM20_ROOT.
  * Args JSON: {"file", "find"?}. Returns at most ~1000 chars — the tool
@@ -580,7 +803,7 @@ function countOccurrences(text, needle) {
  * mid-sentence. `find` is how the agent reaches a sentence deep in a
  * file: the excerpt is centred on the first match.
  */
-export function runRepoRead(args) {
+export function runRepoRead(args, ctx) {
   let input;
   try {
     input = JSON.parse(args);
@@ -600,6 +823,15 @@ export function runRepoRead(args) {
     })
   ) {
     throw new Error(`repo_read refused: ${resolved.rel} is not readable through this tool`);
+  }
+  // Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak):
+  // an implement dispatch may read only the subsystems its design
+  // names. The refusal names what the job MAY read, so the agent
+  // redirects instead of burning iterations exploring. No scope in
+  // the context means unscoped — reads proceed as before.
+  const scope = ctx?.readScope ?? null;
+  if (scope && !isPathInReadScope(resolved.rel, scope)) {
+    throw new Error(readScopeRefusal(resolved.rel, scope));
   }
   let text;
   try {
@@ -1385,6 +1617,15 @@ export function runShell(args, opts = {}) {
   const command = typeof input?.command === 'string' ? input.command.trim() : '';
   if (!command) throw new Error('shell needs a "command" string');
   const cwd = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : SHELL_HOME;
+  // Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak):
+  // a command that references a repo path outside this implement
+  // job's scope is refused before it runs, with the scope named.
+  // No scope in opts means unscoped — the command runs as before.
+  const shellScope = opts.readScope ?? null;
+  if (shellScope) {
+    const refusal = shellScopeRefusal(command, cwd, shellScope);
+    if (refusal) throw new Error(refusal);
+  }
   const timeoutMs = opts.timeoutMs ?? SHELL_TIMEOUT_MS;
   return new Promise((resolve) => {
     let stdout = '';
@@ -4832,9 +5073,10 @@ const TOOL_DEFS = [
     description:
       'Read a file in the mem20 repo (/opt/mem20) — or the excerpt around a search string in it. ' +
       'Args must be a JSON object: {"file" (repo-relative path), "find" (optional sentence to centre the excerpt on)}. ' +
-      'Returns at most ~1000 chars. Never reads secrets or git internals.',
+      'Returns at most ~1000 chars. Never reads secrets or git internals. ' +
+      'On an implement job, reads are scoped to the subsystems the job design names — a read outside that scope is refused, and the refusal names what you may read instead.',
     usage: 'a JSON object, e.g. {"file": "docs/series/cartoon/index.html", "find": "no episode has been produced yet"}',
-    run: async (args) => runRepoRead(args),
+    run: async (args, ctx) => runRepoRead(args, ctx),
   },
   {
     name: 'stage_patch',
@@ -4900,9 +5142,10 @@ const TOOL_DEFS = [
       'Run a shell command as the teamz user (gh, file reads/writes, git, tests) — the basic tool for routing around blockers instead of stopping. ' +
       '30s timeout (killed, partial output kept) and ~4000 chars of output. A non-zero exit is an observation, not an error: the exit code and stderr come back so you can fix the command and retry. ' +
       'Clean environment: no secrets are passed to the shell, but gh is authenticated for the teamz repos. ' +
+      'On an implement job, a command that reads a repo file outside the subsystems the job design names is refused. ' +
       'Args must be a JSON object: {"command" (the shell command), "cwd" (optional working directory, default /var/lib/teamz-runner)}.',
     usage: 'a JSON object, e.g. {"command": "gh repo view bythewayz66-glitch/teamz --json nameWithOwner"} or {"command": "echo hello > /tmp/note.txt && cat /tmp/note.txt"}',
-    run: async (args) => runShell(args),
+    run: async (args, ctx) => runShell(args, { readScope: ctx?.readScope ?? null }),
   },
   ...PORT_TOOL_DEFS_REFERENCE,
   ...PORT_TOOL_DEFS_TEXT,
@@ -4996,8 +5239,10 @@ export function isToolAllowed(name, permissions) {
  * Run one tool. Never throws: an unknown tool, a network failure, or a
  * tool-side error all come back as { ok: false, output } so the loop can
  * feed the failure to the model as an observation. `ctx` (optional) is
- * the calling agent ({ agentId, agentName }) — only room_write uses it,
- * to record who posted to the room.
+ * the calling agent ({ agentId, agentName }) plus the per-job read scope
+ * ({ readScope }) — room_write uses it to record who posted to the
+ * room; repo_read and shell use readScope to enforce the job's read
+ * scope (Jesse, Dec 4, 2026 — the tool-call leak).
  */
 export async function executeTool(name, args, ctx) {
   const def = resolveToolName(name);
@@ -6297,7 +6542,7 @@ export const OPENAI_TOOLS = [
     function: {
       name: 'repo_read',
       description:
-        'Read a file in the mem20 repo (/opt/mem20) — or the excerpt around a search string in it. Returns at most ~1000 chars. Never reads secrets or git internals. Args is a JSON object with file (repo-relative path) and optional find (sentence to centre the excerpt on).',
+        'Read a file in the mem20 repo (/opt/mem20) — or the excerpt around a search string in it. Returns at most ~1000 chars. Never reads secrets or git internals. Args is a JSON object with file (repo-relative path) and optional find (sentence to centre the excerpt on). On an implement job, reads are scoped to the subsystems the job design names — a read outside that scope is refused.',
       parameters: {
         type: 'object',
         properties: {
@@ -6402,7 +6647,7 @@ export const OPENAI_TOOLS = [
     function: {
       name: 'shell',
       description:
-        'Run a shell command as the teamz user (gh, file reads/writes, git, tests). 30s timeout and ~4000 chars of output. A non-zero exit comes back with its exit code and stderr so you can fix the command and retry. Args is a JSON object with command (the shell command) and optional cwd.',
+        'Run a shell command as the teamz user (gh, file reads/writes, git, tests). 30s timeout and ~4000 chars of output. A non-zero exit comes back with its exit code and stderr so you can fix the command and retry. Args is a JSON object with command (the shell command) and optional cwd. On an implement job, a command that reads a repo file outside the subsystems the job design names is refused.',
       parameters: {
         type: 'object',
         properties: {
@@ -8438,15 +8683,35 @@ const server = createServer(async (req, res) => {
     // before the loop, so the run starts warm. Best-effort — a failed
     // load leaves the prompt unchanged.
     const teamMemory = await loadTeamMemory(agent, retainedPrompt);
-    const toolSystemPrompt = buildToolSystemPrompt(
-      agent,
-      statedMaxIterations,
-      teamMemory.text
-        ? [
-            `## Team memory\nThese are facts the team already verified and stored in mem20. Use them directly instead of searching again — if they answer the question, answer from them and say so. Do not contradict them without new evidence.\n\n${teamMemory.text}`,
-          ]
-        : [],
-    );
+    // Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak):
+    // derive ONE scope for this dispatch from the brief text (which
+    // quotes the design/build outputs naming the files to change),
+    // stage-gated to implement via the job record in runner state.
+    // Best-effort throughout: any failure yields NO scope and the
+    // dispatch proceeds unscoped, exactly as before.
+    let readScope = null;
+    try {
+      const dispatchText = (body?.messages ?? []).map((m) => m?.content ?? '').join('\n');
+      const dispatchJobId = jobIdFromDispatchText(dispatchText);
+      if (dispatchJobId) {
+        const dispatchState = loadRunnerStateJson();
+        readScope = readScopeForJob(dispatchText, dispatchJobId, dispatchState);
+      }
+    } catch {
+      readScope = null;
+    }
+    if (readScope) {
+      log(`read scope: agent=${agent?.name ?? '?'} job scoped to ${readScope.dirs.join(', ')}`);
+    }
+    const extraPromptBlocks = [];
+    if (teamMemory.text) {
+      extraPromptBlocks.push(
+        `## Team memory\nThese are facts the team already verified and stored in mem20. Use them directly instead of searching again — if they answer the question, answer from them and say so. Do not contradict them without new evidence.\n\n${teamMemory.text}`,
+      );
+    }
+    const scopeBlock = readScopePromptBlock(readScope);
+    if (scopeBlock) extraPromptBlocks.push(scopeBlock);
+    const toolSystemPrompt = buildToolSystemPrompt(agent, statedMaxIterations, extraPromptBlocks);
     // Context accounting (teamz #30): what this dispatch sends, by
     // section — the measurement the drop is judged against. The sizes
     // ride along in the usage fact stored in mem20.
@@ -8521,8 +8786,10 @@ const server = createServer(async (req, res) => {
       maxIterations: effectiveMaxIterations,
       deadline,
       permissions: agent?.permissions,
-      // Caller identity for the tools that record who acted (room_write).
-      toolCtx: { agentId: agent?.id, agentName: agent?.name },
+      // Caller identity for the tools that record who acted (room_write),
+      // and the per-job read scope for repo_read / shell (Jesse, Dec 4,
+      // 2026 — the tool-call leak; null when this dispatch is unscoped).
+      toolCtx: { agentId: agent?.id, agentName: agent?.name, readScope },
     });
     // Team brain (teamz #26): write the run back after the reply is
     // sent — fire and forget, never delaying the response. Usage stats
