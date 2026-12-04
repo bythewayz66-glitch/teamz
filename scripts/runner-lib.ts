@@ -44,6 +44,7 @@ import {
   isCommandAllowed,
   isJobDue,
   parkForApproval,
+  pauseJob,
   resumeJob,
   startStage,
   type JobStage,
@@ -454,6 +455,74 @@ export function saveRunnerState(path: string, state: RunnerState): void {
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf-8');
   renameSync(tmp, path);
+}
+
+/**
+ * Merge-save for overlapping ticks (Jesse, Dec 4 2026: "the round of jobs
+ * starts 30 seconds later regardless of the status of the current one" /
+ * "The machine should NEVER stop because of 1 job").
+ *
+ * Ticks now start every 30s whether the previous tick finished or not, so
+ * a plain `saveRunnerState` of one tick's in-memory state would clobber
+ * whatever a later tick already wrote (a job another tick started, a
+ * 'dispatched' run it recorded). This merges ONLY what this tick changed,
+ * computed by diffing `incoming` against `baseline` (the state as this
+ * tick loaded it):
+ * - jobs and approvals: upsert by id when new or changed vs baseline.
+ *   Never delete — an item missing from `incoming` may be another tick's
+ *   addition this tick never saw.
+ * - channelMessages: append-only; add any incoming message whose id is
+ *   not already on disk (idempotent).
+ * - every other top-level key: take the incoming value only when it
+ *   differs from baseline, else keep the disk value.
+ * With no other tick writing, the merge is exactly a plain save. The
+ * whole load-merge-save runs synchronously (no awaits) so it is atomic
+ * within this process. On a disk-load failure it falls back to saving
+ * `incoming` directly, so the tick's work is not lost.
+ */
+export function mergeRunnerState(path: string, incoming: RunnerState, baseline: RunnerState): void {
+  let disk: RunnerState;
+  try {
+    disk = loadRunnerState(path).state;
+  } catch {
+    saveRunnerState(path, incoming);
+    return;
+  }
+  const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+  const upsertById = <T extends { id: string }>(diskList: T[], incomingList: T[], baselineList: T[]): T[] => {
+    const baseById = new Map(baselineList.map((x) => [x.id, x]));
+    const out = [...diskList];
+    const idx = new Map(out.map((x, i) => [x.id, i]));
+    for (const item of incomingList) {
+      const base = baseById.get(item.id);
+      // Unchanged vs this tick's baseline: this tick did not touch it —
+      // keep whatever is on disk (another tick may have updated it).
+      if (base !== undefined && same(item, base)) continue;
+      if (idx.has(item.id)) out[idx.get(item.id)!] = item;
+      else {
+        idx.set(item.id, out.length);
+        out.push(item);
+      }
+    }
+    return out;
+  };
+  const merged: RunnerState = structuredClone(disk);
+  merged.jobs = upsertById(disk.jobs, incoming.jobs, baseline.jobs);
+  merged.approvals = upsertById(disk.approvals, incoming.approvals, baseline.approvals);
+  const diskMsgIds = new Set(disk.channelMessages.map((m) => m.id));
+  for (const m of incoming.channelMessages) {
+    if (!diskMsgIds.has(m.id)) {
+      merged.channelMessages.push(m);
+      diskMsgIds.add(m.id);
+    }
+  }
+  for (const key of Object.keys(incoming) as (keyof RunnerState)[]) {
+    if (key === 'jobs' || key === 'approvals' || key === 'channelMessages') continue;
+    if (!same(incoming[key], baseline[key])) {
+      (merged as unknown as Record<string, unknown>)[key] = incoming[key];
+    }
+  }
+  saveRunnerState(path, merged);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1830,6 +1899,45 @@ export function writeNeedFile(needsDir: string, candidate: NeedCandidate, nowMs:
   return name;
 }
 
+/**
+ * Stuck-job rule (Jesse, Dec 4 2026: "If a job gets stuck send it to
+ * dreamz and then move on dont wait for a reply" / "The machine should
+ * NEVER stop because of 1 job").
+ *
+ * Fire-and-forget: writes a need to the Dreamz inbox describing the stuck
+ * job/stage/reason, so Dreamz dreams the smallest invention that finds
+ * what is blocking it. The need is deduped within 24h (same text), so a
+ * job that keeps hitting the same blocker files once a day, not once a
+ * tick. Returns the need filename, or null when there is no needs dir,
+ * the need is a duplicate, or the write failed. Never throws and never
+ * waits for a reply — a need-write failure is logged and the caller
+ * still parks the job, so the machine moves on either way. Dreamz is
+ * paused as of Dec 4 2026, so needs written now queue in the inbox
+ * until she resumes; the "move on" half works immediately.
+ */
+export function sendStuckJobToDreamz(
+  needsDir: string | undefined,
+  job: ProductJob,
+  stage: string,
+  reason: string,
+  nowMs: number,
+  log: (message: string) => void,
+): string | null {
+  if (!needsDir) return null;
+  const text =
+    `Stuck job: ${job.id} ("${job.name}") is stuck at stage "${stage}" — ${reason}. ` +
+    `Dream the smallest invention that finds what is blocking it and how to unstick it.`;
+  try {
+    if (isNeedDuplicate(needsDir, text, nowMs)) return null;
+    return writeNeedFile(needsDir, { text, source: 'need-router', jobId: job.id, kind: 'stuck', createJob: false }, nowMs);
+  } catch (err) {
+    log(
+      `stuck-job-to-dreamz: could not write need for ${job.id} (${err instanceof Error ? err.message : String(err)}) — job still parked, machine moves on`,
+    );
+    return null;
+  }
+}
+
 /** The stage shape for a need-based job (the bridge's 5-stage dreamwork shape, minus dream lineage). */
 function needJobStages(agentId: string, needText: string): Array<{
   stage: JobStage;
@@ -2848,13 +2956,14 @@ export interface RunnerDeps {
   minDispatchGapMs?: number;
   /**
    * Maximum product jobs started per tick. The effective cap is the
-   * active dispatch-slot count (see assessDispatchSlots): 1 normally,
-   * 2 while a backlog of HEAVY_BACKLOG_JOBS or more product jobs is
-   * due — a value passed here above the active slots is clamped in
-   * processDue, so jobs started per tick never exceed slots open
-   * (default DEFAULT_MAX_JOBS_PER_TICK = 1; was 1 under the Nov 27,
-   * 2026 fleet slowdown, 6 before that, briefly 3 on Nov 28, 2026
-   * before Jesse rejected 3 slots the same day). A tick that starts
+   * active dispatch-slot count (see assessDispatchSlots): 6 always
+   * (Dec 4, 2026, Jesse: 6 slots, BASE = MAX = 6) — a value passed
+   * here above the active slots is clamped in processDue, so jobs
+   * started per tick never exceed slots open (default
+   * DEFAULT_MAX_JOBS_PER_TICK = 1; was 1 under the Nov 27, 2026
+   * fleet slowdown, 6 before that, briefly 3 on Nov 28, 2026 before
+   * Jesse rejected 3 slots the same day, then back to 6 on Dec 4,
+   * 2026). A tick that starts
    * every due product job takes hours — with ~160 active jobs the 30s tick interval is
    * skipped while one is in flight, so the Orchestrator (15-min) and
    * hourly crons miss their 1-minute windows and never fire (observed
@@ -2971,10 +3080,11 @@ export function countDueProductJobs(state: RunnerState, now: Date): number {
 
 /**
  * Heavy hours are a backlog, not a clock: at tick start, if at least
- * HEAVY_BACKLOG_JOBS product jobs are due, one slot cannot take them
- * all this tick, so the second slot opens. As soon as fewer are due
- * the pool closes back to 1 — steady-state call volume stays at the
- * 1-slot level and only briefly doubles while a real backlog drains.
+ * HEAVY_BACKLOG_JOBS product jobs are due, the pool opens to
+ * MAX_DISPATCH_SLOTS; otherwise it sits at BASE_DISPATCH_SLOTS. Dec 4,
+ * 2026 (Jesse: 6 slots): BASE = MAX = 6, so the pool is always 6 and
+ * the assessment is a no-op — kept so a future BASE/MAX change
+ * re-enables the open/close behaviour without touching this code.
  * Pure (reads state only); processDue applies the result.
  */
 export function assessDispatchSlots(state: RunnerState, now: Date): number {
@@ -3197,11 +3307,23 @@ export function isRateLimitError(err: unknown): boolean {
  * A failure in one item is recorded on that item and logged; it never
  * aborts the rest of the tick.
  */
+/**
+ * Which half of the tick to run. Two loops (Jesse, Dec 4 2026: "Make 2
+ * ticks one for supervisors and crons and 1 for jobs"): the coordination
+ * loop runs the need router, crons, rescue, recovery and sweep, and the
+ * product loop runs only the product jobs — each on its own 30s interval,
+ * never waiting behind the other. Omitted runs both halves in order (the
+ * old single-tick behaviour, kept for tests and the in-tab runner).
+ */
+export type TickHalf = 'coordination' | 'product';
+
 export async function processDue(
   input: RunnerState,
   now: Date,
   deps: RunnerDeps,
+  opts: { only?: TickHalf } = {},
 ): Promise<ProcessDueResult> {
+  const only = opts.only;
   const state: RunnerState = structuredClone(input);
   const nowMs = now.getTime();
   const fired: string[] = [];
@@ -3242,21 +3364,24 @@ export async function processDue(
   // HEAVY_BACKLOG_JOBS jobs are due (Jesse, Nov 28, 2026 — 1 slot,
   // second only under backlog). The pool closes back to 1 as soon as
   // the backlog drains below the threshold, so steady-state call
-  // volume stays at the 1-slot level. Set before the first dispatch:
-  // no slot is ever busy at a tick boundary (ticks never overlap and
-  // every dispatch is awaited), so shrinking the pool here can never
-  // strand a running dispatch.
+  // volume stays at the 1-slot level. Set before the first dispatch.
+  // Ticks overlap now (Jesse, Dec 4 2026), so a slot CAN be busy at a
+  // tick boundary — shrinking the pool only ever withholds idle slots
+  // (acquireDispatchSlot hands out non-busy ones), never strands a
+  // running dispatch.
   const dueProductJobs = countDueProductJobs(state, now);
   const nextSlots = assessDispatchSlots(state, now);
   if (nextSlots !== activeDispatchSlots) {
     activeDispatchSlots = nextSlots;
     if (nextSlots > BASE_DISPATCH_SLOTS) {
-      deps.log(`heavy backlog: ${dueProductJobs} product jobs due — opening second dispatch slot for this tick`);
+      deps.log(`heavy backlog: ${dueProductJobs} product jobs due — opening to ${nextSlots} dispatch slots for this tick`);
     } else {
-      deps.log(`backlog drained: ${dueProductJobs} product job(s) due — back to one dispatch slot`);
+      deps.log(`backlog drained: ${dueProductJobs} product job(s) due — back to ${nextSlots} dispatch slot(s)`);
     }
   }
 
+  // Coordination half (Loop A) — skipped by the product loop.
+  if (only !== 'product') {
   // Need router (LLM-to-runtime rewrite, Dec 3 2026): the Orchestrator's
   // 15-min room-read is replaced by deterministic routing from state.
   // Runs once per tick, before the product loop; writes at most one need
@@ -3275,6 +3400,7 @@ export async function processDue(
       emit(`need-router FAILED (${err instanceof Error ? err.message : String(err)}) — needs skipped this tick, nothing dropped`);
     }
   }
+  } // end coordination half (need router)
 
   // Slot-spaced dispatch: every prompt in this tick goes through here,
   // so the wait between dispatches happens OUTSIDE any dispatch's 330s
@@ -3350,6 +3476,8 @@ export async function processDue(
     return reply;
   };
 
+  // Coordination half (Loop A) — crons, rescue, recovery, sweep.
+  if (only !== 'product') {
   const { dueJobs: dueJobsUnsorted, dueTriggers } = schedulerTick(now, state.cronJobs, state.triggers);
   // Due crons fire most-frequent-first: the Orchestrator (every 15 min)
   // is the coordinator for everything else, so it must not wait behind
@@ -3896,11 +4024,17 @@ export async function processDue(
       }
     }
   }
+  } // end coordination half (crons, rescue, recovery, sweep)
 
+  // Product half (Loop B) — skipped by the coordination loop, so product
+  // jobs never wait behind supervisors or crons.
+  if (only !== 'coordination') {
   // Product jobs. Capped per tick (see RunnerDeps.maxJobsPerTick): a tick
-  // that starts every due product job takes hours, so the 30s tick
-  // interval is skipped while one is in flight and the Orchestrator /
-  // hourly crons miss their windows. Due jobs not started stay due and
+  // that starts every due product job takes hours. The cap bounds the
+  // product loop's own iteration; the coordination loop runs on its own
+  // 30s interval (two loops, Jesse Dec 4 2026), so a long product
+  // iteration no longer makes the Orchestrator / hourly crons miss
+  // their windows. Due jobs not started stay due and
   // drain on later ticks — nothing is dropped. The cap counts jobs
   // started (a job that turns out to be blocked without dispatching
   // still counts: it is the conservative bound that keeps the tick
@@ -3915,13 +4049,19 @@ export async function processDue(
   const dueToStart: ProductJob[] = [];
   // Dreamwork first (Jesse, Dec 3, 2026): dreamwork jobs dispatch
   // before any other product job, whatever their position in the file.
-  // File order is kept inside each group (stable sort). The mundane
-  // jobs behind them stay due and drain on later ticks — nothing is
-  // dropped, they are only pushed back.
+  // Within each group, further along first (Jesse, Dec 4, 2026 — the
+  // queue backlog: all 87 dreamwork jobs due at once, 6 slots per tick,
+  // so a job at build/implement sat buried behind dozens of design-stage
+  // jobs and never got a slot). A higher currentStageIndex means closer
+  // to live, so it goes first. File order is the tiebreak (stable sort).
+  // The mundane jobs behind them stay due and drain on later ticks —
+  // nothing is dropped, they are only pushed back.
   const orderedJobs = [...state.jobs].sort((a, b) => {
     const ad = a.id.startsWith(DREAMWORK_JOB_PREFIX) ? 0 : 1;
     const bd = b.id.startsWith(DREAMWORK_JOB_PREFIX) ? 0 : 1;
-    return ad - bd;
+    if (ad !== bd) return ad - bd;
+    if (b.currentStageIndex !== a.currentStageIndex) return b.currentStageIndex - a.currentStageIndex;
+    return 0;
   });
   for (let job of orderedJobs) {
     // A parked job whose current stage has no pending approval and no
@@ -3975,6 +4115,7 @@ export async function processDue(
       await checkpoint();
     }),
   );
+  } // end product half
 
   // One due product job's stage, from gate check to recorded run.
   // Defined here (not hoisted out of processDue) because it closes over
@@ -3982,6 +4123,18 @@ export async function processDue(
   async function runOneProductJob(job: ProductJob): Promise<void> {
     const plan = currentStage(job);
     if (!plan) return;
+    // Stuck-job rule (Jesse, Dec 4 2026): a job that cannot proceed at a
+    // stage goes to Dreamz and the machine moves on. Writes the need
+    // (fire-and-forget, never waits for a reply) and parks the job
+    // 'paused' — never auto-resumed, so it cannot tight-loop — then the
+    // tick continues to the next job.
+    const parkStuck = (stageJob: ProductJob, stage: string, reason: string): void => {
+      const file = sendStuckJobToDreamz(deps.needsDir, stageJob, stage, reason, nowMs, deps.log);
+      state.jobs = state.jobs.map((j) => (j.id === stageJob.id ? pauseJob(stageJob, nowMs) : j));
+      emit(
+        `job ${stageJob.name} / ${stage}: STUCK — parked, machine moves on${file ? ` (need sent to Dreamz: ${file})` : ''}`,
+      );
+    };
     let started = startStage(job, state.approvals, nowMs);
     if (!started.ok) {
       const blockedReason = started.reason;
@@ -4080,6 +4233,17 @@ export async function processDue(
         emit(`job ${job.name} / ${plan.stage}: DENIED by mechanical gate — ${mech.reason}`);
         if (denialAttempts(state, job.id, plan.stage) >= 2) {
           emit(`job ${job.name} / ${plan.stage}: denied twice — parked, waits for a new need/dream cycle`);
+          const deniedFile = sendStuckJobToDreamz(
+            deps.needsDir,
+            job,
+            plan.stage,
+            `denied twice by mechanical gate: ${mech.reason ?? 'mechanical gate denied'}`,
+            nowMs,
+            deps.log,
+          );
+          emit(
+            `job ${job.name} / ${plan.stage}: STUCK (denied twice) — sent to Dreamz${deniedFile ? ` (need ${deniedFile})` : ''}`,
+          );
           return;
         }
         try {
@@ -4181,6 +4345,17 @@ export async function processDue(
             // stage never re-runs on its own.
             if (denialAttempts(state, job.id, plan.stage) >= 2) {
               emit(`job ${job.name} / ${plan.stage}: denied twice — parked, waits for a new need/dream cycle`);
+              const deniedFile = sendStuckJobToDreamz(
+                deps.needsDir,
+                job,
+                plan.stage,
+                `denied twice by Reviewer: ${verdict.reason}`,
+                nowMs,
+                deps.log,
+              );
+              emit(
+                `job ${job.name} / ${plan.stage}: STUCK (denied twice) — sent to Dreamz${deniedFile ? ` (need ${deniedFile})` : ''}`,
+              );
               return;
             }
             try {
@@ -4311,6 +4486,13 @@ export async function processDue(
       emit(
         `job ${job.name} / ${plan.stage}: command ${result.ok ? 'ok' : 'failed'} (exit ${result.exitCode})`,
       );
+      if (!result.ok) {
+        parkStuck(
+          nextJob,
+          plan.stage,
+          `command failed (exit ${result.exitCode})${result.timedOut ? ' — timed out' : ''}: ${output.slice(0, 200)}`,
+        );
+      }
       if (reset) {
         emit(
           `job ${job.name}: cycle ${nextJob.cyclesCompleted} complete — auto-reset to stage 0, next run on schedule`,
@@ -4330,6 +4512,7 @@ export async function processDue(
       );
       state.jobs = state.jobs.map((j) => (j.id === job.id ? nextJob : j));
       emit(`job ${job.name} / ${plan.stage}: unknown agent ${started.run.agentId}, run failed`);
+      parkStuck(nextJob, plan.stage, `unknown agent ${started.run.agentId} — no agent record to dispatch to`);
       return;
     }
     try {
@@ -4361,6 +4544,7 @@ export async function processDue(
       );
       state.jobs = state.jobs.map((j) => (j.id === job.id ? nextJob : j));
       emit(`job ${job.name} / ${plan.stage}: FAILED ${err instanceof Error ? err.message : String(err)}`);
+      parkStuck(nextJob, plan.stage, `dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

@@ -127,7 +127,7 @@ describe('restart mid-tick — checkpoint plus orphan reaping', () => {
     expect(fired).not.toContain('ping');
   });
 
-  it('without the boot sweep, the orphan blocks its job until the 2 h age backstop reaps it', async () => {
+  it('without the boot sweep, the orphan blocks its job until the 2 h age backstop reaps it — then the stuck job goes to Dreamz and is parked, not retried (Jesse, Dec 4 2026)', async () => {
     const deps = (prompts: string[]) => ({
       dispatchPrompt: async (_a: RunnerAgent, p: string) => {
         prompts.push(p);
@@ -152,8 +152,13 @@ describe('restart mid-tick — checkpoint plus orphan reaping', () => {
     // not run.)
     expect(early.filter((p) => p.includes('[runner context:'))).toHaveLength(0);
     const late: string[] = [];
-    state = (await processDueWithRhythm(state, new Date(T0 + ORPHAN_RUN_MAX_AGE_MS + 10 * MIN), deps(late))).state;
-    expect(late.some((p) => p.includes('[runner context:'))).toBe(true);
+    const out = await processDueWithRhythm(state, new Date(T0 + ORPHAN_RUN_MAX_AGE_MS + 10 * MIN), deps(late));
+    state = out.state;
+    // Stuck-job rule: the reaped orphan is a stuck job — it goes to
+    // Dreamz and is parked, so the stage does NOT run again here.
+    expect(late.some((p) => p.includes('[runner context:'))).toBe(false);
+    expect(state.jobs[0].status).toBe('paused');
+    expect(out.fired.some((l) => l.includes('STUCK') && l.includes('orphaned run'))).toBe(true);
   });
 
   it('boot sweep fails the orphan, keeps the stage, and the job runs on the first tick', async () => {
