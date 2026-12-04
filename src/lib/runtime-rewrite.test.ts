@@ -1158,6 +1158,75 @@ describe('processDue — the four runtimes working together', () => {
     expect(fired.some((f) => f.includes('sent back to implement'))).toBe(true);
   });
 
+  it('a job already parked at upgrade behind a no-patch denial is rewound by the sweep, not left there until the denial expires', async () => {
+    const { root } = fixtureRepo();
+    const patchDir = tmpDir();
+    const job = upgradeJob(root);
+    // Manual schedule so the rewound job is not re-dispatched in the
+    // same tick — this test isolates the sweep itself.
+    const parked = { ...job, status: 'awaiting_approval' as const, schedule: { kind: 'manual' as const } };
+    const priorDenial = decideApprovalByDecider(
+      requestApproval(job.id, job.name, 'upgrade', 'needs a decision', T0_MS - 1000),
+      'denied',
+      'no patch staged for job job-x (checked /var/lib/teamz-runner/patches/job-x.json)',
+      'mechanical-gate',
+      T0_MS - 500,
+    );
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [parked],
+      approvals: [priorDenial],
+    };
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async () => 'should never run — the sweep rewinds, the job is manual so it is not re-dispatched',
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir,
+      repoRoot: root,
+    });
+    // Rewound to implement, active and due at once — the parked job
+    // does not wait out the 12h denial TTL.
+    expect(out.jobs[0].currentStageIndex).toBe(1);
+    expect(out.jobs[0].status).toBe('active');
+    expect(out.jobs[0].lastRunAt).toBe(0);
+    expect(fired.some((f) => f.includes('sent back to implement'))).toBe(true);
+  });
+
+  it('a parked job that already had its send-back is sent to Dreamz by the sweep, not rewound again', async () => {
+    const { root } = fixtureRepo();
+    const patchDir = tmpDir();
+    const needsDir = tmpDir();
+    const job = upgradeJob(root);
+    const parked = { ...job, status: 'awaiting_approval' as const };
+    const denial = (when: number) =>
+      decideApprovalByDecider(
+        requestApproval(job.id, job.name, 'upgrade', 'needs a decision', when - 1000),
+        'denied',
+        'no patch staged for job job-x (checked /var/lib/teamz-runner/patches/job-x.json)',
+        'mechanical-gate',
+        when - 500,
+      );
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-atlas', 'Atlas'), agent('agent-reviewer', 'Reviewer')],
+      jobs: [parked],
+      approvals: [denial(T0_MS - 2000), denial(T0_MS - 1000)],
+    };
+    const { state: out, fired } = await processDue(state, T0, {
+      dispatchPrompt: async () => 'should never run',
+      executeCommand: commandStub(),
+      log: silentLog(),
+      patchDir,
+      repoRoot: root,
+      needsDir,
+    });
+    expect(out.jobs[0].currentStageIndex).toBe(2);
+    expect(out.jobs[0].status).toBe('paused');
+    expect(readdirSync(needsDir).filter((n) => n.endsWith('.json'))).toHaveLength(1);
+    expect(fired.some((f) => f.includes('sent all the way back to Dreamz'))).toBe(true);
+  });
+
   it('a second no-patch upgrade denial goes all the way back to Dreamz, not around again', async () => {
     const { root } = fixtureRepo();
     const patchDir = tmpDir();

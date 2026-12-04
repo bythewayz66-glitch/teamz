@@ -4124,6 +4124,51 @@ export async function processDue(
     return 0;
   });
   for (let job of orderedJobs) {
+    // Jesse's rule (Dec 4 2026): a job parked at upgrade behind a "no
+    // patch staged" denial is stuck — the gate already decided it has
+    // nothing to push, and a denial is terminal until resumed by hand,
+    // so it would sit there until the denial expires (12h) instead of
+    // ever reaching the gate again. The deny branch rewinds a FRESH
+    // denial in the same tick, but a job denied before this fix shipped
+    // is already parked, so the rewind has to find it here. One
+    // send-back only: a first no-patch denial goes back to implement;
+    // a job that already had its send-back goes all the way back to
+    // Dreamz (parked, need written, machine moves on).
+    const parkedPlan = currentStage(job);
+    if (job.status === 'awaiting_approval' && parkedPlan?.stage === 'upgrade') {
+      const sendBacks = missingPatchSendBacks(job, state.approvals);
+      const deniedNoPatch = state.approvals.some(
+        (a) =>
+          a.jobId === job.id &&
+          a.stage === 'upgrade' &&
+          a.status === 'denied' &&
+          a.reason.includes(NO_PATCH_STAGED),
+      );
+      if (deniedNoPatch && sendBacks === 1) {
+        const implementIdx = job.stages.findIndex((s) => s.stage === 'implement');
+        if (implementIdx >= 0) {
+          job = { ...job, currentStageIndex: implementIdx, status: 'active', lastRunAt: 0, updatedAt: nowMs };
+          state.jobs = state.jobs.map((j) => (j.id === job.id ? job : j));
+          emit(
+            `job ${job.name} / upgrade: no patch staged — sent back to implement (one send-back; a second miss goes to Dreamz)`,
+          );
+        }
+      } else if (deniedNoPatch && sendBacks >= 2) {
+        const file = sendStuckJobToDreamz(
+          deps.needsDir,
+          job,
+          'upgrade',
+          'upgrade denied for no patch staged after its one send-back',
+          nowMs,
+          deps.log,
+        );
+        job = pauseJob(job, nowMs);
+        state.jobs = state.jobs.map((j) => (j.id === job.id ? job : j));
+        emit(
+          `job ${job.name} / upgrade: no patch staged after its one send-back — sent all the way back to Dreamz${file ? ` (need ${file})` : ''} — parked, machine moves on`,
+        );
+      }
+    }
     // A parked job whose current stage has no pending approval and no
     // denied approval was parked transiently — the Reviewer was
     // unreachable, unreadable, or not configured, and no approval record
@@ -4132,7 +4177,6 @@ export async function processDue(
     // pending or denied approval stays parked: a denial is terminal
     // until the job is resumed by hand, and a pending request is never
     // asked twice.
-    const parkedPlan = currentStage(job);
     if (
       job.status === 'awaiting_approval' &&
       parkedPlan &&
