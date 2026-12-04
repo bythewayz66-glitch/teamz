@@ -221,26 +221,22 @@ async function runOneTick(
         return loaded.state.agents;
       }
     },
-    // 3 minutes between dispatches on the same slot (see
+    // 30 seconds between dispatches on the same slot (see
     // RunnerDeps.minDispatchGapMs): Jesse changed the gap Dec 3, 2026
     // from 15 min to 3 min ("change the 15 minute delay to 3 mins") to
-    // unstick the fleet — the 15-min gap plus the driver's 5-min
-    // restarts starved product dispatches (ballots stuck at 1/108, zero
-    // votes in ~4 hours). The gap is the master throttle and applies
-    // PER SLOT across ticks; the fleet runs 1 slot normally (~1 dispatch
-    // per ~4 minutes, ~3,850 model calls/day at ~10 calls per dispatch
-    // — about 5x the 15-min rate, so watch 429s until the model split
-    // lands), and a second slot opens only while a backlog of 2+ product
-    // jobs is due (Nov 28, 2026 — Jesse: "go back to 1, with a second
-    // during heavy hours"; 3 slots were rejected the same day — they
-    // would have tripled call volume). Every agent and job — Reviewer,
+    // unstick the fleet, then from 3 min to 30s ("Change 3 minutes to 30
+    // seconds") because the runner was up but not moving product work —
+    // the 73 dreamwork jobs sat with 0 runs. The gap is the master
+    // throttle and applies PER SLOT across ticks. The 429 watch (cron
+    // dispatch-gap-429-watch, every 15 min) backs off to 7 min if real
+    // DeepInfra 429s hit 10/hour. Every agent and job — Reviewer,
     // triage, rescue included — flows through the same dispatch and
     // slows at the same pace; nothing is exempt, nothing is stopped.
     // (The gap's original job still holds: waiting BETWEEN dispatches
     // keeps every dispatch's model call inside its 330s budget.) The
     // tick gets longer; the service skips ticks while one is still
     // running (tick guard in main()).
-    minDispatchGapMs: 180_000,
+    minDispatchGapMs: 30_000,
     // Rhythm-rule events (orphan reaped, approval expired, backlog drain
     // estimate) go to the telemetry log; the backlog line only when it changes.
     onRhythmEvent: (type, fields) => {
