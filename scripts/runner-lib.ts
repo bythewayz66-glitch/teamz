@@ -3078,23 +3078,25 @@ export interface ProcessDueResult {
 }
 
 /**
- * Dispatch slots (Jesse, Dec 4, 2026: "i want 6 slots" — the fleet is
- * down to 17 agents after the Dec 4 cull, from 107, so the runner runs
- * SIX dispatches at a time now; previously 1 normally with a 2nd under
- * backlog, Jesse Nov 28, 2026, when the fleet was 107 and 3 slots would
- * have tripled call volume). Each slot carries its own inter-dispatch
- * gap (see RunnerDeps.minDispatchGapMs), so the per-slot rate-limit
- * protection is unchanged. The pool lives at module scope so the gap
- * survives across ticks in the long-lived runner (a restart resets it;
- * the first dispatches after a restart are immediate). Ticks never
- * overlap (tick guard in scripts/runner.ts), so the pool only ever
- * arbitrates within one tick — no cross-tick locking, and no slot is
- * ever held across a tick boundary: a dispatch holds its slot for its
- * whole call and frees it in `finally`, so a failed, timed-out, or
- * killed run never leaks its slot.
+ * Dispatch slots (Jesse, Dec 4, 2026 ~19:08 MST: "i want 20 slots" —
+ * raised from 6; the fleet is down to 17 agents after the Dec 4 cull,
+ * from 107, so the runner runs TWENTY dispatches at a time now;
+ * previously 6, Jesse Dec 4, 2026, and before that 1 normally with a
+ * 2nd under backlog, Jesse Nov 28, 2026, when the fleet was 107 and 3
+ * slots would have tripled call volume). Each slot carries its own
+ * inter-dispatch gap (see RunnerDeps.minDispatchGapMs), so the
+ * per-slot rate-limit protection is unchanged. The pool lives at
+ * module scope so the gap survives across ticks in the long-lived
+ * runner (a restart resets it; the first dispatches after a restart
+ * are immediate). Ticks never overlap (tick guard in
+ * scripts/runner.ts), so the pool only ever arbitrates within one
+ * tick — no cross-tick locking, and no slot is ever held across a
+ * tick boundary: a dispatch holds its slot for its whole call and
+ * frees it in `finally`, so a failed, timed-out, or killed run never
+ * leaks its slot.
  */
-/** Dispatch slots in normal operation (Jesse, Dec 4, 2026: 6). */
-export const BASE_DISPATCH_SLOTS = 6;
+/** Dispatch slots in normal operation (Jesse, Dec 4, 2026: 20). */
+export const BASE_DISPATCH_SLOTS = 20;
 /** Dreamwork jobs (built from the dreamer's own inventions) dispatch
  * before any other product job — Jesse, Dec 3, 2026: dreamz first in
  * line. The driver's front-insert does not hold (the runner's
@@ -3102,8 +3104,8 @@ export const BASE_DISPATCH_SLOTS = 6;
  * itself takes dreamwork jobs first. Twin of the same constant in
  * scripts/loop-driver.ts. */
 export const DREAMWORK_JOB_PREFIX = 'job-dreamwork-';
-/** Absolute ceiling of the slot pool — 6 slots (Jesse, Dec 4, 2026). */
-export const MAX_DISPATCH_SLOTS = 6;
+/** Absolute ceiling of the slot pool — 20 slots (Jesse, Dec 4, 2026). */
+export const MAX_DISPATCH_SLOTS = 20;
 /**
  * Heavy-hours threshold: this many product jobs due at tick start
  * opens the second slot (see assessDispatchSlots).

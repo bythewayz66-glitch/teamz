@@ -299,12 +299,12 @@ describe('queue drain at the current spacing', () => {
     stages: [{ stage: 'design', agentId: 'a' }, { stage: 'review', agentId: 'b' }], runs: [], lastRunAt: null, ...over,
   });
 
-  it('counts remaining stages of due jobs and uses 6 slots for a backlog (Dec 4, 2026: 6 slots)', () => {
+  it('counts remaining stages of due jobs and uses 20 slots for a backlog (Dec 4, 2026: 20 slots)', () => {
     const q = queueDrain({ runner: snap({ jobs: [job('1'), job('2'), job('3', { lastRunAt: NOW })] }), now: NOW });
     expect(q.dueJobs).toBe(2);
     expect(q.queued).toBe(4);
-    expect(q.slots).toBe(6);
-    // 4 queued stages over 6 slots = 1 round.
+    expect(q.slots).toBe(20);
+    // 4 queued stages over 20 slots = 1 round.
     expect(q.drainMinMs).toBe(1 * 30_000);
     expect(q.drainMaxMs).toBe(1 * (30_000 + 600_000));
     expect(q.neverRunJobs).toBe(2);
@@ -315,7 +315,7 @@ describe('queue drain at the current spacing', () => {
     const r = snap({ jobs: [job('1')] });
     const now900 = queueDrain({ runner: r, now: NOW, gapMs: 900_000 });
     const now1800 = queueDrain({ runner: r, now: NOW, gapMs: 1_800_000 });
-    expect(now900.slots).toBe(6);
+    expect(now900.slots).toBe(20);
     expect(now1800.drainMinMs).toBe(2 * now900.drainMinMs);
   });
 
