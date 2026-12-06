@@ -174,7 +174,7 @@ describe('buildToolSystemPrompt', () => {
     expect(prompt).toContain('- name: Scout');
     expect(prompt).toContain('- instructions: You research things.');
     expect(prompt).toContain('## Skills');
-    expect(prompt).toContain('Research');
+    expect(prompt).toContain('- Research (L5)');
     expect(prompt).toContain('## Tools you may call');
     expect(prompt).toContain('wikipedia');
     expect(prompt).toContain('calculator');

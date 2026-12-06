@@ -36,6 +36,12 @@ export interface AgentSkill {
   label: string;
   /** 1 = knows it, 5 = specialist depth. */
   level: number;
+  /**
+   * What the skill actually does — the guidance line the prompt renders
+   * beside the label. Optional: a hand-made agent may carry a skill with no
+   * description, and the render falls back to the bare label.
+   */
+  description?: string;
 }
 
 /** Outline of an agent's avatar, chosen in the creation wizard. */

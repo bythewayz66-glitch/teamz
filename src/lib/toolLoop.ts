@@ -127,12 +127,19 @@ export function buildToolSystemPrompt(agent: Agent, toolNames: string[], maxIter
   if (agent.systemPrompt?.trim()) identity.push(`- instructions: ${agent.systemPrompt.trim()}`);
   blocks.push(`## Agent identity\n${identity.join('\n')}`);
   if (agent.skills?.length) {
+    // `Label (L4): description` — the same shape the endpoint renders, so the
+    // in-tab loop and the headless runner tell an agent the same thing about
+    // its skills. A bare label says "Code Review" and never what it means.
     const top = agent.skills
       .slice()
       .sort((a, b) => b.level - a.level)
       .slice(0, 6)
-      .map((s) => s.label);
-    blocks.push(`## Skills\n${top.join(', ')}`);
+      .map((s) => {
+        const level = Number.isFinite(s.level) ? ` (L${s.level})` : '';
+        const description = s.description?.trim();
+        return description ? `- ${s.label}${level}: ${description}` : `- ${s.label}${level}`;
+      });
+    blocks.push(`## Skills\n${top.join('\n')}`);
   }
   blocks.push(`## Tools you may call\n${inventoryText(toolNames)}`);
   blocks.push(`## How to use tools\n${TOOL_ACTION_CONTRACT}`);
