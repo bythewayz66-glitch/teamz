@@ -1417,7 +1417,7 @@ describe('datetime tools', () => {
   it('countdown counts down to a far-future date', async () => {
     const result = await executeTool('countdown', '2100-01-01');
     expect(result.ok).toBe(true);
-    expect(result.output).toMatch(/^Until 2100-01-01: \d+ days, \d+ hours, \d+ minutes\.$/);
+    expect(result.output).toMatch(/^Until 2100-01-01: \d+ days?, \d+ hours?, \d+ minutes?\.$/);
   });
 
   it('countdown says so for a past date', async () => {
