@@ -19,15 +19,39 @@ export interface PillState {
   title: string;
 }
 
-/** Solid = the runner snapshot was fetched and is fresh; dashed = absent or stale. */
-export function runnerPill(hasRunner: boolean, stale: boolean): PillState {
-  if (!hasRunner) {
-    return { grounded: false, text: 'runner not reached', title: 'No runner snapshot has loaded. Agents shown are local to this browser.' };
+/**
+ * Solid = the runner answered and the data on screen is live; dashed = the
+ * runner has not answered yet, or the last poll failed. `status` is the
+ * workspace's own connection state, so the pill can never claim "live" while
+ * the screen is showing an offline gate.
+ */
+export function runnerPill(
+  hasRunner: boolean,
+  stale: boolean,
+  status?: 'connecting' | 'live' | 'offline',
+): PillState {
+  if (status === 'connecting') {
+    return {
+      grounded: false,
+      text: 'connecting…',
+      title: 'Waiting for the first read of the live runner.',
+    };
+  }
+  if (status === 'offline' || !hasRunner) {
+    return {
+      grounded: false,
+      text: 'runner offline',
+      title: 'The live runner could not be read. Nothing on screen is staged data — it is the last good read, or empty.',
+    };
   }
   if (stale) {
-    return { grounded: false, text: 'runner stale', title: 'The last runner snapshot is older than the refresh window.' };
+    return {
+      grounded: false,
+      text: 'runner stale',
+      title: 'The last runner read is older than the refresh window.',
+    };
   }
-  return { grounded: true, text: 'runner live', title: 'Fleet data comes from the live runner snapshot.' };
+  return { grounded: true, text: 'runner live', title: 'Fleet data comes from the live runner.' };
 }
 
 export function readTheme(): Theme {

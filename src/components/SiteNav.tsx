@@ -4,11 +4,13 @@ import { SITE_LINKS, applyTheme, readTheme, runnerPill, type Theme } from '../li
 interface Props {
   hasRunner: boolean;
   stale: boolean;
+  /** The workspace's own connection state — the pill must never overclaim. */
+  status?: 'connecting' | 'live' | 'offline';
 }
 
-export function SiteNav({ hasRunner, stale }: Props) {
+export function SiteNav({ hasRunner, stale, status }: Props) {
   const [theme, setTheme] = useState<Theme>(() => readTheme());
-  const pill = runnerPill(hasRunner, stale);
+  const pill = runnerPill(hasRunner, stale, status);
 
   useEffect(() => {
     applyTheme(theme, false);
