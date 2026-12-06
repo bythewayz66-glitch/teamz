@@ -1,9 +1,9 @@
 /**
- * liveWorkspace — build the UI's workspace from the LIVE runner, not from
+ * liveWorkspace \u2014 build the UI's workspace from the LIVE runner, not from
  * `data/mock.ts`.
  *
  * Why this module exists: the Teamz UI used to boot from a hand-written seed
- * (`seedState` in `data/mock.ts`) — four invented agents (Scout, Atlas, Pixel,
+ * (`seedState` in `data/mock.ts`) \u2014 four invented agents (Scout, Atlas, Pixel,
  * Sage) and a scripted Build Room conversation. The 24/7 runner on jnet1 was
  * merged in afterwards, so the first paint was always staged data and the
  * screen only became real after a poll. That is what "the frontend looks
@@ -18,22 +18,22 @@
  * Pure: no fetch, no React, no DOM. `useWorkspace` owns the fetching.
  */
 
-import type { Agent, Conversation, Message, WorkspaceState } from '../types';
+import type { Agent, AgentSkill, Conversation, Message, WorkspaceState } from '../types';
 import type { RunnerAgentSummary, RunnerChannelMessage, RunnerStateSummary } from '../api/runnerState';
 
 /** The one channel the runner actually writes into. */
 export const BUILD_ROOM_ID = 'conv-build-room';
 export const BUILD_ROOM_NAME = 'Build Room';
 
-/** Stable accent palette — index chosen by a hash of the agent id, never random. */
+/** Stable accent palette \u2014 index chosen by a hash of the agent id, never random. */
 const ACCENTS = [
   '#7c9cff', '#5fd4a4', '#f0a4c8', '#f5c56b', '#a78bfa',
   '#4fd1c5', '#fb923c', '#f87171', '#60a5fa', '#c084fc',
 ];
 
 const EMOJI = [
-  '🛰️', '🛠️', '🎨', '📝', '🧠', '⚡', '🧪', '📊', '🦉', '🐙',
-  '🌱', '🔮', '🧭', '🎯', '💬', '🧩', '🚀', '🕵️', '📚', '⚙️',
+  '\ud83d\udef0\ufe0f', '\ud83d\udee0\ufe0f', '\ud83c\udfa8', '\ud83d\udcdd', '\ud83e\udde0', '\u26a1', '\ud83e\uddea', '\ud83d\udcca', '\ud83e\udd89', '\ud83d\udc19',
+  '\ud83c\udf31', '\ud83d\udd2e', '\ud83e\udded', '\ud83c\udfaf', '\ud83d\udcac', '\ud83e\udde9', '\ud83d\ude80', '\ud83d\udd75\ufe0f', '\ud83d\udcda', '\u2699\ufe0f',
 ];
 
 /** Deterministic small hash so an agent keeps the same tint across reloads. */
@@ -63,12 +63,12 @@ export function browserEndpointUrl(serverUrl: string): string {
 }
 
 /**
- * One runner agent → one UI Agent.
+ * One runner agent \u2192 one UI Agent.
  *
- * `systemPrompt` is deliberately empty: the read-only endpoint does not
- * expose prompts (only id/name/model/provider/endpointUrl). The settings
- * drawer shows that plainly instead of inventing instructions for a live
- * agent. See `docs/LIVE_DATA.md` for the contract change that would fix it.
+ * `systemPrompt` and `skills` come from the runner's own state (the endpoint
+ * carries them since the settings-drawer fix). An agent whose record has no
+ * prompt reports an empty one \u2014 the drawer says "not exposed" rather than
+ * inventing instructions for a live agent.
  */
 export function agentFromRunner(s: RunnerAgentSummary, now: number): Agent {
   const id = s.id;
@@ -81,15 +81,37 @@ export function agentFromRunner(s: RunnerAgentSummary, now: number): Agent {
     status: 'online',
     endpointUrl: browserEndpointUrl(s.endpointUrl ?? ''),
     model: s.model || '',
-    systemPrompt: '',
-    skills: [],
+    systemPrompt: s.systemPrompt ?? '',
+    skills: skillsFromRunner(s.skills),
     ...(s.role ? { role: s.role } : {}),
     ...(s.provider ? { provider: s.provider } : {}),
     createdAt: now,
   };
 }
 
-/** One runner channel message → one UI Message. */
+/**
+ * Runner skill keys \u2192 the UI's AgentSkill shape. The runner stores bare keys
+ * (`react`, `research`); the UI wants a label and a level. The label is the
+ * key with its dashes turned into spaces and its first letter capitalised \u2014
+ * derived, never invented \u2014 and the level is a flat 4 because the runner
+ * records no depth. An empty or missing list stays empty.
+ */
+export function skillsFromRunner(keys: string[] | undefined): AgentSkill[] {
+  if (!Array.isArray(keys)) return [];
+  return keys
+    .filter((k): k is string => typeof k === 'string' && k.trim() !== '')
+    .map((key) => {
+      const raw = key.split('.').pop() ?? key;
+      const label = raw.replace(/[-_]/g, ' ');
+      return {
+        key,
+        label: label.charAt(0).toUpperCase() + label.slice(1),
+        level: 4,
+      };
+    });
+}
+
+/** One runner channel message \u2192 one UI Message. */
 export function messageFromRunner(m: RunnerChannelMessage): Message {
   return {
     id: m.id,
@@ -111,7 +133,7 @@ export function messageFromRunner(m: RunnerChannelMessage): Message {
  *   sidebar is not padded with 16 empty DMs.
  * - Messages: the runner's recorded channel messages, oldest first.
  *
- * Returns null when the snapshot carries no agents — an empty roster is not
+ * Returns null when the snapshot carries no agents \u2014 an empty roster is not
  * a workspace, and rendering one would look like a broken app rather than an
  * unreachable runner.
  */
@@ -134,7 +156,7 @@ export function buildLiveWorkspace(runner: RunnerStateSummary, now: number): Wor
     kind: 'channel',
     name: BUILD_ROOM_NAME,
     agentIds: agents.map((a) => a.id),
-    topic: 'Live runner room — every message here was recorded by the 24/7 runner',
+    topic: 'Live runner room \u2014 every message here was recorded by the 24/7 runner',
     createdAt: now,
     session: {
       kind: 'room',
