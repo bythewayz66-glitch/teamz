@@ -1,4 +1,4 @@
-# Live data \u2014 how the Teamz UI talks to the real system
+# Live data - how the Teamz UI talks to the real system
 
 The Teamz frontend used to boot from a hand-written seed (`src/data/mock.ts`):
 four invented agents (Scout, Atlas, Pixel, Sage) and a scripted Build Room
@@ -11,14 +11,14 @@ It no longer has a seed. The workspace **is** the runner's state.
 ## Data flow
 
 ```
-browser \u2500\u2500GET /teamz/api/runner-state\u2500\u2500\u25b6 serve_teamz.py \u2500\u2500\u25b6 127.0.0.1:8897/runner-state
-        \u2500\u2500GET /teamz/api/health\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u25b6                \u2500\u2500\u25b6 127.0.0.1:8897/health
-        \u2500\u2500GET /teamz/api/usage\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u25b6                \u2500\u2500\u25b6 127.0.0.1:8897/usage
-        \u2500\u2500GET /teamz/api/dreams\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u25b6                \u2500\u2500\u25b6 127.0.0.1:8897/runner-state (derived)
+browser --GET /teamz/api/runner-state--> serve_teamz.py --> 127.0.0.1:8897/runner-state
+        --GET /teamz/api/health------->                --> 127.0.0.1:8897/health
+        --GET /teamz/api/usage-------->                --> 127.0.0.1:8897/usage
+        --GET /teamz/api/dreams------->                --> 127.0.0.1:8897/runner-state (derived)
 ```
 
 `deploy/serve_teamz.py` proxies exactly those GET paths, same-origin.
-Nothing else under `/teamz/api/*` is proxied, and **`/chat` is never proxied** \u2014
+Nothing else under `/teamz/api/*` is proxied, and **`/chat` is never proxied** -
 it dispatches agents (shell, files, GitHub) and this server is public.
 
 Why the proxy matters: the browser used to fetch `https://<host>:8897/runner-state`
@@ -27,18 +27,18 @@ fell back to its demo seed. Same-origin proxying is the fix.
 
 ## What the UI builds from a snapshot
 
-`src/lib/liveWorkspace.ts` \u2014 pure, no fetch, no React:
+`src/lib/liveWorkspace.ts` - pure, no fetch, no React:
 
 | Runner field | Becomes |
 |---|---|
 | `agents[]` | the whole roster (id, name, model, provider, endpoint, prompt, skills) |
 | `channelMessages[]` | Build Room messages, oldest first, deduped by id |
-| \u2014 | one conversation: the Build Room, holding every live agent |
+| - | one conversation: the Build Room, holding every live agent |
 
 Rules the module enforces:
 
 - **No invented agents.** The roster is exactly `runner.agents`. An empty
-  roster returns `null` \u2014 the UI shows the offline gate, not an empty app.
+  roster returns `null` - the UI shows the offline gate, not an empty app.
 - **No invented prompts.** `systemPrompt` and `skills` come from the runner's
   own state (see "Contract gaps" below). An agent whose record has no prompt
   reports `''` and the settings drawer says so; it never shows a placeholder
@@ -55,13 +55,13 @@ Rules the module enforces:
 
 | status | meaning | UI |
 |---|---|---|
-| `connecting` | first poll has not answered | "Connecting to the live runner\u2026" |
+| `connecting` | first poll has not answered | "Connecting to the live runner..." |
 | `live` | last poll succeeded | normal app; nav pill solid "runner live" |
 | `offline` | last poll failed | offline gate with the error + endpoint + Retry |
 
 The nav pill reads the same state, so it can never claim "live" while the
 screen is showing an offline gate. A failed poll keeps the last good data on
-screen, labelled with its age \u2014 it never silently reverts to demo data.
+screen, labelled with its age - it never silently reverts to demo data.
 
 ## Upgrade path for existing browsers
 
@@ -79,13 +79,13 @@ These are things the UI would show if the runner exposed them. They are
    **Fixed in the UI server.** `deploy/serve_teamz.py` reads the runner's own
    `state.json` (`TEAMZ_RUNNER_STATE`, default
    `/var/lib/teamz-runner/state.json`) and adds `systemPrompt` and `skills`
-   to each `runner.agents` entry on the way through \u2014 the same file
+   to each `runner.agents` entry on the way through - the same file
    `scripts/build-runner-state.mjs` writes from the roster. It is additive
    only: a field the summary already carries is left alone, and a missing or
    unreadable state file leaves the body untouched (the drawer then shows an
    empty prompt, which is honest). The settings drawer shows the real
    instructions, and `mergeRunnerAgents()` keeps them in sync on every poll.
-   The agent service itself is unchanged \u2014 it is a 337 KB file deployed
+   The agent service itself is unchanged - it is a 337 KB file deployed
    separately, and this needed no change there.
 2. **`GET /health` is not proxied by the currently deployed server** (it
    answers 404). The UI treats that as "health unavailable" and hides the
@@ -108,8 +108,8 @@ The Build Room shows the Dream schedules and their run records, read-only.
 - **Rendering.** `src/components/DreamReports.tsx` parses a run's `detail`
   as a report when it is one (`changed`, `summary`, `findings[]`,
   `proposals[]`) and shows the summary, findings and proposals. When the
-  detail is not a complete report \u2014 the runner keeps only a 200-character
-  excerpt, so a long report is usually truncated \u2014 the excerpt is shown as
+  detail is not a complete report - the runner keeps only a 200-character
+  excerpt, so a long report is usually truncated - the excerpt is shown as
   recorded. A failed run is labelled **failed** with its reason; it is never
   hidden and never dressed up as a report.
 - **Read-only.** A Dream proposes changes; it never edits an agent, and
