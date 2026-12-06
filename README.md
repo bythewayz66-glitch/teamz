@@ -11,6 +11,13 @@ Agents give **real LLM replies via [Pollinations.ai](https://pollinations.ai)** 
 box — no sign-up, no server. You can also point agents at your own servers, or switch to
 offline mock replies, from **Workspace & API** settings.
 
+The workspace itself is **built from the live runner**, not from a demo seed: on load the
+UI reads `GET /teamz/api/runner-state` (proxied same-origin to the 24/7 runner) and shows
+exactly the agents, Build Room messages and jobs that runner reports. If the runner is
+unreachable the UI says so and shows nothing rather than staged data. See
+[`docs/LIVE_DATA.md`](docs/LIVE_DATA.md) for the data flow, the connection states, and the
+backend contract gaps.
+
 ## Quick start
 
 ```bash
@@ -33,7 +40,7 @@ Requires Node 18+ (developed on Node 20).
 | Chat pane | Day dividers, grouped messages, custom markdown renderer (fenced code, bold, italic, inline code, lists, quotes) |
 | Channels | Multi-agent rooms — every member replies, sequentially, so answers interleave readably |
 | Agent settings | Slide-over drawer: name, emoji, accent, model, endpoint URL, system prompt, status, and a **Test** button that pings the endpoint |
-| Persistence | Everything is mirrored to `localStorage` (`teamz:workspace:v1`); "Reset workspace" restores the seed data |
+| Persistence | Everything is mirrored to `localStorage` (`teamz:workspace:v1`); "Reset workspace" drops local state and re-reads the live runner |
 | AI replies | Pollinations.ai by default (streaming); own endpoints or labelled offline mock replies are one click away |
 
 ## Real replies via Pollinations (default)
@@ -274,9 +281,12 @@ src/
   types.ts                 Agent / Conversation / Message domain types
   store/useWorkspace.ts    the single state hook (state, persistence, fan-out)
   api/agents.ts            the only file that talks to your agents
+  api/runnerState.ts       read-only view of the 24/7 runner (+ /health)
+  lib/liveWorkspace.ts     builds the workspace from a runner snapshot
   components/
     Sidebar.tsx            roster, search, conversation rows
     ChatPane.tsx           header, message stream, composer
+    LiveGate.tsx           connecting / runner-unreachable state
     AgentSettings.tsx      slide-over editor + endpoint test
     NewAgentDialog.tsx     create an agent
     ChannelDialog.tsx      create a channel / pick members
@@ -291,7 +301,7 @@ src/
   lib/governance.ts        approval gates (release/advertise/sell/spend/publish)
   store/useAutonomy.ts     autonomy state + in-tab runner tick (30s)
   components/JobsPanel.tsx jobs, schedules, triggers, approvals queue
-  data/mock.ts             seed agents, channels and messages
+  data/mock.ts             palettes + the legacy demo seed (no longer booted from)
   styles.css               the whole theme
 scripts/
   runner.ts                24/7 headless runner (jnet1 service entry)
@@ -299,6 +309,7 @@ scripts/
   runner-state.example.json
 deploy/
   teamz-runner.service     systemd unit (auto-restart, survives reboots)
+  serve_teamz.py           static UI server + same-origin runner proxy
   install.sh               install on jnet1 (root, after Jesse's approval)
 ```
 
