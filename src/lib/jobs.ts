@@ -464,6 +464,52 @@ export function resetJobCycle(job: ProductJob, nowMs: number = Date.now()): Prod
  * stage completes — it auto-resets to a fresh cycle (`reset: true`) so it
  * runs again on its next scheduled fire with no manual intervention.
  */
+/**
+ * The implement boundary (Dreamz's 142nd dream, `lib/patchStaging.ts`).
+ *
+ * A stage that claims to have implemented something must have a real
+ * deliverable, not just a chat reply. When a gate is supplied (explicitly,
+ * or process-wide by the live runner), an `implement` run the gate refuses
+ * is recorded as FAILED with the gate's reason — so the job never advances
+ * past implement having built nothing, and the existing retry /
+ * send-back-to-Dreamz path handles it.
+ *
+ * The gate is a domain rule about what "implemented" means, so it lives
+ * here at the single stage-completion choke point rather than in either
+ * transport. It is optional: the in-tab runner and existing tests pass
+ * nothing and behave exactly as before.
+ */
+export type ImplementGate = (output: string) => { advance: boolean; reason: string };
+
+/**
+ * A process-wide implement gate that also receives the job, so it can find
+ * that job's staged patch. The live runner installs one of these at boot.
+ */
+export type JobImplementGate = (
+  job: ProductJob,
+  output: string,
+) => { advance: boolean; reason: string };
+
+/**
+ * The process-wide default implement gate.
+ *
+ * The live runner has a filesystem and installs a real gate at boot
+ * (`setDefaultImplementGate`, called from `scripts/runner.ts` with
+ * `verifyStagedPatch` bound to the patch dir and repo workdir). Every
+ * `completeStageRun` in that process then enforces it without the runner
+ * having to thread a gate through each call site.
+ *
+ * It is `undefined` by default, so the in-tab runner (no filesystem) and
+ * every existing test behave exactly as before. An explicit `gate`
+ * argument to `completeStageRun` still wins over this default.
+ */
+let defaultImplementGate: JobImplementGate | undefined;
+
+/** Install (or clear) the process-wide implement gate. Live runner only. */
+export function setDefaultImplementGate(gate: JobImplementGate | undefined): void {
+  defaultImplementGate = gate;
+}
+
 export function completeStageRun(
   job: ProductJob,
   runId: string,
@@ -471,16 +517,35 @@ export function completeStageRun(
   ok: boolean,
   approvals: ApprovalRequest[],
   nowMs: number = Date.now(),
+  gate?: ImplementGate,
 ): { job: ProductJob; approvals: ApprovalRequest[]; reset: boolean } {
   const run = job.runs.find((r) => r.id === runId);
   if (!run) throw new Error(`no run ${runId} on job "${job.name}"`);
   if (run.status !== 'dispatched') {
     throw new Error(`run ${runId} is already ${run.status}`);
   }
+  // The implement gate: a successful implement run is only successful if
+  // the gate agrees there is a real deliverable. A refusal turns the run
+  // into a failure carrying the reason, so nothing advances on a promise.
+  // An explicit gate wins; otherwise the process-wide default (installed
+  // by the live runner) applies.
+  let effectiveOk = ok;
+  let effectiveOutput = output;
+  if (ok && run.stage === 'implement') {
+    const verdict = gate
+      ? gate(output)
+      : defaultImplementGate
+        ? defaultImplementGate(job, output)
+        : undefined;
+    if (verdict && !verdict.advance) {
+      effectiveOk = false;
+      effectiveOutput = `implement gate refused: ${verdict.reason}`;
+    }
+  }
   const finished: StageRun = {
     ...run,
-    status: ok ? 'ok' : 'failed',
-    output: output.slice(0, 8000),
+    status: effectiveOk ? 'ok' : 'failed',
+    output: effectiveOutput.slice(0, 8000),
     finishedAt: nowMs,
   };
   let nextApprovals = approvals;
@@ -489,7 +554,7 @@ export function completeStageRun(
     runs: job.runs.map((r) => (r.id === runId ? finished : r)),
     updatedAt: nowMs,
   };
-  if (ok) {
+  if (effectiveOk) {
     if (run.approvalId) {
       const approval = approvals.find((a) => a.id === run.approvalId);
       if (approval) {
@@ -720,7 +785,7 @@ export function shipReleaseTemplate(input: TemplateInput, nowMs: number = Date.n
           prompt:
             'Implement the built changes into the live mem20 runtime: wire them up, run the real checks (tests, preflight, live tool calls where they exist), and report what is actually live versus what is only written. Nothing counts as implemented until it has been called and returned a real result.',
           expectedOutput:
-            'An implementation report: what is live and verified, with the evidence (test results, tool-call results) for each item.',
+            'An implementation report: what is live and verified, with the evidence (test tool-call results) for each item.',
           contextStages: ['design', 'build'],
         },
         {

@@ -10,7 +10,7 @@
  *
  * Flags:
  *   --state <path>     state file (default: ./runner-state.json)
- *   --log <path>       log file, in addition to stdout (default: ./runner.log)
+ *   --log <path>       log file (in addition to stdout, default: ./runner.log)
  *   --interval <sec>   seconds between ticks (default: 30)
  *   --once             run a single tick and exit (smoke tests, cron use)
  *   --emit-gone        probe mode: record `runner_gone` if the runner is down
@@ -39,6 +39,8 @@ import {
 import { postJobUpdate } from './slack-poster';
 import { processDueWithRhythm, reapOrphansOnDisk } from './runner-tick';
 import { assertNotCreditRefusal } from './runner-rhythm';
+import { evaluateImplementGate, verifyStagedPatch } from '../src/lib/patchStaging';
+import { setDefaultImplementGate } from '../src/lib/jobs';
 import {
   appendRunnerGone,
   detectRunnerGone,
@@ -304,6 +306,62 @@ async function runOneTick(
 }
 
 /* ---------------------------------------------------------------------------
+ * The implement gate — bind the pure verifier to the real filesystem.
+ *
+ * `src/lib/patchStaging.ts` decides whether a staged patch is real; it takes
+ * injected readers so it stays DOM-free and testable. Here we give it the
+ * two real readers: the patch dir `stage_patch` writes to, and the repo
+ * workdir the push script will apply the patch to. Both default to the same
+ * paths the push script uses, so the gate and the push stage agree on what
+ * "a deliverable" is.
+ * ------------------------------------------------------------------------- */
+
+const PATCH_DIR = process.env.PATCH_DIR ?? '/var/lib/teamz-runner/patches';
+const MEM20_ROOT = process.env.MEM20_ROOT ?? '/opt/mem20';
+
+/** Read a file, returning null when it does not exist (the gate's contract). */
+function readOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The implement gate for one job. A job's own `workdir` wins over the
+ * default repo root, so a job that targets a different checkout is
+ * verified against the files it will actually be pushed to.
+ */
+function verifyImplementPatch(
+  job: { id: string; workdir?: string },
+  reply: string,
+): { advance: boolean; reason: string } {
+  const repoRoot = job.workdir ?? MEM20_ROOT;
+  const result = evaluateImplementGate({
+    jobId: job.id,
+    reply,
+    verify: () =>
+      verifyStagedPatch({
+        jobId: job.id,
+        patchDir: PATCH_DIR,
+        readPatch: readOrNull,
+        readRepoFile: (rel) => readOrNull(join(repoRoot, rel)),
+      }),
+  });
+  return { advance: result.advance, reason: result.reason };
+}
+
+/**
+ * Install the implement gate process-wide, so every `completeStageRun` in
+ * this runner enforces it. The gate receives the job, so it can find that
+ * job's staged patch and verify it against the job's own workdir.
+ */
+function installImplementGate(): void {
+  setDefaultImplementGate((job, output) => verifyImplementPatch(job, output));
+}
+
+/* ---------------------------------------------------------------------------
  * Provider registry — the agent endpoint's providers.json, read for the
  * stranded-agent sweep. The file is `{ providers: [{ id, ... }] }`.
  * ------------------------------------------------------------------------- */
@@ -461,6 +519,10 @@ async function main(): Promise<number> {
     return 2;
   }
   const log = makeLogger(opts.logPath);
+  // Enforce the implement gate for every stage completion in this process:
+  // a stage that claims to have implemented something must have a real
+  // staged patch that applies, not just a chat reply.
+  installImplementGate();
   const eventsPath = process.env.RUNNER_EVENTS_PATH ?? join(dirname(opts.logPath), 'runner-events.jsonl');
 
   // Out-of-band probe: a watchdog (mem20ops `runner-sweep`, a systemd
