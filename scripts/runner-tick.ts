@@ -8,6 +8,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import {
   assessDispatchSlots,
@@ -24,7 +25,7 @@ import {
 } from './runner-lib';
 import { currentStage, parkForApproval, resumeJob } from '../src/lib/jobs';
 import { decideApprovalByMechanicalGate, requestApproval } from '../src/lib/governance';
-import { checkStagedPatch } from '../src/lib/patchGate';
+import { checkStagedPatch, type PatchTestEvidence } from '../src/lib/patchGate';
 import {
   assertNotCreditRefusal,
   creditExhaustedProviders,
@@ -38,9 +39,17 @@ import {
   type RhythmEvent,
 } from './runner-rhythm';
 
-/** RunnerDeps plus the hook the live runner uses to put phythm events in the telemetry log. */
+/** RunnerDeps plus the hook the live runner uses to put rhythm events in the telemetry log. */
 export type TickDeps = RunnerDeps & {
   onRhythmEvent?: (type: string, fields: Record<string, unknown>) => void;
+  /**
+   * Where staged patches live. Defaults to `PATCH_DIR` (the directory the
+   * staging endpoint writes and the governed push script reads). Injectable
+   * so a test can point the gate at a temp dir instead of the live one.
+   */
+  patchDir?: string;
+  /** Where `run-patch-tests.py` writes evidence. Defaults to `PATCH_TEST_EVIDENCE_DIR`. */
+  patchEvidenceDir?: string;
 };
 
 /** Parked-job reports already made by this process (see reportStaleParkedJobs). */
@@ -56,6 +65,48 @@ export function reapOrphansOnDisk(path: string, nowMs: number): RhythmEvent[] {
   const events = reapOrphanedRuns(state, nowMs, 0);
   if (events.length > 0) saveRunnerState(path, state);
   return events;
+}
+
+/**
+ * Read the test evidence `run-patch-tests.py` wrote for a job, if any.
+ *
+ * The evidence file is `<evidenceDir>/<jobId>.json` and carries the SHA-256 of
+ * the exact patch it was produced against. A missing or unreadable file is
+ * `null` — the gate then denies a code patch with `missing-test-evidence`,
+ * which is the safe default (deny rather than spend a Reviewer judgment on an
+ * unverified code patch). A malformed file is also `null`, never a pass.
+ */
+export function readPatchTestEvidence(
+  evidenceDir: string,
+  jobId: string,
+): PatchTestEvidence | null {
+  const path = join(evidenceDir, `${jobId}.json`);
+  if (!existsSync(path)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf-8')) as Partial<PatchTestEvidence>;
+    if (typeof raw.jobId !== 'string' || typeof raw.passed !== 'boolean') return null;
+    return {
+      jobId: raw.jobId,
+      passed: raw.passed,
+      summary: typeof raw.summary === 'string' ? raw.summary : undefined,
+      patchSha256: typeof raw.patchSha256 === 'string' ? raw.patchSha256 : undefined,
+      ranAt: typeof raw.ranAt === 'number' ? raw.ranAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse a patch's `stagedAt` (an ISO string, as `stage_patch` writes it) into
+ * epoch ms. Anything unparseable is `undefined`, which the gate treats as
+ * "unknown" and does not use to reject evidence — the hash check still binds
+ * the evidence to the exact patch, so an unknown stage time never loosens it.
+ */
+export function parseStagedAt(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 /**
@@ -83,6 +134,7 @@ export function applyPatchGate(
   state: RunnerState,
   patchDir: string,
   nowMs: number,
+  evidenceDir: string = process.env.PATCH_TEST_EVIDENCE_DIR ?? '/var/lib/teamz-runner/patch-tests',
 ): string[] {
   const lines: string[] = [];
   for (const job of state.jobs) {
@@ -92,8 +144,10 @@ export function applyPatchGate(
     const patchPath = join(patchDir, `${job.id}.json`);
     if (!existsSync(patchPath)) continue;
     let patch: unknown;
+    let patchBytes: Buffer;
     try {
-      patch = JSON.parse(readFileSync(patchPath, 'utf-8'));
+      patchBytes = readFileSync(patchPath);
+      patch = JSON.parse(patchBytes.toString('utf-8'));
     } catch (err) {
       // A corrupt patch is loud, never silently skipped (push-mem20.py's rule).
       lines.push(
@@ -112,7 +166,13 @@ export function applyPatchGate(
         fileContents = null;
       }
     }
-    const gate = checkStagedPatch(patch, fileContents);
+    const gate = checkStagedPatch(patch, fileContents, {
+      // Bind the evidence to THIS patch: a passing run for an earlier patch
+      // must never let a later, broken one through.
+      patchSha256: createHash('sha256').update(patchBytes).digest('hex'),
+      stagedAt: parseStagedAt((patch as { stagedAt?: unknown })?.stagedAt),
+      testEvidence: readPatchTestEvidence(evidenceDir, job.id),
+    });
     if (gate.ok) continue;
     const req = requestApproval(
       job.id,
@@ -158,7 +218,12 @@ export async function processDueWithRhythm(
   // on it. Runs on the state, before processDue, so the Reviewer never sees
   // a patch that cannot be applied. PATCH_DIR is the same directory the
   // staging endpoint writes and the governed push script reads.
-  for (const line of applyPatchGate(state, process.env.PATCH_DIR ?? '/var/lib/teamz-runner/patches', nowMs)) {
+  for (const line of applyPatchGate(
+    state,
+    deps.patchDir ?? process.env.PATCH_DIR ?? '/var/lib/teamz-runner/patches',
+    nowMs,
+    deps.patchEvidenceDir ?? process.env.PATCH_TEST_EVIDENCE_DIR ?? '/var/lib/teamz-runner/patch-tests',
+  )) {
     deps.log(line);
   }
   for (const provider of expireStaleBackoff(state.rateLimitBackoff, nowMs, RESCUE_BACKOFF_MAX_MS)) {
