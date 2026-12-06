@@ -22,10 +22,7 @@ import { join } from 'node:path';
  *
  *  This test closes that gap by asserting the render against the roster, for
  *  all 107 agents, field by field. It does not assert that the render is
- *  *good* — only that it is *faithful*. Where the render is known to be
- *  thinner than the roster (skill descriptions are not rendered), that is
- *  recorded as an explicit gap below and written up in docs/roster-audit.md,
- *  not silently accepted.
+ *  *good* — only that it is *faithful*.
  */
 
 const ROOT = process.cwd();
@@ -42,6 +39,8 @@ interface RosterSkill {
   key: string;
   label: string;
   level: number;
+  /** The catalog's guidance line, written onto the roster by the assign script. */
+  description?: string;
 }
 
 interface RosterAgent {
@@ -84,14 +83,34 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** The `## Skills` block's labels, in render order. Empty when absent. */
+/**
+ * The `## Skills` block's labels, in render order. Empty when absent.
+ *
+ * Each line renders as `- Label (L4): description` (the description and the
+ * level are both optional), so the label is what sits between the bullet and
+ * the first ` (L<n>)` or `: `.
+ */
 function renderedSkillLabels(prompt: string): string[] {
-  const m = /^## Skills\n(.*)$/m.exec(prompt);
-  if (!m) return [];
-  return m[1]
-    .split(',')
+  const block = skillBlock(prompt);
+  if (!block) return [];
+  return [...block.matchAll(/^- (.+?)(?: \(L\d+\))?(?:: .*)?$/gm)].map((m) => m[1].trim());
+}
+
+/** The raw `## Skills` block body, or '' when the prompt has none. */
+function skillBlock(prompt: string): string {
+  const start = prompt.indexOf('## Skills\n');
+  if (start === -1) return '';
+  const rest = prompt.slice(start + '## Skills\n'.length);
+  const end = rest.indexOf('\n\n## ');
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+/** The `Label (L4): description` lines of the `## Skills` block. */
+function renderedSkillLines(prompt: string): string[] {
+  return skillBlock(prompt)
+    .split('\n')
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => s.startsWith('- '));
 }
 
 /** The tool names the `## Tools you may call` block lists, in render order. */
@@ -183,31 +202,45 @@ describe('runner prompt parity — the rendered prompt matches the roster', () =
     }
   });
 
-  it('GAP: renders skill labels but not their descriptions — see docs/roster-audit.md', () => {
-    // The roster declares {key, label, level}; skills-catalog.json declares a
-    // description for every key, and the catalog's own note says the endpoint
-    // "puts the top 6 by level into the agent's system prompt". It puts the
-    // LABELS in, not the guidance. So an agent is told it has "Code Review"
-    // and never told what that means — the same hollow claim the bridge fixed
-    // in Agent settings, one layer up.
+  it('renders every declared skill description — the guidance, not just the label', () => {
+    // This inverts the GAP test that used to pin the opposite. The render now
+    // emits `Label (L4): description`, and the description rides on the
+    // roster record (written by scripts/assign-skills-permissions.mjs) rather
+    // than being looked up from the catalog at runtime — the endpoint runs
+    // alone in /opt/teamz-agent and cannot read this repo.
     //
-    // This test pins the current behaviour so the gap is visible and cannot
-    // be mistaken for parity. When the render is fixed to include
-    // descriptions, this test should be inverted, not deleted.
+    // The assertion is on the ROSTER's description, not the catalog's: that
+    // is what actually reaches the model, and asserting the catalog would
+    // pass even if the roster copy were empty.
     const catalog = JSON.parse(readFileSync(join(ROOT, 'skills-catalog.json'), 'utf-8')) as {
       skills: Array<{ key: string; description: string }>;
     };
     const descriptionFor = new Map(catalog.skills.map((s) => [s.key, s.description]));
 
-    const agent = agents.find((a) => (a.skills ?? []).some((s) => descriptionFor.has(s.key)));
-    expect(agent, 'no roster agent has a catalogued skill').toBeDefined();
+    // Every roster skill record carries the catalog's guidance line, verbatim.
+    for (const agent of agents) {
+      for (const skill of agent.skills ?? []) {
+        expect(skill.description, `${agent.id} / ${skill.key} carries no description`).toBe(
+          descriptionFor.get(skill.key),
+        );
+      }
+    }
 
-    const prompt = endpoint.buildToolSystemPrompt(agent!, 10, []);
-    const renderedDescriptions = (agent!.skills ?? [])
-      .map((s) => descriptionFor.get(s.key))
-      .filter((d): d is string => Boolean(d))
-      .filter((d) => prompt.includes(d));
+    // And every one of them reaches the prompt, on the label's own line.
+    for (const agent of agents) {
+      const prompt = endpoint.buildToolSystemPrompt(agent, 10, []);
+      const lines = renderedSkillLines(prompt);
+      const top = (agent.skills ?? [])
+        .slice()
+        .sort((a, b) => (b.level ?? 0) - (a.level ?? 0))
+        .slice(0, 6);
 
-    expect(renderedDescriptions, 'skill descriptions are not rendered today').toEqual([]);
+      for (const skill of top) {
+        const label = skill.label ?? skill.key;
+        const line = lines.find((l) => l.startsWith(`- ${label}`));
+        expect(line, `${agent.id} renders no line for ${label}`).toBeDefined();
+        expect(line, `${agent.id} / ${label} lost its guidance`).toContain(skill.description!);
+      }
+    }
   });
 });
