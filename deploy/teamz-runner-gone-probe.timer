@@ -1,0 +1,16 @@
+[Unit]
+Description=Teamz runner liveness probe every 5 minutes
+Documentation=https://github.com/bythewayz66-glitch/teamz/blob/main/docs/RUNNER_GONE.md
+
+[Timer]
+# Every 5 minutes: fast enough that a dead runner is visible within one
+# glance at the fleet-health view, slow enough to be free (one stat + one
+# systemctl call). Persistent=true means a probe missed while the host was
+# down still runs once on the next boot.
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=teamz-runner-gone-probe.service
+
+[Install]
+WantedBy=timers.target
