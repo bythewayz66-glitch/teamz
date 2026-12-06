@@ -21,6 +21,7 @@ import {
   type RunnerState,
 } from './runner-lib';
 import { currentStage, resumeJob } from '../src/lib/jobs';
+import { expireDispatchedRuns } from './job-lifecycle';
 import {
   assertNotCreditRefusal,
   creditExhaustedProviders,
@@ -64,6 +65,12 @@ export async function processDueWithRhythm(
   const events: RhythmEvent[] = [];
 
   events.push(...reapOrphanedRuns(state, nowMs));
+  // The dispatch-timeout rule (job-lifecycle-timeout primitive): a run whose
+  // process is alive but whose agent never answered is not an orphan — it
+  // blew its budget and must fail at the job's own timeout (default 30 min),
+  // not wait for the 2 h orphan backstop. Runs with no startedAt are left
+  // alone, never failed on missing evidence.
+  events.push(...expireDispatchedRuns(state, nowMs));
   const expired = expireStaleApprovals(state, nowMs);
   events.push(...expired);
   // processDue resumes a transiently parked job (no pending or denied request
