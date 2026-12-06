@@ -1,5 +1,5 @@
 /**
- * DreamReports \u2014 the Dream reports, read from the live runner.
+ * DreamReports - the Dream reports, read from the live runner.
  *
  * A Dream is a scheduled self-review: an enrolled agent re-reads its own
  * recent work and replies with one strict JSON report (`changed`, `summary`,
@@ -9,7 +9,7 @@
  *
  * This panel shows them in the Build Room, where the work they review
  * happened. It parses the run's `detail` as a report when it is one, and
- * otherwise shows the excerpt as the runner recorded it \u2014 a failed run is
+ * otherwise shows the excerpt as the runner recorded it - a failed run is
  * shown as failed, never hidden and never dressed up as a report.
  *
  * Read-only: a Dream never edits an agent, and nothing here writes.
@@ -30,7 +30,7 @@ interface DreamReportBody {
 
 /**
  * Parse a run's detail as a Dream report. The runner keeps a 200-character
- * excerpt, so a long report is usually truncated and will not parse \u2014 that
+ * excerpt, so a long report is usually truncated and will not parse - that
  * is expected, and the excerpt is shown instead. Returns null when the text
  * is not a complete report object.
  */
@@ -73,9 +73,9 @@ function RunRow({ run }: { run: RunnerDreamRun }) {
     <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border, #242f40)' }}>
       <p className="muted" style={{ margin: 0 }}>
         <span className="mono">{formatRelative(run.ts)}</span>
-        {' \u00b7 '}
+        {' - '}
         {run.ok ? 'ran' : 'failed'}
-        {report ? (report.changed ? ' \u00b7 proposed changes' : ' \u00b7 nothing to change') : ''}
+        {report ? (report.changed ? ' - proposed changes' : ' - nothing to change') : ''}
       </p>
       {report ? (
         <>
@@ -94,7 +94,7 @@ function RunRow({ run }: { run: RunnerDreamRun }) {
               {report.proposals.map((p, i) => (
                 <li key={i}>
                   <strong>{p.target}</strong>: {p.change}
-                  {p.why && <span className="muted"> \u2014 {p.why}</span>}
+                  {p.why && <span className="muted"> - {p.why}</span>}
                 </li>
               ))}
             </ul>
@@ -149,7 +149,7 @@ export function DreamReports() {
         Scheduled self-reviews from the live runner. A Dream proposes changes; it never edits an
         agent. Read-only.
       </p>
-      {loading && dreams === null && <p className="muted">Loading Dreams\u2026</p>}
+      {loading && dreams === null && <p className="muted">Loading Dreams...</p>}
       {error && (
         <div>
           <p className="field-error">{error}</p>
@@ -169,8 +169,8 @@ export function DreamReports() {
       {dreams !== null && dreams.length > 0 && (
         <>
           <p className="muted">
-            {dreams.length} Dream schedule{dreams.length === 1 ? '' : 's'} \u00b7 {totalRuns} recorded run
-            {totalRuns === 1 ? '' : 's'} \u00b7{' '}
+            {dreams.length} Dream schedule{dreams.length === 1 ? '' : 's'} - {totalRuns} recorded run
+            {totalRuns === 1 ? '' : 's'} -{' '}
             <button className="btn ghost sm" onClick={load} disabled={loading}>
               Refresh
             </button>
@@ -186,12 +186,12 @@ export function DreamReports() {
                     onClick={() => setOpenJobId(open ? null : d.jobId)}
                     aria-expanded={open}
                   >
-                    {open ? '\u25be' : '\u25b8'} {d.name}
+                    {open ? 'v' : '>'} {d.name}
                   </button>{' '}
                   <span className="muted">
-                    \u00b7 {d.enabled ? 'enabled' : 'disabled'}
-                    {d.schedule ? ` \u00b7 ${d.schedule}` : ''}
-                    {latest ? ` \u00b7 last ${formatRelative(latest.ts)}` : ' \u00b7 never run'}
+                    - {d.enabled ? 'enabled' : 'disabled'}
+                    {d.schedule ? ` - ${d.schedule}` : ''}
+                    {latest ? ` - last ${formatRelative(latest.ts)}` : ' - never run'}
                   </span>
                 </p>
                 {open && (
