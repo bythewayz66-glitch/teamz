@@ -40,7 +40,8 @@ import { postJobUpdate } from './slack-poster';
 import { processDueWithRhythm, reapOrphansOnDisk } from './runner-tick';
 import { assertNotCreditRefusal } from './runner-rhythm';
 import { evaluateImplementGate, verifyStagedPatch } from '../src/lib/patchStaging';
-import { setDefaultImplementGate } from '../src/lib/jobs';
+import { evaluateStageGate, isStageGateStage } from '../src/lib/stageGate';
+import { setDefaultImplementGate, setDefaultStageGate } from '../src/lib/jobs';
 import {
   appendRunnerGone,
   detectRunnerGone,
@@ -361,6 +362,25 @@ function installImplementGate(): void {
   setDefaultImplementGate((job, output) => verifyImplementPatch(job, output));
 }
 
+/**
+ * Install the stage gate for design / build / upgrade / document.
+ *
+ * The implement gate above needs the filesystem (it reads the staged patch
+ * and the file it edits). This one does not: it judges the run's own output,
+ * so it is the same rule in the live runner and in the in-tab runner. It is
+ * installed here anyway, next to the implement gate, so both gates are
+ * visible in one place and neither can be forgotten at boot.
+ */
+function installStageGate(): void {
+  setDefaultStageGate((_job, stage, output, kind) => {
+    if (!isStageGateStage(stage)) return { advance: true, reason: 'not a gated stage' };
+    const verdict = evaluateStageGate(stage, output, {
+      command: kind === 'command' ? { ok: true, exitCode: 0, output, blocked: false, blockedReason: null } : null,
+    });
+    return { advance: verdict.advance, reason: verdict.reason };
+  });
+}
+
 /* ---------------------------------------------------------------------------
  * Provider registry — the agent endpoint's providers.json, read for the
  * stranded-agent sweep. The file is `{ providers: [{ id, ... }] }`.
@@ -523,6 +543,7 @@ async function main(): Promise<number> {
   // a stage that claims to have implemented something must have a real
   // staged patch that applies, not just a chat reply.
   installImplementGate();
+  installStageGate();
   const eventsPath = process.env.RUNNER_EVENTS_PATH ?? join(dirname(opts.logPath), 'runner-events.jsonl');
 
   // Out-of-band probe: a watchdog (mem20ops `runner-sweep`, a systemd
