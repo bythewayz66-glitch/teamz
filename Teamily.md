@@ -12,6 +12,18 @@
 > **Current state in one line (last verified Dec 5, 2026, morning MST): Teamz and
 > Dreamz are both STOPPED on Jesse's order (Dec 4 ~19:29 MST). Do not restart
 > anything until Jesse says so.** See "What NOT to do" below.
+>
+> **The execution-risk flag — read this first (added Dec 5, 2026, Jesse's
+> order).** Do NOT run `git fetch`, `git clone`, `git checkout`, or
+> `git pull` from an agent context. On Dec 4 a single `git fetch` of a
+> `build/*` branch stopped work cold, per branch, before any test or
+> merge — that is what kept killing Teamz jobs. It is not git hooks
+> (all `.sample`, inactive). The fix is in the teamz repo at
+> `docs/GITHUB_API_ONLY.md`: read GitHub through `gh api`, read the
+> live repo through `repo_read` / `stage_patch`, write only through
+> the governed push path in `docs/PUSH_PATH.md`. Jesse's standing
+> authorization, Dec 5, 2026, covers proceeding past the flag ONLY via
+> that API / endpoint path, with all normal gates still in force.
 
 ## Who this is for
 
