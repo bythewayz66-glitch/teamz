@@ -25,13 +25,36 @@
  *  Output: docs/roster-audit.md. Read-only — this script writes one report
  *  and changes nothing else.
  *
- *  Usage: node scripts/audit-roster.mjs
+ *  Usage: node scripts/audit-roster.mjs [--check]
  */
 
 import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 const ROOT = process.cwd();
+
+/**
+ * `--check` turns the audit into a gate: it still writes the report, then
+ * exits non-zero when the roster has generic filler or fallback agents, an
+ * unknown skill key, an undeclared credential, or a credential whose declared
+ * resolution is contradicted by the evidence. Without the flag it is a
+ * report-and-print tool that always exits 0.
+ */
+const CHECK = process.argv.includes('--check');
+
+/**
+ * The four states a credential may declare, and what each claims:
+ *
+ *   repo     — consumed in code, AND reachable here (env or deploy unit).
+ *   external — consumed in code, reached through something outside this repo.
+ *   blocked  — consumed in code, value known missing; an accepted blocker.
+ *   manual   — no repo code consumes it at all.
+ *
+ * `manual` is the one that must NOT be consumed: if code reads it, "manual"
+ * is a false statement about the system. Everything else must be consumed —
+ * a credential nothing reads is either manual or dead weight.
+ */
+const RESOLUTION_STATES = ['repo', 'external', 'blocked', 'manual'];
 const ROSTER_FILES = [
   'runner-agents.json',
   'new-agents-40.json',
@@ -236,16 +259,6 @@ function deploySets(envs) {
  * does not itself contain — a systemd drop-in on jnet1, the gh CLI's own
  * credential store, a connector on the VM. Those are real, and calling them
  * "unresolved" would be as dishonest as calling a missing key "present".
- *
- * So resolution is three-state:
- *   'resolved'   — the code consumes a declared source AND that source is
- *                  reachable (env, deploy unit, or a documented external
- *                  mechanism named in the inventory's own detail).
- *   'external'   — the code consumes it, and the inventory documents an
- *                  external mechanism, but nothing in this repo can confirm
- *                  it. Honest answer: reachable in principle, unverified here.
- *   'unresolved' — the code does not consume any declared source at all, or
- *                  nothing declares how it would be reached.
  */
 const EXTERNAL_MECHANISM = /drop-in|EnvironmentFile|gh auth|gh CLI|connector|secure flow|Jesse's|held by Jesse|Muse/i;
 
@@ -279,21 +292,27 @@ const credentialRows = inventory.credentials.map((cred) => {
     .join('\n');
   const documentedExternal = EXTERNAL_MECHANISM.test(`${cred.livesAt} ${cred.detail} ${deployText}`);
 
-  let resolution;
-  let reason;
-  if (!consumedInCode) {
-    resolution = 'unresolved';
-    reason = 'no declared source is consumed anywhere in scripts/, src/, deploy/, server/';
-  } else if (reachableHere) {
-    resolution = 'resolved';
-    reason = 'declared source is consumed in code and reachable here (env or deploy unit)';
-  } else if (documentedExternal) {
-    resolution = 'external';
-    reason =
-      'consumed in code; the inventory documents an external mechanism (systemd drop-in, gh CLI, connector, or the secure flow) that this repo cannot confirm';
-  } else {
-    resolution = 'unresolved';
-    reason = 'consumed in code, but nothing declares how it is reached and it is not in this process env';
+  // The state the EVIDENCE supports, before anyone's declaration is considered.
+  const evidence = !consumedInCode ? 'manual' : reachableHere ? 'repo' : 'external';
+
+  // What the inventory declares. An undeclared credential is a gap the gate
+  // must catch: "nobody wrote it down" is exactly the hollow claim.
+  const declared = cred.resolution;
+  const declaredNote = cred.resolutionNote ?? '';
+
+  let contradiction = '';
+  if (!declared) {
+    contradiction = 'no resolution declared in docs/credential-inventory.json';
+  } else if (!RESOLUTION_STATES.includes(declared)) {
+    contradiction = `unknown resolution '${declared}' — expected one of ${RESOLUTION_STATES.join(', ')}`;
+  } else if (declared === 'manual' && consumedInCode) {
+    contradiction = `declared manual, but code consumes it (${consumed.slice(0, 2).join('; ')})`;
+  } else if (declared === 'repo' && !(consumedInCode && reachableHere)) {
+    contradiction = 'declared repo, but it is not both consumed and reachable from this repo';
+  } else if (declared === 'external' && !consumedInCode) {
+    contradiction = 'declared external, but no code consumes a declared source';
+  } else if (declared === 'blocked' && !consumedInCode) {
+    contradiction = 'declared blocked, but no code consumes it — a blocker needs a consumer';
   }
 
   return {
@@ -307,8 +326,11 @@ const credentialRows = inventory.credentials.map((cred) => {
     deploy,
     envSet: env.set,
     promptDependents,
-    resolution,
-    reason,
+    documentedExternal,
+    evidence,
+    declared,
+    declaredNote,
+    contradiction,
   };
 });
 
@@ -407,89 +429,117 @@ p('credential, whether the source it declares is consumed in the repo, whether a
 p('deploy unit or env example sets it, and whether it is in this process env.');
 p('No value is read or printed.');
 p();
-p('| Credential | Inventory status | Consumed in code | Deploy/env sets it | In process env | Resolution |');
-p('|---|---|---|---|---|---|');
+p('| Credential | Inventory status | Consumed in code | Deploy/env sets it | Evidence supports | Declared | Verdict |');
+p('|---|---|---|---|---|---|---|');
 for (const r of credentialRows) {
+  const verdict = r.contradiction ? '**CONTRADICTION**' : 'ok';
   p(
-    `| \`${r.id}\` | ${r.status} | ${r.consumed.length > 0 ? 'yes' : '**no**'} | ${r.deploy.length > 0 ? 'yes' : 'no'} | ${r.envSet.length > 0 ? 'yes' : 'no'} | ${r.resolution === 'resolved' ? 'resolved' : r.resolution === 'external' ? 'external (unverified here)' : '**unresolved**'} |`,
+    `| \`${r.id}\` | ${r.status} | ${r.consumed.length > 0 ? 'yes' : 'no'} | ${r.deploy.length > 0 ? 'yes' : 'no'} | ${r.evidence} | \`${r.declared ?? '(none)'}\` | ${verdict} |`,
   );
 }
 p();
-p('`resolved` = the code consumes a declared source and it is reachable here.');
-p('`external` = the code consumes it and the inventory documents a mechanism');
-p('(systemd drop-in, gh CLI, connector, secure flow) this repo cannot confirm.');
-p('`unresolved` = no declared source is consumed at all.');
+p('**Evidence supports** is what the code says on its own: `repo` if a declared');
+p('source is both consumed and reachable here, `external` if it is consumed but');
+p('reached from outside, `manual` if nothing in the repo consumes it.');
 p();
-p('### Unresolved credentials');
+p('**Declared** is what `docs/credential-inventory.json` says, written by');
+p('`scripts/declare-credential-resolution.mjs`. A credential with no declaration,');
+p('an unknown state, or a state the evidence contradicts is a **CONTRADICTION**');
+p('and fails `--check`. The declaration is where a decision gets recorded — the');
+p('gate checks the claim, it does not invent one.');
 p();
-const unresolved = credentialRows.filter((r) => r.resolution === 'unresolved');
-if (unresolved.length === 0) {
-  p('None — every inventoried credential is consumed by code that needs it.');
+p('### Contradictions');
+p();
+const contradictions = credentialRows.filter((r) => r.contradiction);
+if (contradictions.length === 0) {
+  p('None — every declared resolution matches what the code shows.');
 } else {
-  for (const r of unresolved) {
-    p(`#### \`${r.id}\` — ${r.what}`);
-    p();
-    p(`- **Inventory status:** ${r.status}`);
-    p(`- **Needed by:** ${r.neededBy}`);
-    p(`- **Declared source:** ${[...r.envs, ...r.paths].join(', ') || '(none parsed)'}`);
-    p(`- **Why unresolved:** ${r.reason}`);
-    if (r.consumed.length > 0) p(`- **Consumed at:** ${r.consumed.slice(0, 6).join('; ')}`);
-    if (r.promptDependents.length > 0) p(`- **Agents whose prompt names it:** ${r.promptDependents.join(', ')}`);
-    p();
+  for (const r of contradictions) {
+    p(`- \`${r.id}\` — ${r.contradiction}`);
   }
 }
 p();
-p('### External — reachable in principle, unverified from this repo');
+p('### By declared resolution');
 p();
-const external = credentialRows.filter((r) => r.resolution === 'external');
-if (external.length === 0) {
-  p('None.');
-} else {
-  for (const r of external) {
-    p(`- \`${r.id}\` — ${r.reason}`);
-    if (r.consumed.length > 0) p(`  - consumed at: ${r.consumed.slice(0, 4).join('; ')}`);
+for (const state of RESOLUTION_STATES) {
+  const rows = credentialRows.filter((r) => r.declared === state);
+  p(`**${state}** (${rows.length})`);
+  p();
+  if (rows.length === 0) {
+    p('None.');
+  } else {
+    for (const r of rows) {
+      p(`- \`${r.id}\` — ${r.declaredNote}`);
+      if (r.consumed.length > 0) p(`  - consumed at: ${r.consumed.slice(0, 4).join('; ')}`);
+    }
   }
+  p();
 }
-p();
-p('### Resolved credentials');
-p();
-const resolvedRows = credentialRows.filter((r) => r.resolution === 'resolved');
-if (resolvedRows.length === 0) {
-  p('None.');
-} else {
-  for (const r of resolvedRows) {
-    p(`- \`${r.id}\` — ${r.reason}`);
-  }
-}
-p();
 
-p('## 3. The render gap (from `src/lib/runnerPromptParity.test.ts`)');
+p('## 3. Skill guidance in the rendered prompt');
 p();
 p('The parity test proves the runner prompt is **faithful** to the roster: every');
 p('agent\'s instructions, skill labels, permitted tools and budget survive the');
-p('render. It also pins one place where the render is **thinner than the roster**:');
+p('render. Until this change it was also **thinner than the roster** in one place:');
 p();
-p('`buildToolSystemPrompt` renders `## Skills` as bare labels —');
+p('`buildToolSystemPrompt` rendered `## Skills` as bare labels —');
 p('`Code Review, Testing, Debugging` — and never the description the catalog');
-p('declares for each key. `skills-catalog.json`\'s own note says the endpoint');
-p('"puts the top 6 by level into the agent\'s system prompt"; it puts the labels');
-p('in, not the guidance. An agent is told it has "Code Review" and never told what');
-p('that means — the same hollow claim the skill-vocabulary bridge fixed in Agent');
+p('declares for each key. An agent was told it had "Code Review" and never what');
+p('that meant: the same hollow claim the skill-vocabulary bridge fixed in Agent');
 p('settings, one layer up.');
 p();
-p('This is recorded, not fixed: changing the render changes every agent\'s prompt');
-p('and is a separate, reviewable change.');
+p('**Fixed.** `scripts/assign-skills-permissions.mjs` now writes each skill\'s');
+p('catalog description into the roster record (`{key, label, level, description}`),');
+p('and both renders — `scripts/agent-endpoint/agent.mjs` and');
+p('`src/lib/toolLoop.ts` — emit `- Label (L4): description`. The description');
+p('rides on the roster rather than being read from the catalog at runtime, because');
+p('the endpoint runs alone in `/opt/teamz-agent` and cannot see this repo.');
+p('`src/lib/runnerPromptParity.test.ts` asserts every roster skill carries the');
+p('catalog\'s guidance verbatim and that every one of them reaches the prompt —');
+p('the GAP test that pinned the old behaviour is inverted, not deleted.');
 p();
 
 const outPath = join(ROOT, 'docs/roster-audit.md');
 writeFileSync(outPath, lines.join('\n'), 'utf-8');
 
 // Console summary so a CI run says something useful.
+const byDeclared = Object.fromEntries(
+  RESOLUTION_STATES.map((s) => [s, credentialRows.filter((r) => r.declared === s).length]),
+);
 console.log(`roster audit → docs/roster-audit.md`);
 console.log(`agents: ${agents.length}`);
 console.log(`fallback profile: ${FALLBACK} (${fallbackAgents.length} agents)`);
 console.log(`generic agents (all skills ubiquitous): ${genericAgents.length}`);
 console.log(`unknown skill keys: ${unknownSkills.length}`);
-console.log(`credentials: ${credentialRows.length}, resolved: ${resolvedRows.length}, external: ${external.length}, unresolved: ${unresolved.length}`);
-for (const r of unresolved) console.log(`  UNRESOLVED ${r.id}: ${r.reason}`);
-for (const r of external) console.log(`  EXTERNAL ${r.id}: ${r.reason}`);
+console.log(`credentials: ${credentialRows.length} ${JSON.stringify(byDeclared)}`);
+for (const r of contradictions) console.log(`  CONTRADICTION ${r.id}: ${r.contradiction}`);
+
+/* --- Gate (`--check`) ---------------------------------------------------- */
+
+const failures = [];
+if (genericAgents.length > 0) {
+  failures.push(
+    `${genericAgents.length} agent(s) carry only the fleet's ${TOP_N} most common skills: ${genericAgents.map((a) => a.id).join(', ')}`,
+  );
+}
+if (fallbackAgents.length > 0) {
+  failures.push(
+    `${fallbackAgents.length} agent(s) fell through to the fallback profile '${FALLBACK}': ${fallbackAgents.map((a) => a.id).join(', ')}`,
+  );
+}
+if (unknownSkills.length > 0) {
+  failures.push(
+    `${unknownSkills.length} roster skill key(s) are not in the catalog: ${unknownSkills.map((u) => `${u.agent}/${u.key}`).join(', ')}`,
+  );
+}
+for (const r of contradictions) failures.push(`credential ${r.id}: ${r.contradiction}`);
+
+if (CHECK) {
+  if (failures.length === 0) {
+    console.log('check: PASS — no generic filler, no fallback agents, no unknown skills, every credential declared and consistent.');
+  } else {
+    console.error(`check: FAIL — ${failures.length} problem(s)`);
+    for (const f of failures) console.error(`  - ${f}`);
+    process.exitCode = 1;
+  }
+}
