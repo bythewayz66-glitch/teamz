@@ -30,6 +30,8 @@ import { buildFleetHealth, buildUsageReport, evaluateBudgets, evaluateCredits, q
 import { useConnectionPolicy } from './store/useConnectionPolicy';
 import type { SearchAction } from './lib/search';
 import { LiveGate } from './components/LiveGate';
+import { DreamReports } from './components/DreamReports';
+import { BUILD_ROOM_ID } from './lib/liveWorkspace';
 
 export default function App() {
   const ws = useWorkspace();
@@ -37,7 +39,7 @@ export default function App() {
   const [llm] = useLlmSettings();
   const modeLabel =
     llm.provider === 'pollinations'
-      ? `Pollinations · ${resolveModel(llm)}${hasKey(llm) ? '' : ' (free)'}`
+      ? `Pollinations \u00b7 ${resolveModel(llm)}${hasKey(llm) ? '' : ' (free)'}`
       : llm.provider === 'custom'
         ? 'own endpoints'
         : 'mock mode';
@@ -174,7 +176,7 @@ export default function App() {
 
   const settingsAgent = settingsAgentId ? ws.agentsById.get(settingsAgentId) ?? null : null;
 
-  /** Newest message timestamp per conversation — drives sidebar ordering hints. */
+  /** Newest message timestamp per conversation \u2014 drives sidebar ordering hints. */
   const lastMessageAt = useMemo(() => {
     const map: Record<string, number> = {};
     for (const [convId, list] of Object.entries(ws.state.messages)) {
@@ -337,6 +339,7 @@ export default function App() {
             }
           />
         )}
+        {ws.activeConversation?.id === BUILD_ROOM_ID && <DreamReports />}
         <ChatPane
           conversation={ws.activeConversation}
           messages={ws.activeMessages}
