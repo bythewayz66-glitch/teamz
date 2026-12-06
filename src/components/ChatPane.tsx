@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Agent, Conversation, Message, MessageFilter } from '../types';
 import { AgentAvatar, StatusDot } from './Avatar';
 import { RichText } from './RichText';
+import { FirstJobCard } from './FirstJobCard';
 import { MentionAutocomplete } from './MentionAutocomplete';
 import {
   ChatIcon,
@@ -325,7 +326,7 @@ export function ChatPane({
           </button>
 
           {isChannel && (
-            <button className="icon-btn ghost" onClick={onManageMembers} title="Manage members">
+            <button className="icon-btn ghost chat-head-manage" onClick={onManageMembers} title="Manage members">
               <UsersIcon size={16} />
             </button>
           )}
@@ -501,7 +502,11 @@ export function ChatPane({
             </p>
           </div>
 
-          {messages.length === 0 && (
+          {messages.length === 0 && conversation.session?.intro && (
+            <FirstJobCard intro={conversation.session.intro} onRun={onSend} />
+          )}
+
+          {messages.length === 0 && !conversation.session?.intro && (
             <div className="empty-thread">
               <p>No messages yet — say hello to start the thread.</p>
               <div className="suggestion-row">
@@ -756,7 +761,7 @@ function MessageRow({
           className={`bubble${isUser ? ' bubble-user' : ' bubble-agent'}${isPending ? ' is-pending' : ''}${isError ? ' is-error' : ''}`}
           style={
             !isUser && agent
-              ? { borderColor: `${accent}33`, background: `linear-gradient(180deg, ${accent}0f, #151a23 60%)` }
+              ? { borderColor: `${accent}33`, background: `linear-gradient(180deg, ${accent}0f, var(--bubble-agent) 60%)` }
               : undefined
           }
         >

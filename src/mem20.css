@@ -1,0 +1,155 @@
+/* mem20 "Solid / Dashed" design system applied to teamz. Loaded after every other stylesheet.
+   Solid = real (runner snapshot, live data); dashed = absent, stale or simulated.
+   Theme: html[data-theme] and localStorage key "mem20-theme", shared with mem20.com and shop.mem20.com. */
+:root {
+  color-scheme: dark light;
+  --bg-canvas: #090a14;
+  --bg-app: #0b0d1c;
+  --bg-rail: #0e1020;
+  --bg-panel: #141730;
+  --bg-panel-2: #1b1f3d;
+  --bg-hover: #1b1f3d;
+  --bg-active: #232851;
+  --bubble-user: #6a5af0;
+  --bubble-user-2: #5b4bde;
+  --bubble-agent: #141730;
+  --line: #262b4f;
+  --line-soft: #1b1f3d;
+  --line-strong: #3a4170;
+  --text: #f1f3ff;
+  --text-dim: #c3c8e6;
+  --text-mute: #8e95bd;
+  --accent: #8b7cff;
+  --green: #2fd4c4;
+  --amber: #f5b841;
+  --red: #ff6b6b;
+  --grounded: #2fd4c4;
+  --simulated: #f5b841;
+  --pop: #ff5c8a;
+  --violet: #8b7cff;
+  --gold: #ffd84d;
+  --on-grounded: #04181a;
+  --font: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Bricolage Grotesque', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --site-h: 52px;
+  --site-foot-h: 34px;
+}
+:root[data-theme='light'] {
+  --bg-canvas: #f6f6fb;
+  --bg-app: #f1f1f9;
+  --bg-rail: #eeeef7;
+  --bg-panel: #ffffff;
+  --bg-panel-2: #f3f3fa;
+  --bg-hover: #ebebf6;
+  --bg-active: #e1e1f2;
+  --bubble-agent: #ffffff;
+  --line: #dcddeb;
+  --line-soft: #e8e8f3;
+  --line-strong: #c3c5da;
+  --text: #12142b;
+  --text-dim: #3d4266;
+  --text-mute: #5a6088;
+  --accent: #5b4be0;
+  --green: #0b7a70;
+  --amber: #9a6200;
+  --red: #c02b2b;
+  --grounded: #0b7a70;
+  --simulated: #9a6200;
+  --pop: #d6336c;
+  --violet: #5b4be0;
+  --gold: #8a6a00;
+  --on-grounded: #ffffff;
+  --shadow-1: 0 1px 2px rgba(18, 20, 43, 0.06);
+  --shadow-2: 0 10px 24px -14px rgba(18, 20, 43, 0.3);
+  --shadow-3: 0 24px 60px -20px rgba(18, 20, 43, 0.4);
+}
+
+body { font-family: var(--font); background: var(--bg-canvas); }
+h1, h2, h3, .brand-copy strong { font-family: var(--font-display); letter-spacing: -0.02em; font-weight: 700; }
+.mono, code, kbd, pre { font-family: var(--mono); }
+
+/* frame: shared nav on top, app in the middle, shared footer below */
+.site-frame { height: 100vh; height: 100dvh; display: flex; flex-direction: column; background: var(--bg-canvas); }
+.site-frame > .app-shell { height: auto; flex: 1 1 0; min-height: 0; }
+
+.site-nav {
+  flex: 0 0 var(--site-h); height: var(--site-h);
+  display: flex; align-items: center; gap: 14px; padding: 0 16px;
+  background: color-mix(in srgb, var(--bg-canvas) 88%, transparent);
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(12px);
+  z-index: 40;
+}
+.site-logo { display: flex; align-items: center; gap: 10px; font: 800 1.15rem var(--font-display); letter-spacing: -0.03em; color: var(--text); text-decoration: none; }
+.site-logo-mark {
+  width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; font-size: 15px; color: #fff;
+  background: linear-gradient(100deg, var(--grounded), var(--violet) 55%, var(--pop));
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.site-logo:hover .site-logo-mark { transform: rotate(-8deg) scale(1.08); }
+.site-links { display: flex; gap: 4px; margin-left: auto; align-items: center; }
+.site-links a {
+  font: 500 0.78rem var(--mono); color: var(--text-mute); text-decoration: none;
+  padding: 8px 10px; border-radius: 8px; transition: color 120ms, background 120ms;
+}
+.site-links a:hover { color: var(--text); background: var(--bg-hover); }
+.site-links a.on { color: var(--text); font-weight: 600; }
+.site-pill {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+  font: 500 0.72rem var(--mono); letter-spacing: 0.04em; white-space: nowrap;
+}
+.site-pill .site-dot { width: 8px; height: 8px; border-radius: 50%; }
+.site-pill.is-solid { border: 1px solid color-mix(in srgb, var(--grounded) 55%, transparent); background: color-mix(in srgb, var(--grounded) 12%, transparent); color: var(--grounded); }
+.site-pill.is-solid .site-dot { background: var(--grounded); }
+.site-pill.is-dashed {
+  border: 1.5px dashed color-mix(in srgb, var(--simulated) 70%, transparent); color: var(--text-dim);
+  background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--simulated) 10%, transparent) 0 6px, transparent 6px 12px);
+}
+.site-pill.is-dashed .site-dot { border: 1.5px solid var(--simulated); }
+.site-theme {
+  width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-panel);
+  color: var(--text-dim); font-size: 16px; line-height: 1; display: grid; place-items: center; transition: transform 120ms, border-color 120ms;
+}
+.site-theme:hover { border-color: var(--line-strong); color: var(--text); transform: translateY(-1px); }
+.site-foot {
+  flex: 0 0 var(--site-foot-h); display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 16px;
+  background: var(--bg-rail); border-top: 1px solid var(--line); font: 500 0.72rem var(--mono); color: var(--text-mute);
+}
+.site-foot nav { display: flex; gap: 14px; }
+.site-foot a { color: var(--text-dim); text-decoration: none; }
+.site-foot a:hover { color: var(--grounded); }
+
+/* shell + surfaces */
+.app-shell {
+  background:
+    radial-gradient(900px 500px at 78% -10%, color-mix(in srgb, var(--violet) 14%, transparent), transparent 60%),
+    radial-gradient(700px 400px at 8% 105%, color-mix(in srgb, var(--grounded) 10%, transparent), transparent 60%),
+    var(--bg-app);
+}
+.sidebar { background: var(--bg-rail); }
+.brand-mark { background: linear-gradient(100deg, var(--grounded), var(--violet) 55%, var(--pop)); color: #fff; box-shadow: 0 6px 18px color-mix(in srgb, var(--violet) 35%, transparent); }
+.send-btn { background: linear-gradient(100deg, var(--grounded), var(--violet)); color: #fff; box-shadow: 0 4px 14px color-mix(in srgb, var(--violet) 35%, transparent); }
+.btn.primary {
+  background: var(--grounded); color: var(--on-grounded); font-weight: 700;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--grounded) 50%, transparent), 0 10px 30px -10px color-mix(in srgb, var(--grounded) 55%, transparent);
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 200ms;
+}
+.btn.primary:hover { transform: translateY(-2px); }
+.modal, [class$='-modal'], [class*='-card'] { border-color: var(--line); }
+.modal { background: var(--bg-panel); }
+::selection { background: color-mix(in srgb, var(--violet) 35%, transparent); }
+* { scrollbar-color: var(--line-strong) transparent; }
+*::-webkit-scrollbar-thumb { background: var(--line-strong); background-clip: padding-box; }
+
+@media (max-width: 760px) {
+  .site-links a:not(.on) { display: none; }
+  .site-logo span:last-child { display: none; }
+  .site-nav { gap: 8px; padding: 0 10px; }
+  .site-foot span { display: none; }
+  .site-foot nav { width: 100%; justify-content: space-between; }
+  .site-foot { padding: 0 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .site-logo-mark, .site-theme, .btn.primary { transition: none; }
+}

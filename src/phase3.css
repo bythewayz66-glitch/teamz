@@ -1,0 +1,54 @@
+/* Phase 3: Team Library, first-job card, avatar shapes. Uses the existing tokens. */
+.avatar-face { position: absolute; inset: 0; }
+.avatar-face-inner { position: absolute; inset: 1px; }
+.avatar-face ~ .avatar-emoji { position: absolute; inset: 0; display: grid; place-items: center; z-index: 1; transform: none; font-size: 1em !important; }
+
+.shape-picker { display: flex; flex-wrap: wrap; gap: 6px; }
+.shape-opt { background: transparent; border: 1px solid transparent; border-radius: 10px; padding: 4px; cursor: pointer; }
+.shape-opt:hover { background: var(--bg-hover); }
+.shape-opt.is-on { background: var(--bg-active); border-color: var(--line-strong); }
+
+.firstjob { margin: 14px 0; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--bg-rail); }
+.firstjob h3 { margin: 0 0 4px; font-size: 13px; letter-spacing: 0.02em; color: var(--text-dim); font-weight: 600; text-transform: uppercase; }
+.firstjob-title { margin: 0 0 4px; font-weight: 600; color: var(--text); }
+.firstjob-meta, .firstjob-hint { margin: 0 0 8px; font-size: 12px; color: var(--text-dim); }
+.firstjob-prompt { margin: 0 0 10px; padding: 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: var(--bg-rail); border: 1px solid var(--line-strong); border-radius: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+.firstjob-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+
+.lib-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.lib-import, .lib-publish { margin: 0 0 12px; padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: 10px; }
+.lib-publish summary { cursor: pointer; font-weight: 600; color: var(--text); }
+.lib-form { display: grid; gap: 8px; margin-top: 10px; }
+.lib-form input, .lib-form select, .lib-form textarea, .lib-form-row input, .lib-compare select { background: var(--bg-rail); color: var(--text); border: 1px solid var(--line-strong); border-radius: 8px; padding: 8px 10px; font: inherit; min-width: 0; }
+.lib-form-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.lib-form-row input { flex: 1 1 160px; }
+.lib-card { border: 1px solid var(--line-strong); border-radius: 12px; padding: 12px; margin: 0 0 10px; background: var(--bg-rail); }
+.lib-card-head { display: flex; gap: 12px; align-items: flex-start; }
+.lib-card-title { flex: 1; min-width: 0; }
+.lib-card-title h3 { margin: 0; font-size: 15px; color: var(--text); }
+.lib-card-title p { margin: 4px 0 0; font-size: 12.5px; color: var(--text-dim); overflow-wrap: anywhere; }
+.lib-card-actions { display: flex; flex-direction: column; gap: 6px; }
+.lib-ver { font-weight: 500; font-size: 12px; color: var(--accent); margin-left: 4px; }
+.lib-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.lib-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--text-dim); }
+.lib-badge.is-builtin, .lib-badge.is-approved { border-color: #2f7a5c; color: #5fd4a4; }
+.lib-badge.is-unreviewed { border-style: dashed; border-color: #8a6d2f; color: #f5c56b; }
+.lib-badge.is-rejected { border-color: #8a3b3b; color: #f87171; }
+.lib-note { margin: 8px 0 0; font-size: 12px; color: #f5c56b; }
+.lib-note.is-error { color: #f87171; }
+.lib-muted { font-size: 12px; color: var(--text-dim); margin: 6px 0; }
+.lib-body { margin-top: 12px; border-top: 1px solid var(--bg-panel-2); padding-top: 10px; }
+.lib-body h4 { margin: 12px 0 4px; font-size: 12px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.lib-body ul, .lib-body ol { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--text); }
+.lib-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.lib-pre { margin: 4px 0 0; padding: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: var(--bg-rail); border: 1px solid var(--line-strong); border-radius: 8px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+.lib-compare { display: grid; gap: 8px; margin-top: 8px; }
+.lib-diff-row { margin-top: 6px; }
+
+@media (max-width: 720px) {
+  .lib-card-head { flex-wrap: wrap; }
+  .lib-card-actions { flex-direction: row; width: 100%; }
+  .lib-card-actions .btn { flex: 1; min-height: 40px; }
+  .lib-cols { grid-template-columns: 1fr; }
+  .shape-opt { min-width: 44px; min-height: 44px; }
+}

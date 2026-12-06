@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Serve the Teamz production build (dist/) on jnet1.
+
+The Vite build uses base '/teamz/' (GitHub Pages), so the app and its
+assets live under /teamz/*. This stdlib-only server maps /teamz/* onto
+dist/ and redirects / to /teamz/. No Node needed on the server.
+
+It also proxies the runner's READ-ONLY state to the browser, same-origin:
+GET /teamz/api/runner-state, GET /teamz/api/usage and GET /teamz/api/health
+forward to the teamz-agent service on 127.0.0.1:8897. That is the whole fix
+for the public UI showing demo data: the browser used to fetch the runner at
+https://<host>:8897, a port the tunnel never exposes, so every poll failed
+and the UI fell back to its 36-agent demo seed. Same-origin proxying keeps
+the UI current with the runner on every 60s poll. The UI no longer has a
+demo seed at all - an unreachable runner shows an explicit offline state.
+
+Only those three exact GET paths are proxied. /chat is NEVER proxied:
+it dispatches agents (shell, files, GitHub), and this server is public,
+so exposing it would let anyone on the internet drive Jesse's fleet.
+Anything else under /teamz/api/* answers 404.
+
+Binds 0.0.0.0:8895 by default. Logs go to stderr (journald via the
+systemd unit teamz-ui.service).
+
+Env overrides: TEAMZ_DIST (default /opt/teamz-ui/dist),
+TEAMZ_HOST (default 0.0.0.0), TEAMZ_PORT (default 8895),
+TEAMZ_RUNNER_BASE (default http://127.0.0.1:8897).
+"""
+
+import json
+import os
+import sys
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+DIST = os.environ.get("TEAMZ_DIST", "/opt/teamz-ui/dist")
+HOST = os.environ.get("TEAMZ_HOST", "0.0.0.0")
+PORT = int(os.environ.get("TEAMZ_PORT", "8895"))
+RUNNER_BASE = os.environ.get("TEAMZ_RUNNER_BASE", "http://127.0.0.1:8897")
+
+# Public path -> runner path. Exact matches only; nothing else is proxied.
+PROXY_ROUTES = {
+    "/teamz/api/runner-state": "/runner-state",
+    "/teamz/api/usage": "/usage",
+    "/teamz/api/health": "/health",
+}
+DREAMS_PATH = "/teamz/api/dreams"
+DREAM_JOB_PREFIX = "cron-dream-"
+PROXY_TIMEOUT_S = 10
+
+# The runner's own state file. The agent service's /runner-state summary
+# omits each agent's systemPrompt and skills, so the settings drawer had
+# nothing to show. Rather than change the agent service (a 337 KB file that
+# is deployed separately), this server reads the same state.json the runner
+# writes and fills those two fields in on the way through. Read-only, and
+# only ever additive: a field the summary already carries is left alone.
+RUNNER_STATE_PATH = os.environ.get(
+    "TEAMZ_RUNNER_STATE", "/var/lib/teamz-runner/state.json"
+)
+
+
+def _agent_prompts_from_state():
+    """id -> (systemPrompt, skills) from the runner's state file.
+
+    Returns an empty map when the file is missing or unreadable: the UI then
+    shows an empty prompt, which is honest, rather than a placeholder.
+    """
+    try:
+        with open(RUNNER_STATE_PATH, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for a in state.get("agents") if isinstance(state, dict) else []:
+        if not isinstance(a, dict) or not isinstance(a.get("id"), str):
+            continue
+        prompt = a.get("systemPrompt") if isinstance(a.get("systemPrompt"), str) else ""
+        skills = []
+        for s in a.get("skills") if isinstance(a.get("skills"), list) else []:
+            if isinstance(s, str) and s:
+                skills.append(s)
+            elif isinstance(s, dict):
+                key = s.get("key") or s.get("name")
+                if isinstance(key, str) and key:
+                    skills.append(key)
+        out[a["id"]] = (prompt, skills)
+    return out
+
+
+def _enrich_runner_state(body):
+    """Add systemPrompt/skills to each runner.agents entry, in place.
+
+    Returns the original bytes unchanged when the body is not the shape we
+    expect, so a change upstream can never turn this proxy into an error.
+    """
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return body
+    runner = payload.get("runner") if isinstance(payload, dict) else None
+    agents = runner.get("agents") if isinstance(runner, dict) else None
+    if not isinstance(agents, list):
+        return body
+    prompts = _agent_prompts_from_state()
+    if not prompts:
+        return body
+    changed = False
+    for a in agents:
+        if not isinstance(a, dict) or not isinstance(a.get("id"), str):
+            continue
+        prompt, skills = prompts.get(a["id"], ("", []))
+        if "systemPrompt" not in a:
+            a["systemPrompt"] = prompt
+            changed = True
+        if "skills" not in a:
+            a["skills"] = skills
+            changed = True
+    if not changed:
+        return body
+    return json.dumps(payload).encode("utf-8")
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=DIST, **kwargs)
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        # Cache policy. Jesse hit a stale render because the server sent
+        # no Cache-Control at all (only Last-Modified), so browsers
+        # heuristically cached index.html. index.html must be revalidated
+        # on every load; hashed /assets/* files are immutable and safe to
+        # cache for a year.
+        if code != 200:
+            return
+        p = urlsplit(self.path).path
+        if p == "/" or p.endswith("/") or p.endswith(".html"):
+            self.send_header("Cache-Control", "no-cache")
+        elif p.startswith("/assets/"):
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+
+    def _proxy_runner(self, upstream_path):
+        """Forward one read-only GET to the runner. Never proxies /chat."""
+        if self.command != "GET":
+            self.send_error(405, "Method not allowed")
+            return
+        try:
+            req = Request(
+                RUNNER_BASE + upstream_path,
+                headers={"Accept": "application/json"},
+            )
+            with urlopen(req, timeout=PROXY_TIMEOUT_S) as res:
+                body = res.read()
+                if upstream_path == "/runner-state":
+                    body = _enrich_runner_state(body)
+                self.send_response(res.status)
+                self.send_header(
+                    "Content-Type",
+                    res.headers.get("Content-Type", "application/json"),
+                )
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        except HTTPError as e:
+            self._proxy_error(e.code, "runner answered HTTP %d" % e.code)
+        except (URLError, TimeoutError, OSError) as e:
+            self._proxy_error(502, "runner unreachable: %s" % e)
+
+    def _proxy_dreams(self):
+        """GET /teamz/api/dreams - the Dream reports, read-only.
+
+        Derived from the runner's own state: every cron job whose id starts
+        with `cron-dream-` is one enrolled agent's Dream schedule, and its
+        `runs` are the record (ts, ok, detail). Nothing is invented: an
+        agent with no Dream job simply does not appear.
+        """
+        if self.command != "GET":
+            self.send_error(405, "Method not allowed")
+            return
+        try:
+            req = Request(
+                RUNNER_BASE + "/runner-state",
+                headers={"Accept": "application/json"},
+            )
+            with urlopen(req, timeout=PROXY_TIMEOUT_S) as res:
+                payload = json.loads(res.read().decode("utf-8"))
+        except HTTPError as e:
+            self._proxy_error(e.code, "runner answered HTTP %d" % e.code)
+            return
+        except (URLError, TimeoutError, OSError) as e:
+            self._proxy_error(502, "runner unreachable: %s" % e)
+            return
+        except ValueError as e:
+            self._proxy_error(502, "runner state is not JSON: %s" % e)
+            return
+
+        runner = payload.get("runner") if isinstance(payload, dict) else None
+        cron_jobs = runner.get("cronJobs") if isinstance(runner, dict) else None
+        dreams = []
+        for job in cron_jobs if isinstance(cron_jobs, list) else []:
+            if not isinstance(job, dict):
+                continue
+            job_id = job.get("id")
+            if not isinstance(job_id, str) or not job_id.startswith(DREAM_JOB_PREFIX):
+                continue
+            runs = []
+            for run in job.get("runs") if isinstance(job.get("runs"), list) else []:
+                if not isinstance(run, dict) or not isinstance(run.get("ts"), (int, float)):
+                    continue
+                runs.append(
+                    {
+                        "ts": run.get("ts"),
+                        "ok": run.get("ok") is True,
+                        "detail": run.get("detail") if isinstance(run.get("detail"), str) else "",
+                    }
+                )
+            runs.sort(key=lambda r: r["ts"], reverse=True)
+            dreams.append(
+                {
+                    "jobId": job_id,
+                    "agentId": job.get("agentId") if isinstance(job.get("agentId"), str) else "",
+                    "name": job.get("name") if isinstance(job.get("name"), str) else job_id,
+                    "schedule": job.get("schedule") if isinstance(job.get("schedule"), str) else "",
+                    "enabled": job.get("enabled") is True,
+                    "lastRunAt": job.get("lastRunAt") if isinstance(job.get("lastRunAt"), (int, float)) else None,
+                    "runs": runs,
+                }
+            )
+        dreams.sort(key=lambda d: d["lastRunAt"] or 0, reverse=True)
+        body = json.dumps({"ok": True, "dreams": dreams}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _proxy_error(self, code, detail):
+        body = json.dumps({"ok": False, "error": detail}).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _route(self):
+        """Rewrite the request path. Returns False if already answered."""
+        raw = urlsplit(self.path)
+        p = raw.path
+        if p in ("/", ""):
+            self.send_response(302)
+            self.send_header("Location", "/teamz/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        if p in PROXY_ROUTES:
+            self._proxy_runner(PROXY_ROUTES[p])
+            return False
+        if p == DREAMS_PATH:
+            self._proxy_dreams()
+            return False
+        if p.startswith("/teamz/api/"):
+            # Deliberately no proxy here: only the two read-only routes
+            # above exist, so /chat and anything else stays unreachable.
+            self.send_error(404, "Not found")
+            return False
+        if p == "/teamz" or p.startswith("/teamz/"):
+            rest = p[len("/teamz"):] or "/"
+            self.path = rest + (("?" + raw.query) if raw.query else "")
+            return True
+        self.send_error(404, "Not found")
+        return False
+
+
+    def do_GET(self):
+        if self._route():
+            super().do_GET()
+
+    def do_HEAD(self):
+        if self._route():
+            super().do_HEAD()
+
+    def do_POST(self):
+        # Static files do not accept POST. _route() answers the proxy
+        # paths (405) and unknown /teamz/api/* paths (404) itself.
+        if self._route():
+            self.send_error(405, "Method not allowed")
+
+    def list_directory(self, path):
+        # No directory listings on a UI server.
+        self.send_error(404, "Not found")
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+
+if __name__ == "__main__":
+    if not os.path.isfile(os.path.join(DIST, "index.html")):
+        sys.stderr.write("teamz dist not found at %s\n" % DIST)
+        sys.exit(1)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

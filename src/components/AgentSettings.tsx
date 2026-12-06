@@ -1,12 +1,54 @@
 import { useEffect, useState } from 'react';
-import type { Agent, AgentStatus } from '../types';
+import type { Agent, AgentSkill, AgentStatus, TemplateCategory } from '../types';
 import { Modal, Field } from './Modal';
 import { AgentAvatar } from './Avatar';
 import { CheckIcon, RefreshIcon, TrashIcon } from './Icons';
 import { ACCENT_PALETTE, EMOJI_PALETTE } from '../data/mock';
 import { pingAgent } from '../api/agents';
 import { getSettings } from '../api/settings';
+import { listTools } from '../lib/tools';
 import { formatRelative } from '../lib/format';
+import { SkillPicker } from './SkillPicker';
+import {
+  formatSkillGuidance,
+  skillsMissingFromPrompt,
+  type SkillGuidance,
+} from '../lib/agentPrompt';
+import { CATEGORY_ORDER, resolveSkillKey } from '../data/templates';
+
+function parseBudget(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === '') return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+}
+
+/**
+ * Convert registry keys to the agent's skill list.
+ *
+ * A key may come from either vocabulary: a `category.id` registry key, or a
+ * bare fleet-catalog key (`code-review`, `orchestration`) as written by
+ * `scripts/assign-skills-permissions.mjs`. `resolveSkillKey` knows both, so a
+ * roster agent's skills keep their real label AND their real description
+ * instead of degrading to a name-only fallback. Only a key neither vocabulary
+ * knows falls back to a title-cased name.
+ */
+function agentSkillsFromKeys(keys: string[]): AgentSkill[] {
+  return keys.map((key, index) => {
+    const resolved = resolveSkillKey(key);
+    return { key, label: resolved.name, level: Math.max(2, 5 - Math.floor(index * 0.7)) };
+  });
+}
+
+/** What an agent's skills contribute to a prompt - name plus real guidance. */
+function skillGuidanceFromAgentSkills(skills: AgentSkill[]): SkillGuidance[] {
+  return skills.map((skill) => {
+    const resolved = resolveSkillKey(skill.key);
+    return resolved.description
+      ? { name: resolved.name, description: resolved.description }
+      : { name: resolved.name };
+  });
+}
 
 interface AgentSettingsProps {
   agent: Agent | null;
@@ -41,10 +83,18 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; latencyMs: number } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Budget inputs keep their own text so typing an in-between value (e.g.
+  // clearing the field to retype) never fights the numeric draft value.
+  const [maxIterText, setMaxIterText] = useState('');
+  const [maxExecText, setMaxExecText] = useState('');
 
   useEffect(() => {
     setDraft(agent);
     setConfirmDelete(false);
+    setMaxIterText(agent?.maxIterations !== undefined ? String(agent.maxIterations) : '');
+    setMaxExecText(
+      agent?.maxExecutionTimeSeconds !== undefined ? String(agent.maxExecutionTimeSeconds) : '',
+    );
     if (agent?.lastPingAt) {
       setTestResult({
         ok: agent.lastPingOk ?? false,
@@ -71,6 +121,10 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
       endpointUrl: draft.endpointUrl.trim(),
       model: draft.model.trim(),
       systemPrompt: draft.systemPrompt,
+      enabledTools: draft.enabledTools ?? [],
+      skills: draft.skills,
+      maxIterations: draft.maxIterations,
+      maxExecutionTimeSeconds: draft.maxExecutionTimeSeconds,
     });
     onClose();
   };
@@ -95,6 +149,21 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
   const endpointError = validateEndpoint(draft.endpointUrl);
   const canSave = !nameError && !modelError && !endpointError;
 
+  // Skills whose guidance is not already in the prompt - what the
+  // "add guidance" button below would append. Nothing is rewritten
+  // automatically: the user decides when the prompt changes.
+  const missingGuidance = skillsMissingFromPrompt(
+    draft.systemPrompt,
+    skillGuidanceFromAgentSkills(draft.skills),
+  );
+
+  const appendSkillGuidance = () => {
+    const guidance = formatSkillGuidance(missingGuidance);
+    if (!guidance) return;
+    const separator = draft.systemPrompt.trim() === '' ? '' : '\n\n';
+    patch({ systemPrompt: `${draft.systemPrompt}${separator}${guidance}` });
+  };
+
   return (
     <Modal
       open={Boolean(agent)}
@@ -107,7 +176,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
           <div className="foot-left">
             {confirmDelete ? (
               <div className="confirm-inline">
-                <span>Delete this agent? Their direct chat and any channel they’re the last member of will be removed.</span>
+                <span>Delete this agent? Their direct chat and any channel they're the last member of will be removed.</span>
                 <button className="btn danger sm" onClick={() => onDelete(draft.id)}>
                   Yes, delete
                 </button>
@@ -137,28 +206,84 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         <div>
           <strong>{draft.name || 'Untitled Agent'}</strong>
           <span>
-            {draft.origin ? `${draft.origin.role} · ` : ''}
-            Created {formatRelative(draft.createdAt)} ago · {draft.model || 'no model set'}
+            {draft.origin ? `${draft.origin.role} - ` : ''}
+            Created {formatRelative(draft.createdAt)} ago - {draft.model || 'no model set'}
           </span>
         </div>
       </div>
 
-      {draft.skills.length > 0 && (
+      {/* --- identity (create-skills workstream): read-only self-model, stored at creation. --- */}
+      {(draft.role || draft.goal) && (
         <div className="field">
           <span className="field-label">
-            Skills
-            <em>{draft.origin ? `from ${draft.origin.templateId}` : 'set by hand'}</em>
+            Identity
+            <em>role, goal and backstory from creation - the prompt is edited below</em>
           </span>
-          <div className="skill-chips">
-            {draft.skills.map((skill) => (
-              <span key={skill.key} className="skill-chip" title={`depth ${skill.level}/5`}>
-                {skill.label}
-                <em>{skill.level}</em>
-              </span>
-            ))}
-          </div>
+          <span className="tpl-card-desc">
+            {draft.role ? `${draft.role}` : 'No role recorded'}
+            {draft.goal ? ` - ${draft.goal}` : ''}
+          </span>
         </div>
       )}
+
+      <div className="field">
+        <span className="field-label">
+          Tools
+          <em>run in the browser while this agent replies</em>
+        </span>
+        {listTools().map((tool) => {
+          const enabled = (draft.enabledTools ?? []).includes(tool.name);
+          return (
+            <label key={tool.name} className="tool-toggle">
+              <input
+                type="checkbox"
+                checked={enabled}
+                onChange={() =>
+                  patch({
+                    enabledTools: enabled
+                      ? (draft.enabledTools ?? []).filter((t) => t !== tool.name)
+                      : [...(draft.enabledTools ?? []), tool.name],
+                  })
+                }
+              />
+              <span>
+                <strong>{tool.label}</strong> - {tool.description}
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      {/* --- skills (create-skills workstream): editable picker, not read-only chips. --- */}
+      <div className="field">
+        <span className="field-label">
+          Skills
+          <em>{draft.origin ? `from ${draft.origin.templateId}` : 'set by hand'}</em>
+        </span>
+        <SkillPicker
+          selectedKeys={draft.skills.map((s) => s.key)}
+          onChange={(keys) => patch({ skills: agentSkillsFromKeys(keys) })}
+          focusCategory={
+            draft.origin &&
+            (CATEGORY_ORDER as readonly string[]).includes(draft.origin.familySlug)
+              ? (draft.origin.familySlug as TemplateCategory)
+              : undefined
+          }
+        />
+        <div className="test-row">
+          <button
+            className="btn ghost sm"
+            onClick={appendSkillGuidance}
+            disabled={missingGuidance.length === 0}
+          >
+            Add skill guidance to system prompt
+          </button>
+          <span className="test-out">
+            {missingGuidance.length === 0
+              ? 'every skill is already in the prompt'
+              : `${missingGuidance.length} ${missingGuidance.length === 1 ? 'skill' : 'skills'} not yet in the prompt`}
+          </span>
+        </div>
+      </div>
 
       <Field label="Name">
         <input
@@ -228,12 +353,12 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
 
       <div className="test-row">
         <button className="btn ghost sm" onClick={runTest} disabled={testing}>
-          <RefreshIcon size={14} /> {testing ? 'Testing…' : 'Test connection'}
+          <RefreshIcon size={14} /> {testing ? 'Testing...' : 'Test connection'}
         </button>
         {testResult && (
           <span className={`test-out${testResult.ok ? ' ok' : ' bad'}`}>
-            {testResult.ok ? '✓' : '✕'} {testResult.message}
-            {testResult.latencyMs > 0 ? ` · ${testResult.latencyMs}ms` : ''}
+            {testResult.ok ? 'OK' : 'x'} {testResult.message}
+            {testResult.latencyMs > 0 ? ` - ${testResult.latencyMs}ms` : ''}
           </span>
         )}
       </div>
@@ -242,27 +367,80 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         label="Model"
         hint={
           getSettings().provider === 'pollinations'
-            ? 'own-endpoint mode only · Pollinations uses the model in Workspace & API'
+            ? 'own-endpoint mode only - Pollinations uses the model in Workspace & API'
             : 'whatever your server expects'
         }
       >
         <input
           value={draft.model}
           onChange={(e) => patch({ model: e.target.value })}
-          placeholder="gpt-4o-mini · qwen2.5-coder:32b · llama3.1:70b"
+          placeholder="gpt-4o-mini - qwen2.5-coder:32b - llama3.1:70b"
           spellCheck={false}
         />
         {modelError && <span className="field-error">{modelError}</span>}
       </Field>
 
-      <Field label="System prompt" hint={`${draft.systemPrompt.length} chars`}>
+      <Field
+        label="System prompt"
+        hint={
+          draft.systemPrompt.length > 0
+            ? `${draft.systemPrompt.length} chars - from the live runner`
+            : draft.provider
+              ? 'the runner reports no prompt for this agent'
+              : '0 chars'
+        }
+      >
         <textarea
           value={draft.systemPrompt}
           onChange={(e) => patch({ systemPrompt: e.target.value })}
           rows={5}
-          placeholder="You are a helpful agent that…"
+          placeholder={
+            draft.provider
+              ? 'The live runner has no system prompt recorded for this agent.'
+              : 'You are a helpful agent that...'
+          }
         />
+        {draft.provider && draft.systemPrompt.length === 0 && (
+          <span className="muted">
+            This agent is dispatched by the live runner, whose state carries no prompt for it.
+            Editing here changes this browser only - the runner keeps its own copy.
+          </span>
+        )}
       </Field>
+
+      {/* --- advanced budgets (create-skills workstream): mem20crewz max_iter / max_execution_time. --- */}
+      <div className="field">
+        <span className="field-label">
+          Advanced
+          <em>optional - blank means the workspace default</em>
+        </span>
+        <div className="field-grid">
+          <Field label="Max iterations" hint="per task - default 10">
+            <input
+              value={maxIterText}
+              onChange={(e) => {
+                setMaxIterText(e.target.value);
+                patch({ maxIterations: parseBudget(e.target.value) });
+              }}
+              placeholder="10"
+              inputMode="numeric"
+              spellCheck={false}
+            />
+          </Field>
+          <Field label="Max execution time (seconds)" hint="blank means unlimited">
+            <input
+              value={maxExecText}
+              onChange={(e) => {
+                setMaxExecText(e.target.value);
+                patch({ maxExecutionTimeSeconds: parseBudget(e.target.value) });
+              }}
+              placeholder="unlimited"
+              inputMode="numeric"
+              spellCheck={false}
+            />
+          </Field>
+        </div>
+      </div>
     </Modal>
   );
 }

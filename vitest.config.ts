@@ -14,7 +14,11 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     environment: 'node',
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.{ts,tsx}'],
     reporters: 'default',
+    setupFiles: ['./src/test-setup.ts'],
+    // A shell that exports NODE_ENV=production would make React load its
+    // production build, where act() is unsupported; the suite must not depend on that.
+    env: { NODE_ENV: 'test' },
   },
 });

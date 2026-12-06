@@ -69,7 +69,33 @@ export {
   seniorityOf,
 } from './seniority';
 export type { Seniority } from './seniority';
-export { SKILLS, getSkill, getSkillsForCategory } from './skills';
+export {
+  SKILLS,
+  getAllSkills,
+  getSkill,
+  getSkillByKey,
+  getSkillsForCategory,
+  searchSkills,
+} from './skills';
+export {
+  FLEET_SKILLS,
+  getFleetSkill,
+  isFleetSkillKey,
+  resolveSkillKey,
+} from './fleetSkills';
+export type { FleetSkill, ResolvedSkill, SkillSource } from './fleetSkills';
+export {
+  SKILL_BUNDLES,
+  agentSkillsForKeys,
+  bundleIsFullySelected,
+  bundleIsPartiallySelected,
+  bundlesForCategory,
+  expandBundle,
+  expandSkillKeys,
+  getBundle,
+  getBundles,
+  toggleBundle,
+} from './bundles';
 
 /** Every template, in category-tab order. Built once at module load. */
 const ALL: AgentTemplate[] = [
