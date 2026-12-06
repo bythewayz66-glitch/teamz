@@ -101,11 +101,13 @@ export interface ApprovalRequest {
   /** Epoch ms the approved stage completed, if it has. */
   consumedAt: number | null;
   /**
-   * Who decided this request: always the Reviewer agent — the sole
-   * approver. Absent on old records created before the Reviewer became
-   * the sole decision-maker.
+   * Who decided this request. The Reviewer agent is the sole approver of
+   * the change itself; `mechanical-gate` is the pre-Reviewer check that
+   * refuses a malformed or unverifiable patch before it ever costs a
+   * Reviewer dispatch (see `lib/patchGate.ts`). Absent on old records
+   * created before the Reviewer became the sole decision-maker.
    */
-  decidedBy?: 'reviewer';
+  decidedBy?: 'reviewer' | 'mechanical-gate';
   /**
    * Epoch ms the runner expired this request because it sat unused past the
    * TTL (see scripts/runner-rhythm.ts). An expired request is neither live
@@ -250,6 +252,31 @@ export function decideApprovalByReviewer(
     decidedAt: nowMs,
     decidedBy: 'reviewer',
     reason: `${request.reason} — Reviewer ${decision}: ${reason}`,
+  };
+}
+
+/**
+ * Record a MECHANICAL denial — the pre-Reviewer gate refusing a patch that
+ * is malformed, does not apply cleanly, is too large, touches a blocked
+ * path, or (for code) carries no passing test evidence. This is not a
+ * judgment on the change: it never approves anything, and a mechanical
+ * denial never reaches the Reviewer. The reason is the gate's own one-line
+ * explanation, so the agent that staged the patch can act on it.
+ */
+export function decideApprovalByMechanicalGate(
+  request: ApprovalRequest,
+  reason: string,
+  nowMs: number = Date.now(),
+): ApprovalRequest {
+  if (request.status !== 'pending') {
+    throw new Error(`approval ${request.id} is already ${request.status}`);
+  }
+  return {
+    ...request,
+    status: 'denied',
+    decidedAt: nowMs,
+    decidedBy: 'mechanical-gate',
+    reason: `${request.reason} — mechanical gate denied: ${reason}`,
   };
 }
 
