@@ -6,14 +6,15 @@ assets live under /teamz/*. This stdlib-only server maps /teamz/* onto
 dist/ and redirects / to /teamz/. No Node needed on the server.
 
 It also proxies the runner's READ-ONLY state to the browser, same-origin:
-GET /teamz/api/runner-state and GET /teamz/api/usage forward to the
-teamz-agent service on 127.0.0.1:8897. That is the whole fix for the
-public UI showing demo data: the browser used to fetch the runner at
-https://<host>:8897, a port the tunnel never exposes, so every poll
-failed and the UI fell back to its 36-agent demo seed. Same-origin
-proxying keeps the UI current with the runner on every 60s poll.
+GET /teamz/api/runner-state, GET /teamz/api/usage and GET /teamz/api/health
+forward to the teamz-agent service on 127.0.0.1:8897. That is the whole fix
+for the public UI showing demo data: the browser used to fetch the runner at
+https://<host>:8897, a port the tunnel never exposes, so every poll failed
+and the UI fell back to its 36-agent demo seed. Same-origin proxying keeps
+the UI current with the runner on every 60s poll. The UI no longer has a
+demo seed at all — an unreachable runner shows an explicit offline state.
 
-Only those two exact GET paths are proxied. /chat is NEVER proxied:
+Only those three exact GET paths are proxied. /chat is NEVER proxied:
 it dispatches agents (shell, files, GitHub), and this server is public,
 so exposing it would let anyone on the internet drive Jesse's fleet.
 Anything else under /teamz/api/* answers 404.
@@ -43,6 +44,7 @@ RUNNER_BASE = os.environ.get("TEAMZ_RUNNER_BASE", "http://127.0.0.1:8897")
 PROXY_ROUTES = {
     "/teamz/api/runner-state": "/runner-state",
     "/teamz/api/usage": "/usage",
+    "/teamz/api/health": "/health",
 }
 PROXY_TIMEOUT_S = 10
 
@@ -115,7 +117,7 @@ class Handler(SimpleHTTPRequestHandler):
             self._proxy_runner(PROXY_ROUTES[p])
             return False
         if p.startswith("/teamz/api/"):
-            # Deliberately no proxy here: only the two read-only routes
+            # Deliberately no proxy here: only the three read-only routes
             # above exist, so /chat and anything else stays unreachable.
             self.send_error(404, "Not found")
             return False
