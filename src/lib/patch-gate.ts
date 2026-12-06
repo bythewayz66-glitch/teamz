@@ -1,26 +1,27 @@
 /**
- * Patch gate — the mechanical check the implement stage was missing.
+ * Stage gates — the mechanical checks the prompt stages were missing.
  *
- * The implement stage is the one stage whose whole job is to produce a
- * change: the agent calls `stage_patch`, which writes ONE patch JSON under
- * PATCH_DIR, and the governed push step applies it only after Reviewer
- * approval. Until now nothing in the runner verified that a patch was
- * actually staged — the "stage a patch before you finish" rule lived only
- * in the prompt. An agent that replied with a nice summary and staged
- * nothing still advanced the job, so the push step had nothing to apply
- * and the cycle stalled. That is the implement wall.
+ * Every stage in the product lifecycle used to be trusted on its reply
+ * alone. The "stage a patch before you finish" rule lived only in the
+ * prompt, so an agent that replied with a plausible summary and did
+ * nothing still advanced the job. The implement stage was the visible
+ * wall (the push step had nothing to apply), but the same hole existed
+ * on design, build, upgrade and document: a stub reply — "I'll look into
+ * it", "TODO", a two-line restatement of the prompt — was recorded as a
+ * successful stage and the cycle moved on with nothing behind it.
  *
- * This module is the code-level gate. It is pure and DOM-free (no fs, no
- * network) so both runners and the tests can use it: the caller reads the
- * patch file and the current repo file text and hands them in. It answers
- * one question — "is there a real, applicable patch for this job?" — and
- * returns a reason when the answer is no, so the stage can fail loudly
- * instead of advancing on an empty promise.
+ * This module is the code-level gate for all five. It is pure and
+ * DOM-free (no fs, no network) so both runners and the tests can use it:
+ * the caller reads the patch file and the current repo file text and
+ * hands them in. Each check answers one question — "did this stage
+ * actually produce its deliverable?" — and returns a reason when the
+ * answer is no, so the stage fails loudly instead of advancing on an
+ * empty promise.
  *
- * It deliberately mirrors the refusals `stage_patch` already enforces
- * (blocked paths, oldText must occur exactly once) so a patch that would
- * be rejected at push time is caught at stage time, where the agent can
- * still fix it on the next tick.
+ * The implement check deliberately mirrors the refusals `stage_patch`
+ * already enforces (blocked paths, oldText must occur exactly once) so a
+ * patch that would be rejected at push time is caught at stage time,
+ * where the agent can still fix it on the next tick.
  */
 
 /** The shape `stage_patch` writes to `${PATCH_DIR}/${jobId}.json`. */
@@ -140,4 +141,184 @@ export function applyStagedPatch(fileText: string, patch: StagedPatch): string {
   const at = fileText.indexOf(patch.oldText);
   if (at === -1) throw new Error('oldText not found');
   return fileText.slice(0, at) + patch.newText + fileText.slice(at + patch.oldText.length);
+}
+
+/* ---------------------------------------------------------------------------
+ * Stage gates — design / build / implement / upgrade / document
+ * ------------------------------------------------------------------------- */
+
+/**
+ * The stages that carry a mechanical gate. `release`, `advertise` and
+ * `sell` are deliberately NOT here: their deliverable is a draft that the
+ * Reviewer judges, and a length/shape check would only add noise to a
+ * decision a human-readable review already makes.
+ */
+export const GATED_STAGES = ['design', 'build', 'implement', 'upgrade', 'document'] as const;
+
+export type GatedStage = (typeof GATED_STAGES)[number];
+
+/** True when `stage` is one of the mechanically gated stages. */
+export function isGatedStage(stage: string): stage is GatedStage {
+  return (GATED_STAGES as readonly string[]).includes(stage);
+}
+
+/** What the caller hands the gate: the reply, plus whatever it could read. */
+export interface StageGateInput {
+  /** The job whose stage just ran. */
+  jobId: string;
+  /** 'prompt' (default) or 'command' — command stages are gated on their output. */
+  kind?: 'prompt' | 'command';
+  /** implement: the parsed patch JSON, or null when nothing was staged. */
+  patch?: unknown;
+  /** implement: current text of `patch.file`, or null when it does not exist. */
+  fileText?: string | null;
+  /** command stages: the executed command's result. */
+  command?: {
+    ok: boolean;
+    exitCode: number | null;
+    output: string;
+    blocked: boolean;
+    blockedReason: string | null;
+  };
+}
+
+export type StageGateResult = { ok: true } | { ok: false; reason: string };
+
+/** A stage's explicit "there is genuinely nothing to change" reply. */
+const NO_CHANGE_RE = /^\s*NO[- ]?CHANGE\b/i;
+
+/** Openers that mean the agent declined the work instead of doing it. */
+const REFUSAL_RE =
+  /^\s*(?:i (?:cannot|can't|can not|am unable|'m unable|am not able)|as an ai|i don'?t have (?:access|the ability)|unable to (?:complete|do|perform)|sorry,? i)/i;
+
+/** Stub markers — only treated as a failure on a short reply (see stubReason). */
+const PLACEHOLDER_RE = /\b(?:TODO|TBD|FIXME|lorem ipsum|\[insert|placeholder text)\b/i;
+
+/** A path with at least one slash and an extension, e.g. `src/lib/jobs.ts`. */
+const FILE_PATH_RE = /\b[\w.-]+(?:\/[\w.-]+)+\.[A-Za-z0-9]{1,8}\b/;
+
+/** A markdown list item or a numbered item. */
+const LIST_RE = /^\s*(?:[-*•]|\d+[.)])\s+\S/m;
+
+/** A semantic version, e.g. 4.0.0. */
+const VERSION_RE = /\b\d+\.\d+\.\d+\b/;
+
+/** The push script's one-line records (see docs/PUSH_PATH.md). */
+const PUSH_RECORD_RE = /\b(?:PUSHED|NOTHING-TO-PUSH|ALREADY-PUSHED)\b/;
+
+/** Minimum length of a real report. Below this it is a stub, not a deliverable. */
+export const MIN_REPORT_CHARS = 200;
+
+/** Non-empty, non-refusal, non-placeholder text — or the reason it is not. */
+function stubReason(reply: string): string | null {
+  const text = (reply ?? '').trim();
+  if (!text) return 'the stage produced no output';
+  if (text.length < MIN_REPORT_CHARS) {
+    return `the stage output is only ${text.length} chars — too short to be a real deliverable (min ${MIN_REPORT_CHARS})`;
+  }
+  if (REFUSAL_RE.test(text)) return 'the stage output is a refusal, not a deliverable';
+  if (text.length < 400 && PLACEHOLDER_RE.test(text)) {
+    return 'the stage output is a placeholder, not a deliverable';
+  }
+  return null;
+}
+
+/** Number of non-empty lines in `text`. */
+function lineCount(text: string): number {
+  return text.split('\n').filter((l) => l.trim().length > 0).length;
+}
+
+/**
+ * The mechanical check for one stage. Returns `{ ok: true }` when the
+ * stage produced its deliverable, or `{ ok: false, reason }` when it did
+ * not — the caller records the stage as failed with that reason instead
+ * of advancing the job.
+ *
+ * Per stage:
+ *  - `implement` — either an explicit `NO-CHANGE` (and nothing staged), or
+ *    a staged patch that passes `verifyStagedPatch`.
+ *  - `design`    — a real plan: substantive, and structured (a list or a
+ *    named file path).
+ *  - `build`     — a real build report: substantive, and it names at least
+ *    one file it changed.
+ *  - `upgrade`   — a command stage must print a recognised push record
+ *    (`PUSHED` / `NOTHING-TO-PUSH` / `ALREADY-PUSHED`); a prompt stage must
+ *    be substantive and carry a version.
+ *  - `document`  — a real report: substantive and more than one line.
+ */
+export function verifyStageOutput(
+  stage: GatedStage,
+  reply: string,
+  input: StageGateInput,
+): StageGateResult {
+  const text = (reply ?? '').trim();
+
+  if (stage === 'implement') {
+    const noChange = NO_CHANGE_RE.test(text);
+    const hasPatch = input.patch !== null && input.patch !== undefined;
+    if (noChange && hasPatch) {
+      return {
+        ok: false,
+        reason: 'replied NO-CHANGE but a patch is staged — either stage the change or reply NO-CHANGE with nothing staged',
+      };
+    }
+    if (noChange) return { ok: true };
+    const patch = verifyStagedPatch(input.jobId, input.patch ?? null, input.fileText ?? null);
+    return patch.ok ? { ok: true } : { ok: false, reason: patch.reason };
+  }
+
+  if (stage === 'upgrade' && input.kind === 'command') {
+    const cmd = input.command;
+    if (!cmd) return { ok: false, reason: 'upgrade command stage has no command result' };
+    if (cmd.blocked) {
+      return { ok: false, reason: `upgrade command was blocked — ${cmd.blockedReason ?? 'not on the allowlist'}` };
+    }
+    if (!cmd.ok) {
+      return {
+        ok: false,
+        reason: `upgrade command failed (exit ${cmd.exitCode ?? 'null'}) — ${(cmd.output || '').trim().slice(0, 200) || 'no output'}`,
+      };
+    }
+    if (!PUSH_RECORD_RE.test(cmd.output ?? '')) {
+      return {
+        ok: false,
+        reason:
+          'upgrade command exited 0 but printed no push record (expected PUSHED, NOTHING-TO-PUSH or ALREADY-PUSHED) — the push did not happen',
+      };
+    }
+    return { ok: true };
+  }
+
+  const stub = stubReason(text);
+  if (stub) return { ok: false, reason: stub };
+
+  if (stage === 'design') {
+    if (!LIST_RE.test(text) && !FILE_PATH_RE.test(text)) {
+      return {
+        ok: false,
+        reason: 'design output is not a plan — it names no file and has no list of checks',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (stage === 'build') {
+    if (!FILE_PATH_RE.test(text)) {
+      return { ok: false, reason: 'build output names no file — a build report must say which files changed' };
+    }
+    return { ok: true };
+  }
+
+  if (stage === 'upgrade') {
+    if (!VERSION_RE.test(text) && !/\bversion\b/i.test(text)) {
+      return { ok: false, reason: 'upgrade output carries no version — an upgrade report must state the version it moved to' };
+    }
+    return { ok: true };
+  }
+
+  // document
+  if (lineCount(text) < 2) {
+    return { ok: false, reason: 'document output is a single line — a report needs more than one line' };
+  }
+  return { ok: true };
 }
