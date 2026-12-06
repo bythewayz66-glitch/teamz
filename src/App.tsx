@@ -29,6 +29,9 @@ import { useMetering } from './store/useMetering';
 import { buildFleetHealth, buildUsageReport, evaluateBudgets, evaluateCredits, queueDrain } from './lib/metering';
 import { useConnectionPolicy } from './store/useConnectionPolicy';
 import type { SearchAction } from './lib/search';
+import { LiveGate } from './components/LiveGate';
+import { DreamReports } from './components/DreamReports';
+import { BUILD_ROOM_ID } from './lib/liveWorkspace';
 
 export default function App() {
   const ws = useWorkspace();
@@ -36,7 +39,7 @@ export default function App() {
   const [llm] = useLlmSettings();
   const modeLabel =
     llm.provider === 'pollinations'
-      ? `Pollinations · ${resolveModel(llm)}${hasKey(llm) ? '' : ' (free)'}`
+      ? `Pollinations - ${resolveModel(llm)}${hasKey(llm) ? '' : ' (free)'}`
       : llm.provider === 'custom'
         ? 'own endpoints'
         : 'mock mode';
@@ -173,7 +176,7 @@ export default function App() {
 
   const settingsAgent = settingsAgentId ? ws.agentsById.get(settingsAgentId) ?? null : null;
 
-  /** Newest message timestamp per conversation — drives sidebar ordering hints. */
+  /** Newest message timestamp per conversation - drives sidebar ordering hints. */
   const lastMessageAt = useMemo(() => {
     const map: Record<string, number> = {};
     for (const [convId, list] of Object.entries(ws.state.messages)) {
@@ -204,7 +207,7 @@ export default function App() {
 
   return (
     <div className="site-frame">
-    <SiteNav hasRunner={ops.runner !== null} stale={ops.stale} />
+    <SiteNav hasRunner={ops.runner !== null} stale={ops.stale} status={ws.live.status} />
     <div className={`app-shell${sidebarOpen ? ' sidebar-open' : ''}`}>
       <button
         type="button"
@@ -288,7 +291,9 @@ export default function App() {
           onDismiss={(agentId) => dream.markRead(agentId)}
         />
 
-        {homeModel ? (
+        {ws.state.agents.length === 0 ? (
+          <LiveGate live={ws.live} onRetry={ws.resetWorkspace} />
+        ) : homeModel ? (
           <AgentHome
             home={homeModel}
             now={clock}
@@ -334,6 +339,7 @@ export default function App() {
             }
           />
         )}
+        {ws.activeConversation?.id === BUILD_ROOM_ID && <DreamReports />}
         <ChatPane
           conversation={ws.activeConversation}
           messages={ws.activeMessages}

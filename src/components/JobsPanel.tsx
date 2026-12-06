@@ -23,7 +23,8 @@ import { Modal, Field } from './Modal';
 import { formatRelative, formatTime } from '../lib/format';
 import { nextRun } from '../lib/scheduler';
 import type { CronJob } from '../lib/scheduler';
-import { fetchRunnerState, runnerStateUrl } from '../api/runnerState';
+import { fetchRunnerHealth, fetchRunnerState, runnerStateUrl } from '../api/runnerState';
+import type { RunnerHealth } from '../api/runnerState';
 import type { RunnerStateSummary } from '../api/runnerState';
 import { pendingApprovals } from '../lib/governance';
 import type { JobStage } from '../lib/jobs';
@@ -118,6 +119,10 @@ export function JobsPanel({
   const [runnerState, setRunnerState] = useState<RunnerStateSummary | null>(null);
   const [runnerLoading, setRunnerLoading] = useState(false);
   const [runnerError, setRunnerError] = useState<string | null>(null);
+  // The agent service's own /health document: which upstream model it is
+  // really using and which tools it exposes. Optional — a UI server that
+  // does not proxy /health leaves this null and the block is hidden.
+  const [runnerHealth, setRunnerHealth] = useState<RunnerHealth | null>(null);
 
   const loadRunnerState = () => {
     setRunnerLoading(true);
@@ -128,6 +133,9 @@ export function JobsPanel({
         setRunnerError(err instanceof Error ? err.message : 'Could not reach the server runner.'),
       )
       .finally(() => setRunnerLoading(false));
+    fetchRunnerHealth()
+      .then((h) => setRunnerHealth(h))
+      .catch(() => setRunnerHealth(null));
   };
 
   useEffect(() => {
@@ -333,6 +341,31 @@ export function JobsPanel({
             <button className="btn ghost sm" onClick={loadRunnerState}>
               Retry
             </button>
+          </div>
+        )}
+        {runnerHealth && (
+          <div className="info-block" style={{ marginBottom: 12 }}>
+            <h3>Live agent service</h3>
+            <p className="muted">
+              <span className="mono">{runnerHealth.service}</span> is answering on{' '}
+              <span className="mono">{runnerHealth.upstream}</span> with model{' '}
+              <span className="mono">{runnerHealth.model || '—'}</span>
+              {runnerHealth.maxToolIterations > 0 &&
+                ` · up to ${runnerHealth.maxToolIterations} tool iterations per turn`}
+              {runnerHealth.tools.length > 0 && ` · ${runnerHealth.tools.length} tools exposed`}
+              {runnerHealth.time && ` · reported ${formatRelative(Date.parse(runnerHealth.time))}`}
+            </p>
+            {runnerHealth.providers.length > 0 && (
+              <p className="muted">
+                Providers:{' '}
+                {runnerHealth.providers
+                  .map((p) => `${p.name}${p.keyless ? ' (keyless)' : ''}`)
+                  .join(', ')}
+              </p>
+            )}
+            {runnerHealth.anonymousTierNote && (
+              <p className="muted">{runnerHealth.anonymousTierNote}</p>
+            )}
           </div>
         )}
         {runnerState && (

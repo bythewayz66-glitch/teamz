@@ -10,9 +10,11 @@
  *
  * Flags:
  *   --state <path>     state file (default: ./runner-state.json)
- *   --log <path>       log file, in addition to stdout (default: ./runner.log)
+ *   --log <path>       log file (in addition to stdout, default: ./runner.log)
  *   --interval <sec>   seconds between ticks (default: 30)
  *   --once             run a single tick and exit (smoke tests, cron use)
+ *   --emit-gone        probe mode: record `runner_gone` if the runner is down
+ *   --service-state    systemd ActiveState for --emit-gone
  *
  * The loop reloads the state file before every tick and saves it after,
  * so approvals and jobs added to the file (by a future status page) take
@@ -24,7 +26,7 @@
  * never runs a command that is not on a job's explicit allowlist.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   dispatchPromptToAgent,
@@ -37,6 +39,15 @@ import {
 import { postJobUpdate } from './slack-poster';
 import { processDueWithRhythm, reapOrphansOnDisk } from './runner-tick';
 import { assertNotCreditRefusal } from './runner-rhythm';
+import { evaluateImplementGate, verifyStagedPatch } from '../src/lib/patchStaging';
+import { evaluateStageGate, isStageGateStage } from '../src/lib/stageGate';
+import { setDefaultImplementGate, setDefaultStageGate } from '../src/lib/jobs';
+import {
+  appendRunnerGone,
+  detectRunnerGone,
+  findRunnerGone,
+  runnerBackEvent,
+} from './runner-gone';
 import {
   findLostTick,
   makeTelemetry,
@@ -50,6 +61,14 @@ interface CliOptions {
   logPath: string;
   intervalMs: number;
   once: boolean;
+  /**
+   * Out-of-band probe mode: read the runner's liveness, and if it is gone
+   * append a `runner_gone` line to the event log and exit 0. Exit 1 when the
+   * runner is up. Nothing is dispatched and no state is written.
+   */
+  emitGone: boolean;
+  /** systemd ActiveState for --emit-gone, when the caller already read it. */
+  serviceState: string | null;
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -58,6 +77,8 @@ function parseArgs(argv: string[]): CliOptions {
     logPath: './runner.log',
     intervalMs: 30_000,
     once: false,
+    emitGone: false,
+    serviceState: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -77,9 +98,15 @@ function parseArgs(argv: string[]): CliOptions {
       i++;
     } else if (arg === '--once') {
       opts.once = true;
+    } else if (arg === '--emit-gone') {
+      opts.emitGone = true;
+    } else if (arg === '--service-state' && next) {
+      opts.serviceState = next;
+      i++;
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/runner.ts [--state <path>] [--log <path>] [--interval <sec>] [--once]',
+        'Usage: node scripts/runner.ts [--state <path>] [--log <path>] [--interval <sec>] [--once]\n' +
+          '       node scripts/runner.ts --emit-gone [--service-state <ActiveState>] [--log <path>]',
       );
       process.exit(0);
     } else {
@@ -280,6 +307,81 @@ async function runOneTick(
 }
 
 /* ---------------------------------------------------------------------------
+ * The implement gate — bind the pure verifier to the real filesystem.
+ *
+ * `src/lib/patchStaging.ts` decides whether a staged patch is real; it takes
+ * injected readers so it stays DOM-free and testable. Here we give it the
+ * two real readers: the patch dir `stage_patch` writes to, and the repo
+ * workdir the push script will apply the patch to. Both default to the same
+ * paths the push script uses, so the gate and the push stage agree on what
+ * "a deliverable" is.
+ * ------------------------------------------------------------------------- */
+
+const PATCH_DIR = process.env.PATCH_DIR ?? '/var/lib/teamz-runner/patches';
+const MEM20_ROOT = process.env.MEM20_ROOT ?? '/opt/mem20';
+
+/** Read a file, returning null when it does not exist (the gate's contract). */
+function readOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The implement gate for one job. A job's own `workdir` wins over the
+ * default repo root, so a job that targets a different checkout is
+ * verified against the files it will actually be pushed to.
+ */
+function verifyImplementPatch(
+  job: { id: string; workdir?: string },
+  reply: string,
+): { advance: boolean; reason: string } {
+  const repoRoot = job.workdir ?? MEM20_ROOT;
+  const result = evaluateImplementGate({
+    jobId: job.id,
+    reply,
+    verify: () =>
+      verifyStagedPatch({
+        jobId: job.id,
+        patchDir: PATCH_DIR,
+        readPatch: readOrNull,
+        readRepoFile: (rel) => readOrNull(join(repoRoot, rel)),
+      }),
+  });
+  return { advance: result.advance, reason: result.reason };
+}
+
+/**
+ * Install the implement gate process-wide, so every `completeStageRun` in
+ * this runner enforces it. The gate receives the job, so it can find that
+ * job's staged patch and verify it against the job's own workdir.
+ */
+function installImplementGate(): void {
+  setDefaultImplementGate((job, output) => verifyImplementPatch(job, output));
+}
+
+/**
+ * Install the stage gate for design / build / upgrade / document.
+ *
+ * The implement gate above needs the filesystem (it reads the staged patch
+ * and the file it edits). This one does not: it judges the run's own output,
+ * so it is the same rule in the live runner and in the in-tab runner. It is
+ * installed here anyway, next to the implement gate, so both gates are
+ * visible in one place and neither can be forgotten at boot.
+ */
+function installStageGate(): void {
+  setDefaultStageGate((_job, stage, output, kind) => {
+    if (!isStageGateStage(stage)) return { advance: true, reason: 'not a gated stage' };
+    const verdict = evaluateStageGate(stage, output, {
+      command: kind === 'command' ? { ok: true, exitCode: 0, output, blocked: false, blockedReason: null } : null,
+    });
+    return { advance: verdict.advance, reason: verdict.reason };
+  });
+}
+
+/* ---------------------------------------------------------------------------
  * Provider registry — the agent endpoint's providers.json, read for the
  * stranded-agent sweep. The file is `{ providers: [{ id, ... }] }`.
  * ------------------------------------------------------------------------- */
@@ -437,7 +539,34 @@ async function main(): Promise<number> {
     return 2;
   }
   const log = makeLogger(opts.logPath);
+  // Enforce the implement gate for every stage completion in this process:
+  // a stage that claims to have implemented something must have a real
+  // staged patch that applies, not just a chat reply.
+  installImplementGate();
+  installStageGate();
   const eventsPath = process.env.RUNNER_EVENTS_PATH ?? join(dirname(opts.logPath), 'runner-events.jsonl');
+
+  // Out-of-band probe: a watchdog (mem20ops `runner-sweep`, a systemd
+  // ExecStopPost, an operator) asks whether the runner is up. If it is not,
+  // record `runner_gone` so the next boot can report the downtime. This mode
+  // never dispatches and never writes state.
+  if (opts.emitGone) {
+    let stateMtimeMs: number | null = null;
+    try {
+      stateMtimeMs = statSync(opts.statePath).mtimeMs;
+    } catch {
+      stateMtimeMs = null;
+    }
+    const signal = detectRunnerGone({ serviceState: opts.serviceState, stateMtimeMs }, Date.now());
+    if (!signal) {
+      log('runner probe: runner is up — no runner_gone written');
+      return 1;
+    }
+    const event = appendRunnerGone(eventsPath, signal);
+    log(`runner probe: ${event.line}`);
+    return 0;
+  }
+
   const lost = findLostTick(readEventLines(eventsPath));
   const telemetry = makeTelemetry(eventsPath, (m) => console.error(`[teamz-runner] ${m}`));
   const bootMs = Date.now();
@@ -469,6 +598,15 @@ async function main(): Promise<number> {
   } catch (err) {
     log(`WARN boot orphan sweep skipped: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // Answer an unanswered `runner_gone` before writing this boot, so the log
+  // says how long the fleet was down. A boot with no gone record is a plain
+  // start (first run, or a restart that was never observed from outside).
+  const gone = findRunnerGone(readEventLines(eventsPath));
+  if (gone) {
+    const back = runnerBackEvent(gone, bootMs);
+    log(`  ${back.line}`);
+    telemetry.emit(back.type, back.fields);
+  }
   telemetry.emit('boot', { statePath: opts.statePath, intervalSec: opts.intervalMs / 1000, once: opts.once });
   log(
     `teamz-runner starting (state=${opts.statePath}, interval=${opts.intervalMs / 1000}s, once=${opts.once})`,
@@ -491,6 +629,15 @@ async function main(): Promise<number> {
     stopping = true;
     log('teamz-runner stopping (signal received)');
     telemetry.emit('shutdown', { inFlightDispatches: ctx.inFlight.size, tickOpen: ctx.tickOpened });
+    // A graceful stop is still a stop: record it so the next boot reports the
+    // downtime instead of the fleet looking merely quiet. Best-effort — a
+    // failed write must not keep the process from exiting.
+    try {
+      const event = appendRunnerGone(eventsPath, { reason: 'service_stopped', since: Date.now() });
+      log(`  ${event.line}`);
+    } catch (err) {
+      log(`WARN could not record runner_gone on stop: ${err instanceof Error ? err.message : String(err)}`);
+    }
     process.exit(0);
   };
   process.on('SIGINT', stop);

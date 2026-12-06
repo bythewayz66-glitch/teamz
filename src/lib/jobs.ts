@@ -129,7 +129,17 @@ export interface StageRun {
   approvalId: string | null;
   /** How this run did its work: an agent reply, or an allowlisted command. */
   kind: 'prompt' | 'command';
+  /**
+   * Why a failed run failed, in a stable machine-readable form, when the
+   * failure came from a lifecycle rule rather than the agent. Set by the
+   * dispatch-timeout rule (`dispatch-timeout`). Absent on ordinary agent
+   * failures and on successful runs.
+   */
+  failureReason?: StageRunFailureReason;
 }
+
+/** Stable codes for a run failed by a lifecycle rule, not by the agent. */
+export type StageRunFailureReason = 'dispatch-timeout' | 'orphaned';
 
 export interface ProductJob {
   id: string;
@@ -171,6 +181,13 @@ export interface ProductJob {
    * The in-tab runner never executes commands at all.
    */
   allowedCommands?: string[][];
+  /**
+   * Per-job override for how long a dispatched run may stay in flight before
+   * the dispatch-timeout rule fails it (Teamily.md: "default 30 min;
+   * per-run/job override via `dispatch_timeout_seconds`"). Milliseconds.
+   * Absent means the 30-minute default.
+   */
+  dispatchTimeoutMs?: number;
 }
 
 /** Exact-match allowlist check: the argv must equal one entry, element for element. */
@@ -203,6 +220,8 @@ export interface CreateJobInput {
   enabled?: boolean;
   workdir?: string;
   allowedCommands?: string[][];
+  /** Per-job dispatch timeout in ms (see `ProductJob.dispatchTimeoutMs`). */
+  dispatchTimeoutMs?: number;
 }
 
 /**
@@ -298,6 +317,7 @@ export function createJob(input: CreateJobInput, nowMs: number = Date.now()): Pr
     lastResetAt: null,
     workdir: input.workdir,
     allowedCommands: allowlist.length > 0 ? allowlist.map((a) => [...a]) : undefined,
+    dispatchTimeoutMs: input.dispatchTimeoutMs,
   };
 }
 
@@ -464,6 +484,82 @@ export function resetJobCycle(job: ProductJob, nowMs: number = Date.now()): Prod
  * stage completes — it auto-resets to a fresh cycle (`reset: true`) so it
  * runs again on its next scheduled fire with no manual intervention.
  */
+/**
+ * The implement boundary (Dreamz's 142nd dream, `lib/patchStaging.ts`).
+ *
+ * A stage that claims to have implemented something must have a real
+ * deliverable, not just a chat reply. When a gate is supplied (explicitly,
+ * or process-wide by the live runner), an `implement` run the gate refuses
+ * is recorded as FAILED with the gate's reason — so the job never advances
+ * past implement having built nothing, and the existing retry /
+ * send-back-to-Dreamz path handles it.
+ *
+ * The gate is a domain rule about what "implemented" means, so it lives
+ * here at the single stage-completion choke point rather than in either
+ * transport. It is optional: the in-tab runner and existing tests pass
+ * nothing and behave exactly as before.
+ */
+export type ImplementGate = (output: string) => { advance: boolean; reason: string };
+
+/**
+ * A process-wide implement gate that also receives the job, so it can find
+ * that job's staged patch. The live runner installs one of these at boot.
+ */
+export type JobImplementGate = (
+  job: ProductJob,
+  output: string,
+) => { advance: boolean; reason: string };
+
+/**
+ * The process-wide default implement gate.
+ *
+ * The live runner has a filesystem and installs a real gate at boot
+ * (`setDefaultImplementGate`, called from `scripts/runner.ts` with
+ * `verifyStagedPatch` bound to the patch dir and repo workdir). Every
+ * `completeStageRun` in that process then enforces it without the runner
+ * having to thread a gate through each call site.
+ *
+ * It is `undefined` by default, so the in-tab runner (no filesystem) and
+ * every existing test behave exactly as before. An explicit `gate`
+ * argument to `completeStageRun` still wins over this default.
+ */
+let defaultImplementGate: JobImplementGate | undefined;
+
+/** Install (or clear) the process-wide implement gate. Live runner only. */
+export function setDefaultImplementGate(gate: JobImplementGate | undefined): void {
+  defaultImplementGate = gate;
+}
+
+/**
+ * The stage gate for design / build / upgrade / document
+ * (`lib/stageGate.ts`).
+ *
+ * Same shape and same reasoning as the implement gate above: a stage that
+ * claims to have produced a plan, a build, a push or a report must have the
+ * shape of one, not just a chat reply. It runs at this single choke point —
+ * inside the tick, before the run is recorded — so there is no window in
+ * which a killed tick could leave a gated stage recorded as `ok` with
+ * nothing behind it. (A post-tick reconciliation pass would have exactly
+ * that window: a tick killed between `processDue` and the reconcile call
+ * would skip the gate entirely.)
+ *
+ * It receives the run's kind so a command stage is judged on its output
+ * (the push record) rather than on prose.
+ */
+export type JobStageGate = (
+  job: ProductJob,
+  stage: JobStage,
+  output: string,
+  kind: 'prompt' | 'command',
+) => { advance: boolean; reason: string };
+
+let defaultStageGate: JobStageGate | undefined;
+
+/** Install (or clear) the process-wide stage gate. Live runner only. */
+export function setDefaultStageGate(gate: JobStageGate | undefined): void {
+  defaultStageGate = gate;
+}
+
 export function completeStageRun(
   job: ProductJob,
   runId: string,
@@ -471,16 +567,53 @@ export function completeStageRun(
   ok: boolean,
   approvals: ApprovalRequest[],
   nowMs: number = Date.now(),
+  gate?: ImplementGate,
 ): { job: ProductJob; approvals: ApprovalRequest[]; reset: boolean } {
   const run = job.runs.find((r) => r.id === runId);
   if (!run) throw new Error(`no run ${runId} on job "${job.name}"`);
   if (run.status !== 'dispatched') {
     throw new Error(`run ${runId} is already ${run.status}`);
   }
+  // The implement gate: a successful implement run is only successful if
+  // the gate agrees there is a real deliverable. A refusal turns the run
+  // into a failure carrying the reason, so nothing advances on a promise.
+  // An explicit gate wins; otherwise the process-wide default (installed
+  // by the live runner) applies.
+  let effectiveOk = ok;
+  let effectiveOutput = output;
+  if (ok && run.stage === 'implement') {
+    const verdict = gate
+      ? gate(output)
+      : defaultImplementGate
+        ? defaultImplementGate(job, output)
+        : undefined;
+    if (verdict && !verdict.advance) {
+      effectiveOk = false;
+      effectiveOutput = `implement gate refused: ${verdict.reason}`;
+    } else if (verdict) {
+      // Record what the gate actually verified, not just that it passed.
+      // The run history is the only place an operator can see that a stage
+      // advanced on a real staged patch (and which file) rather than on a
+      // chat reply — without it, a passing gate and an absent gate look
+      // identical in the log.
+      effectiveOutput = `${output}\n\n[implement gate] ${verdict.reason}`;
+    }
+  }
+  // The stage gate for design / build / upgrade / document. Same rule, same
+  // place: a successful run of a gated stage is only successful if the gate
+  // agrees the deliverable has the shape it claims. Consulted here, inside
+  // the tick, so a killed tick cannot leave a gated stage recorded as `ok`.
+  if (effectiveOk && defaultStageGate && run.stage !== 'implement') {
+    const verdict = defaultStageGate(job, run.stage, effectiveOutput, run.kind);
+    if (!verdict.advance) {
+      effectiveOk = false;
+      effectiveOutput = `stage gate refused: ${verdict.reason}`;
+    }
+  }
   const finished: StageRun = {
     ...run,
-    status: ok ? 'ok' : 'failed',
-    output: output.slice(0, 8000),
+    status: effectiveOk ? 'ok' : 'failed',
+    output: effectiveOutput.slice(0, 8000),
     finishedAt: nowMs,
   };
   let nextApprovals = approvals;
@@ -489,7 +622,7 @@ export function completeStageRun(
     runs: job.runs.map((r) => (r.id === runId ? finished : r)),
     updatedAt: nowMs,
   };
-  if (ok) {
+  if (effectiveOk) {
     if (run.approvalId) {
       const approval = approvals.find((a) => a.id === run.approvalId);
       if (approval) {
@@ -615,6 +748,10 @@ export function deserializeJob(raw: unknown): ProductJob {
       allowedCommands: Array.isArray(d.allowedCommands)
         ? (d.allowedCommands as unknown[]).map((a) => (Array.isArray(a) ? a.map(String) : []))
         : undefined,
+      dispatchTimeoutMs:
+        typeof d.dispatchTimeoutMs === 'number' && Number.isFinite(d.dispatchTimeoutMs)
+          ? d.dispatchTimeoutMs
+          : undefined,
     },
     typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
   );
@@ -720,7 +857,7 @@ export function shipReleaseTemplate(input: TemplateInput, nowMs: number = Date.n
           prompt:
             'Implement the built changes into the live mem20 runtime: wire them up, run the real checks (tests, preflight, live tool calls where they exist), and report what is actually live versus what is only written. Nothing counts as implemented until it has been called and returned a real result.',
           expectedOutput:
-            'An implementation report: what is live and verified, with the evidence (test results, tool-call results) for each item.',
+            'An implementation report: what is live and verified, with the evidence (test tool-call results) for each item.',
           contextStages: ['design', 'build'],
         },
         {

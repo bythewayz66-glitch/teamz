@@ -162,6 +162,12 @@ export interface HomeTrigger {
   source: 'cron' | 'interval' | 'job' | 'dream';
   /** Set when it will not fire on its own, e.g. "waiting for approval". */
   note?: string;
+  /**
+   * The schedule says it should have run but the runner has no run (or no
+   * recent one) on record. `nextAt` is null: the next run is not knowable,
+   * so none is invented.
+   */
+  late?: boolean;
 }
 
 export interface HomeSkill {
@@ -260,6 +266,13 @@ export function deriveSkills(agent: Agent): HomeSkill[] {
   return [];
 }
 
+/** "45 minutes", "3 hours", "2 days" for a span. */
+export function durationWords(ms: number): string {
+  if (ms < HOUR) return plural(Math.max(1, Math.round(ms / MIN)), 'minute');
+  if (ms < DAY) return plural(Math.round(ms / HOUR), 'hour');
+  return plural(Math.round(ms / DAY), 'day');
+}
+
 function jobSummaryAsTrigger(j: RunnerJobSummary, now: number): HomeTrigger | null {
   const s = j.schedule;
   let when = 'when started by hand';
@@ -271,21 +284,41 @@ function jobSummaryAsTrigger(j: RunnerJobSummary, now: number): HomeTrigger | nu
     } catch {
       nextAt = null;
     }
-  } else if (s.kind === 'interval' && s.everyMs) {
-    when = describeInterval(s.everyMs);
-    nextAt = (j.lastRunAt ?? now) + s.everyMs;
   }
   const waiting = j.status === 'awaiting_approval';
   const paused = j.status === 'paused' || !j.enabled;
+  const finished = j.status === 'done';
+  let late: string | undefined;
+  if (s.kind === 'interval' && s.everyMs) {
+    when = describeInterval(s.everyMs);
+    // `lastRunAt` is the tick the schedule last fired on, not proof a run
+    // happened (live: 91 jobs have it set and no run on record), so "never
+    // run" is judged from the run record, and an overdue job gets no
+    // invented next-run time.
+    if (j.runs.length === 0) late = 'waiting to run (never run)';
+    else {
+      const due = (j.lastRunAt ?? j.runs[j.runs.length - 1].startedAt ?? now) + s.everyMs;
+      if (due < now) late = `overdue by ${durationWords(now - due)}`;
+      else nextAt = due;
+    }
+  }
+  const blocked = waiting || paused || finished || s.kind === 'manual';
   return {
     id: `job:${j.id}`,
     name: j.name,
     when,
-    nextAt: waiting || paused || s.kind === 'manual' ? null : nextAt,
+    nextAt: blocked ? null : nextAt,
     lastAt: j.lastRunAt,
     enabled: j.enabled && j.status !== 'paused',
     source: 'job',
-    note: waiting ? 'waiting for the Reviewer’s approval' : paused ? 'paused' : undefined,
+    late: !blocked && late !== undefined,
+    note: waiting
+      ? 'waiting for the Reviewer’s approval'
+      : paused
+        ? 'paused'
+        : finished
+          ? 'finished'
+          : late,
   };
 }
 
@@ -422,6 +455,8 @@ export interface RunRecord {
   sentence: string;
   /** Schedules with nothing on record in the window; their misses cannot be counted honestly. */
   noRecord: string[];
+  /** Interval jobs that have no run on record at all. */
+  neverRun: string[];
 }
 
 function countSlots(expr: string, fromMs: number, toMs: number, cap = 1000): number {
@@ -461,7 +496,10 @@ export function buildRunRecord(
   for (const j of [...(runner?.cronJobs ?? []), ...(local?.cronJobs ?? [])]) {
     if (j.agentId === agentId) byId.set(j.id, j);
   }
-  if (byId.size === 0) return null;
+  const intervalJobs = (runner?.jobs ?? []).filter(
+    (j) => j.schedule.kind === 'interval' && j.stages.some((s) => s.agentId === agentId),
+  );
+  if (byId.size === 0 && intervalJobs.length === 0) return null;
   let planned = 0;
   let ran = 0;
   let failed = 0;
@@ -482,8 +520,32 @@ export function buildRunRecord(
     failed += failRuns;
     skipped += Math.max(0, slots - inWindow.length);
   }
+  // Interval jobs: count this agent's stage dispatches (the runner keeps each
+  // job's newest 10). Their timing is gated by the runner's dispatch spacing,
+  // so no "skipped" is estimated for them: planned = what is on record.
+  const neverRun: string[] = [];
+  for (const j of intervalJobs) {
+    if (j.runs.length === 0) {
+      neverRun.push(j.name);
+      continue;
+    }
+    const mine = j.runs.filter((r) => {
+      const stage = j.stages.find((s) => s.stage === r.stage);
+      return stage?.agentId === agentId && typeof r.startedAt === 'number' && r.startedAt >= now - RECORD_WINDOW_MS;
+    });
+    if (mine.length === 0) {
+      noRecord.push(j.name);
+      continue;
+    }
+    for (const r of mine) {
+      if (r.status === 'ok') ran += 1;
+      else if (r.status === 'failed' || r.status === 'blocked') failed += 1;
+      else continue; // still in flight
+      planned += 1;
+    }
+  }
   const sentence = `Last 7 days: ${plural(planned, 'planned run')}, ${ran} ran, ${skipped} skipped, and ${failed} failed.`;
-  return { planned, ran, skipped, failed, sentence, noRecord };
+  return { planned, ran, skipped, failed, sentence, noRecord, neverRun };
 }
 
 function isReviewer(agent: Pick<Agent, 'id'>): boolean {
@@ -572,7 +634,9 @@ export function buildWarmth(
       ? `Next, ${who} will run “${next.name}” ${timeUntil(next.nextAt, now)} (${clock}), ${next.when}.`
       : `Next, I’ll run “${next.name}” ${timeUntil(next.nextAt, now)} (${clock}), ${next.when}.`;
   } else if (next) {
-    nextText = `“${next.name}” is set up for ${t ? who : 'me'} but ${next.note ?? 'is not scheduled'}, so nothing is queued.`;
+    nextText = next.late
+      ? `“${next.name}” (${next.when}) is ${next.note}; no next run time is known.`
+      : `“${next.name}” is set up for ${t ? who : 'me'} but ${next.note ?? 'is not scheduled'}, so nothing is queued.`;
   } else {
     nextText = t
       ? `Nothing is scheduled for ${who}. It acts when someone asks, or when the Orchestrator assigns it work.`
@@ -620,7 +684,11 @@ export function buildAgentHome(input: {
     ...dreamTrigger(agent, dreamModel, input.dream),
     ...agentTriggers(agent.id, runner, local, now).filter((t) => t.id !== dreamCronId),
   ];
-  const nextTrigger = triggers.find((t) => t.enabled && t.nextAt !== null) ?? triggers[0] ?? null;
+  const nextTrigger =
+    triggers.find((t) => t.enabled && t.nextAt !== null) ??
+    triggers.find((t) => t.enabled && t.late) ??
+    triggers[0] ??
+    null;
 
   const runs = agentRuns(agent.id, runner, local);
   const recentRuns = runs.slice(0, 8);

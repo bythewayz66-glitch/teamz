@@ -9,6 +9,7 @@ import {
   searchSkills,
   toggleBundle,
 } from '../data/templates';
+import { resolveSkillKey } from '../data/templates/fleetSkills';
 import { CheckIcon, SearchIcon } from './Icons';
 
 interface SkillPickerProps {
@@ -42,6 +43,18 @@ export function SkillPicker({ selectedKeys, onChange, focusCategory }: SkillPick
   const [expandedBundleId, setExpandedBundleId] = useState<string | null>(null);
 
   const selected = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+
+  /**
+   * Selected keys that are NOT in the 135-skill registry — i.e. bare
+   * fleet-catalog keys (`code-review`, `orchestration`) written onto roster
+   * agents by `scripts/assign-skills-permissions.mjs`. They are shown in
+   * their own list below so an agent's real skills are never invisible just
+   * because the picker's registry does not speak that vocabulary.
+   */
+  const fleetSelected = useMemo(
+    () => selectedKeys.filter((k) => resolveSkillKey(k).source === 'fleet'),
+    [selectedKeys],
+  );
 
   const bundles = useMemo(() => {
     const all = getBundles();
@@ -216,6 +229,42 @@ export function SkillPicker({ selectedKeys, onChange, focusCategory }: SkillPick
           })}
         </div>
       </div>
+
+      {fleetSelected.length > 0 && (
+        <div className="field">
+          <span className="field-label">
+            Fleet skills
+            <em>from the runner catalog — kept as-is, removable individually</em>
+          </span>
+          <div className="tpl-list" role="list">
+            {fleetSelected.map((key) => {
+              const resolved = resolveSkillKey(key);
+              return (
+                <div key={key} className="tpl-card is-selected" role="listitem">
+                  <button
+                    className="tpl-card-main"
+                    onClick={() => onChange(selectedKeys.filter((k) => k !== key))}
+                    aria-label={`Remove ${resolved.name}`}
+                  >
+                    <span className="checkbox is-on">
+                      <CheckIcon size={12} />
+                    </span>
+                    <span className="tpl-card-body">
+                      <span className="tpl-card-title">
+                        {resolved.name}
+                        <span className="tpl-chip">fleet</span>
+                      </span>
+                      {resolved.description && (
+                        <span className="tpl-card-desc">{resolved.description}</span>
+                      )}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

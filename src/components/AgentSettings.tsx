@@ -14,7 +14,7 @@ import {
   skillsMissingFromPrompt,
   type SkillGuidance,
 } from '../lib/agentPrompt';
-import { getSkillByKey, CATEGORY_ORDER } from '../data/templates';
+import { CATEGORY_ORDER, resolveSkillKey } from '../data/templates';
 
 function parseBudget(raw: string): number | undefined {
   const trimmed = raw.trim();
@@ -24,33 +24,29 @@ function parseBudget(raw: string): number | undefined {
 }
 
 /**
- * Convert registry keys to the agent's skill list. Registry skills resolve
- * to their real name; legacy keys that predate the registry (the seed agents
- * carry bare keys like `research`) are kept as name-only skills rather than
- * dropped, so editing an old agent never silently loses its skills.
+ * Convert registry keys to the agent's skill list.
+ *
+ * A key may come from either vocabulary: a `category.id` registry key, or a
+ * bare fleet-catalog key (`code-review`, `orchestration`) as written by
+ * `scripts/assign-skills-permissions.mjs`. `resolveSkillKey` knows both, so a
+ * roster agent's skills keep their real label AND their real description
+ * instead of degrading to a name-only fallback. Only a key neither vocabulary
+ * knows falls back to a title-cased name.
  */
 function agentSkillsFromKeys(keys: string[]): AgentSkill[] {
   return keys.map((key, index) => {
-    try {
-      const skill = getSkillByKey(key);
-      return { key, label: skill.name, level: Math.max(2, 5 - Math.floor(index * 0.7)) };
-    } catch {
-      const raw = key.split('.').pop() ?? key;
-      const label = raw.replace(/-/g, ' ');
-      return { key, label: label.charAt(0).toUpperCase() + label.slice(1), level: 4 };
-    }
+    const resolved = resolveSkillKey(key);
+    return { key, label: resolved.name, level: Math.max(2, 5 - Math.floor(index * 0.7)) };
   });
 }
 
-/** What an agent's skills contribute to a prompt — name plus real guidance. */
+/** What an agent's skills contribute to a prompt - name plus real guidance. */
 function skillGuidanceFromAgentSkills(skills: AgentSkill[]): SkillGuidance[] {
   return skills.map((skill) => {
-    try {
-      const resolved = getSkillByKey(skill.key);
-      return { name: resolved.name, description: resolved.description };
-    } catch {
-      return { name: skill.label };
-    }
+    const resolved = resolveSkillKey(skill.key);
+    return resolved.description
+      ? { name: resolved.name, description: resolved.description }
+      : { name: resolved.name };
   });
 }
 
@@ -153,7 +149,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
   const endpointError = validateEndpoint(draft.endpointUrl);
   const canSave = !nameError && !modelError && !endpointError;
 
-  // Skills whose guidance is not already in the prompt — what the
+  // Skills whose guidance is not already in the prompt - what the
   // "add guidance" button below would append. Nothing is rewritten
   // automatically: the user decides when the prompt changes.
   const missingGuidance = skillsMissingFromPrompt(
@@ -180,7 +176,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
           <div className="foot-left">
             {confirmDelete ? (
               <div className="confirm-inline">
-                <span>Delete this agent? Their direct chat and any channel they’re the last member of will be removed.</span>
+                <span>Delete this agent? Their direct chat and any channel they're the last member of will be removed.</span>
                 <button className="btn danger sm" onClick={() => onDelete(draft.id)}>
                   Yes, delete
                 </button>
@@ -210,8 +206,8 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         <div>
           <strong>{draft.name || 'Untitled Agent'}</strong>
           <span>
-            {draft.origin ? `${draft.origin.role} · ` : ''}
-            Created {formatRelative(draft.createdAt)} ago · {draft.model || 'no model set'}
+            {draft.origin ? `${draft.origin.role} - ` : ''}
+            Created {formatRelative(draft.createdAt)} ago - {draft.model || 'no model set'}
           </span>
         </div>
       </div>
@@ -221,11 +217,11 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         <div className="field">
           <span className="field-label">
             Identity
-            <em>role, goal and backstory from creation — the prompt is edited below</em>
+            <em>role, goal and backstory from creation - the prompt is edited below</em>
           </span>
           <span className="tpl-card-desc">
             {draft.role ? `${draft.role}` : 'No role recorded'}
-            {draft.goal ? ` — ${draft.goal}` : ''}
+            {draft.goal ? ` - ${draft.goal}` : ''}
           </span>
         </div>
       )}
@@ -251,7 +247,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
                 }
               />
               <span>
-                <strong>{tool.label}</strong> — {tool.description}
+                <strong>{tool.label}</strong> - {tool.description}
               </span>
             </label>
           );
@@ -357,12 +353,12 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
 
       <div className="test-row">
         <button className="btn ghost sm" onClick={runTest} disabled={testing}>
-          <RefreshIcon size={14} /> {testing ? 'Testing…' : 'Test connection'}
+          <RefreshIcon size={14} /> {testing ? 'Testing...' : 'Test connection'}
         </button>
         {testResult && (
           <span className={`test-out${testResult.ok ? ' ok' : ' bad'}`}>
-            {testResult.ok ? '✓' : '✕'} {testResult.message}
-            {testResult.latencyMs > 0 ? ` · ${testResult.latencyMs}ms` : ''}
+            {testResult.ok ? 'OK' : 'x'} {testResult.message}
+            {testResult.latencyMs > 0 ? ` - ${testResult.latencyMs}ms` : ''}
           </span>
         )}
       </div>
@@ -371,36 +367,55 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         label="Model"
         hint={
           getSettings().provider === 'pollinations'
-            ? 'own-endpoint mode only · Pollinations uses the model in Workspace & API'
+            ? 'own-endpoint mode only - Pollinations uses the model in Workspace & API'
             : 'whatever your server expects'
         }
       >
         <input
           value={draft.model}
           onChange={(e) => patch({ model: e.target.value })}
-          placeholder="gpt-4o-mini · qwen2.5-coder:32b · llama3.1:70b"
+          placeholder="gpt-4o-mini - qwen2.5-coder:32b - llama3.1:70b"
           spellCheck={false}
         />
         {modelError && <span className="field-error">{modelError}</span>}
       </Field>
 
-      <Field label="System prompt" hint={`${draft.systemPrompt.length} chars`}>
+      <Field
+        label="System prompt"
+        hint={
+          draft.systemPrompt.length > 0
+            ? `${draft.systemPrompt.length} chars - from the live runner`
+            : draft.provider
+              ? 'the runner reports no prompt for this agent'
+              : '0 chars'
+        }
+      >
         <textarea
           value={draft.systemPrompt}
           onChange={(e) => patch({ systemPrompt: e.target.value })}
           rows={5}
-          placeholder="You are a helpful agent that…"
+          placeholder={
+            draft.provider
+              ? 'The live runner has no system prompt recorded for this agent.'
+              : 'You are a helpful agent that...'
+          }
         />
+        {draft.provider && draft.systemPrompt.length === 0 && (
+          <span className="muted">
+            This agent is dispatched by the live runner, whose state carries no prompt for it.
+            Editing here changes this browser only - the runner keeps its own copy.
+          </span>
+        )}
       </Field>
 
       {/* --- advanced budgets (create-skills workstream): mem20crewz max_iter / max_execution_time. --- */}
       <div className="field">
         <span className="field-label">
           Advanced
-          <em>optional — blank means the workspace default</em>
+          <em>optional - blank means the workspace default</em>
         </span>
         <div className="field-grid">
-          <Field label="Max iterations" hint="per task · default 10">
+          <Field label="Max iterations" hint="per task - default 10">
             <input
               value={maxIterText}
               onChange={(e) => {

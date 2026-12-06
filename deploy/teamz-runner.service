@@ -16,6 +16,11 @@ WorkingDirectory=/opt/teamz-runner
 ExecStart=/usr/bin/node /opt/teamz-runner/runner.mjs --state /var/lib/teamz-runner/state.json --log /var/log/teamz-runner/runner.log --interval 30
 Restart=always
 RestartSec=10
+# Record the outage even when the process dies without a signal (OOM, crash,
+# a deploy that kills it). The runner's own SIGTERM handler writes
+# `runner_gone` on a graceful stop; this covers the rest. Best-effort: a
+# failed write must never block the restart.
+ExecStopPost=/bin/sh -c '/usr/bin/node /opt/teamz-runner/runner.mjs --emit-gone --service-state inactive --state /var/lib/teamz-runner/state.json --log /var/log/teamz-runner/runner.log || true'
 # Keep the service from hammering a broken state file forever.
 StartLimitIntervalSec=300
 StartLimitBurst=5
