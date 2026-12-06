@@ -42,7 +42,7 @@ function agentSkillsFromKeys(keys: string[]): AgentSkill[] {
   });
 }
 
-/** What an agent's skills contribute to a prompt \u2014 name plus real guidance. */
+/** What an agent's skills contribute to a prompt - name plus real guidance. */
 function skillGuidanceFromAgentSkills(skills: AgentSkill[]): SkillGuidance[] {
   return skills.map((skill) => {
     try {
@@ -153,7 +153,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
   const endpointError = validateEndpoint(draft.endpointUrl);
   const canSave = !nameError && !modelError && !endpointError;
 
-  // Skills whose guidance is not already in the prompt \u2014 what the
+  // Skills whose guidance is not already in the prompt - what the
   // "add guidance" button below would append. Nothing is rewritten
   // automatically: the user decides when the prompt changes.
   const missingGuidance = skillsMissingFromPrompt(
@@ -180,7 +180,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
           <div className="foot-left">
             {confirmDelete ? (
               <div className="confirm-inline">
-                <span>Delete this agent? Their direct chat and any channel they\u2019re the last member of will be removed.</span>
+                <span>Delete this agent? Their direct chat and any channel they're the last member of will be removed.</span>
                 <button className="btn danger sm" onClick={() => onDelete(draft.id)}>
                   Yes, delete
                 </button>
@@ -210,8 +210,8 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         <div>
           <strong>{draft.name || 'Untitled Agent'}</strong>
           <span>
-            {draft.origin ? `${draft.origin.role} \u00b7 ` : ''}
-            Created {formatRelative(draft.createdAt)} ago \u00b7 {draft.model || 'no model set'}
+            {draft.origin ? `${draft.origin.role} - ` : ''}
+            Created {formatRelative(draft.createdAt)} ago - {draft.model || 'no model set'}
           </span>
         </div>
       </div>
@@ -221,11 +221,11 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         <div className="field">
           <span className="field-label">
             Identity
-            <em>role, goal and backstory from creation \u2014 the prompt is edited below</em>
+            <em>role, goal and backstory from creation - the prompt is edited below</em>
           </span>
           <span className="tpl-card-desc">
             {draft.role ? `${draft.role}` : 'No role recorded'}
-            {draft.goal ? ` \u2014 ${draft.goal}` : ''}
+            {draft.goal ? ` - ${draft.goal}` : ''}
           </span>
         </div>
       )}
@@ -251,7 +251,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
                 }
               />
               <span>
-                <strong>{tool.label}</strong> \u2014 {tool.description}
+                <strong>{tool.label}</strong> - {tool.description}
               </span>
             </label>
           );
@@ -357,12 +357,12 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
 
       <div className="test-row">
         <button className="btn ghost sm" onClick={runTest} disabled={testing}>
-          <RefreshIcon size={14} /> {testing ? 'Testing\u2026' : 'Test connection'}
+          <RefreshIcon size={14} /> {testing ? 'Testing...' : 'Test connection'}
         </button>
         {testResult && (
           <span className={`test-out${testResult.ok ? ' ok' : ' bad'}`}>
-            {testResult.ok ? '\u2713' : '\u2715'} {testResult.message}
-            {testResult.latencyMs > 0 ? ` \u00b7 ${testResult.latencyMs}ms` : ''}
+            {testResult.ok ? 'OK' : 'x'} {testResult.message}
+            {testResult.latencyMs > 0 ? ` - ${testResult.latencyMs}ms` : ''}
           </span>
         )}
       </div>
@@ -371,14 +371,14 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         label="Model"
         hint={
           getSettings().provider === 'pollinations'
-            ? 'own-endpoint mode only \u00b7 Pollinations uses the model in Workspace & API'
+            ? 'own-endpoint mode only - Pollinations uses the model in Workspace & API'
             : 'whatever your server expects'
         }
       >
         <input
           value={draft.model}
           onChange={(e) => patch({ model: e.target.value })}
-          placeholder="gpt-4o-mini \u00b7 qwen2.5-coder:32b \u00b7 llama3.1:70b"
+          placeholder="gpt-4o-mini - qwen2.5-coder:32b - llama3.1:70b"
           spellCheck={false}
         />
         {modelError && <span className="field-error">{modelError}</span>}
@@ -388,7 +388,7 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
         label="System prompt"
         hint={
           draft.systemPrompt.length > 0
-            ? `${draft.systemPrompt.length} chars \u00b7 from the live runner`
+            ? `${draft.systemPrompt.length} chars - from the live runner`
             : draft.provider
               ? 'the runner reports no prompt for this agent'
               : '0 chars'
@@ -401,13 +401,13 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
           placeholder={
             draft.provider
               ? 'The live runner has no system prompt recorded for this agent.'
-              : 'You are a helpful agent that\u2026'
+              : 'You are a helpful agent that...'
           }
         />
         {draft.provider && draft.systemPrompt.length === 0 && (
           <span className="muted">
             This agent is dispatched by the live runner, whose state carries no prompt for it.
-            Editing here changes this browser only \u2014 the runner keeps its own copy.
+            Editing here changes this browser only - the runner keeps its own copy.
           </span>
         )}
       </Field>
@@ -416,10 +416,10 @@ export function AgentSettings({ agent, onClose, onSave, onDelete, onOpenChat }: 
       <div className="field">
         <span className="field-label">
           Advanced
-          <em>optional \u2014 blank means the workspace default</em>
+          <em>optional - blank means the workspace default</em>
         </span>
         <div className="field-grid">
-          <Field label="Max iterations" hint="per task \u00b7 default 10">
+          <Field label="Max iterations" hint="per task - default 10">
             <input
               value={maxIterText}
               onChange={(e) => {
