@@ -26,6 +26,7 @@ import {
   buildLiveWorkspace,
   isSeedWorkspace,
   messageFromRunner,
+  skillsFromRunner,
 } from '../lib/liveWorkspace';
 import {
   adoptSessions,
@@ -62,8 +63,8 @@ function migrate(parsed: WorkspaceState): WorkspaceState {
 /**
  * The workspace as it exists before the runner answers: empty, not seeded.
  *
- * The old build returned `seedState` here — four invented agents and a
- * scripted Build Room — which is why the UI looked staged on first paint.
+ * The old build returned `seedState` here \u2014 four invented agents and a
+ * scripted Build Room \u2014 which is why the UI looked staged on first paint.
  * An empty workspace plus an explicit "connecting" state is honest: the
  * screen says it is waiting for the runner instead of showing a demo cast.
  */
@@ -152,7 +153,7 @@ export interface UseWorkspace {
   activeConversation: Conversation | null;
   activeMessages: Message[];
   agentsById: Map<string, Agent>;
-  /** Conversation ids → agent ids currently "typing". */
+  /** Conversation ids \u2192 agent ids currently "typing". */
   typing: Record<string, string[]>;
   canReply: boolean;
   setActiveConversation: (id: string) => void;
@@ -198,13 +199,13 @@ export interface UseWorkspace {
 
 /**
  * Merge the server runner's agents into the workspace, so the agents the
- * 24/7 runner actually runs are the ones this tab shows — and so a fix
+ * 24/7 runner actually runs are the ones this tab shows \u2014 and so a fix
  * on the server (a fake agent replaced with a real one, a provider
  * moved) reaches the UI without anyone having to reset demo data.
  * Server is the source of truth for the operational fields (name,
- * endpoint, model, provider). Local-only fields (emoji, accent, status,
- * prompt, skills) are left alone, and agents that only exist locally are
- * kept.
+ * endpoint, model, provider) and for what it dispatches with (prompt,
+ * skills). Local-only fields (emoji, accent, status) are left alone, and
+ * agents that only exist locally are kept.
  */
 export function mergeRunnerAgents(prev: WorkspaceState, serverAgents: RunnerAgentSummary[]): WorkspaceState {
   if (serverAgents.length === 0) return prev;
@@ -222,14 +223,27 @@ export function mergeRunnerAgents(prev: WorkspaceState, serverAgents: RunnerAgen
       if (s.model && s.model !== existing.model) patch.model = s.model;
       if (s.provider && s.provider !== existing.provider) patch.provider = s.provider;
       if (s.role && !existing.role && existing.skills.length === 0) patch.role = s.role;
+      // The runner is the source of truth for what it dispatches with: its
+      // prompt and skill list are the ones the agent actually runs on, so a
+      // change on the server reaches the settings drawer without a reset.
+      if (typeof s.systemPrompt === 'string' && s.systemPrompt !== existing.systemPrompt) {
+        patch.systemPrompt = s.systemPrompt;
+      }
+      if (Array.isArray(s.skills) && s.skills.length > 0) {
+        const next = skillsFromRunner(s.skills);
+        const same =
+          next.length === existing.skills.length &&
+          next.every((k, i) => k.key === existing.skills[i]?.key);
+        if (!same) patch.skills = next;
+      }
       if (Object.keys(patch).length > 0) {
         const idx = agents.findIndex((a) => a.id === s.id);
         agents[idx] = { ...agents[idx], ...patch };
         changed = true;
       }
     } else {
-      // A new live agent: deterministic tint from its id, and no invented
-      // system prompt — the read-only endpoint does not expose one.
+      // A new live agent: deterministic tint from its id, and whatever prompt
+      // and skills the runner reports \u2014 empty when it reports none.
       agents.push(agentFromRunner(s, Date.now()));
       changed = true;
     }
@@ -327,17 +341,17 @@ export function useWorkspace(): UseWorkspace {
     return () => window.removeEventListener('storage', handler);
   }, []);
 
-  // Live runner sync — the workspace IS the runner's state.
+  // Live runner sync \u2014 the workspace IS the runner's state.
   //
   // The old build booted from `data/mock.ts` and merged the runner in
   // afterwards, so the first paint was a demo cast and the screen only
   // became real after a poll. Now the runner is the only source:
   //
-  //   • first successful poll on an empty workspace → build the whole
+  //   \u2022 first successful poll on an empty workspace \u2192 build the whole
   //     workspace from the runner (agents, Build Room, recorded messages);
-  //   • later polls → merge new agents and new channel messages in, deduped
+  //   \u2022 later polls \u2192 merge new agents and new channel messages in, deduped
   //     by id, so the room keeps growing without a reload;
-  //   • a failed poll → `live.status = 'offline'` and the last good data
+  //   \u2022 a failed poll \u2192 `live.status = 'offline'` and the last good data
   //     stays on screen, labelled with its age. Nothing is invented.
   //
   // Read-only: this never writes to the runner.
@@ -450,7 +464,7 @@ export function useWorkspace(): UseWorkspace {
       /**
        * Ask one agent for a reply and deliver it into the thread. Returns
        * the reply text, or null when no reply was delivered (error, abort)
-       * — a null reply routes the chain nowhere.
+       * \u2014 a null reply routes the chain nowhere.
        */
       const sendOne = async (
         agent: Agent,
@@ -515,9 +529,9 @@ export function useWorkspace(): UseWorkspace {
           } else {
             const message = err instanceof Error ? err.message : 'Unknown error';
             patchMessage(conv.id, placeholderId, {
-              text: `⚠️ Couldn’t get a reply from ${agent.name}.\n\n\`${message}\`\n\n${
+              text: `\u26a0\ufe0f Couldn\u2019t get a reply from ${agent.name}.\n\n\`${message}\`\n\n${
                 getSettings().provider === 'custom'
-                  ? 'Check the endpoint URL in this agent’s settings.'
+                  ? 'Check the endpoint URL in this agent\u2019s settings.'
                   : 'Check Workspace & API settings (provider, model, API key) and try again.'
               }`,
               status: 'error',
@@ -550,12 +564,12 @@ export function useWorkspace(): UseWorkspace {
    * Send one user message.
    *
    * Routing rules:
-   *   • A channel with `@mentions` delivers only to the mentioned agents, and
+   *   \u2022 A channel with `@mentions` delivers only to the mentioned agents, and
    *     the stored message is marked `directed` with a `mentions` list.
-   *   • A channel with no mention fans out to every member (the original
-   *     behaviour) — that is the room's default.
-   *   • A direct chat or session always goes to its single member, mention or not.
-   *   • An agent's reply that @-mentions another agent in the same channel
+   *   \u2022 A channel with no mention fans out to every member (the original
+   *     behaviour) \u2014 that is the room's default.
+   *   \u2022 A direct chat or session always goes to its single member, mention or not.
+   *   \u2022 An agent's reply that @-mentions another agent in the same channel
    *     chains on to them: the reply is a state in the mention flow, and
    *     scanning it for @-mentions routes to the next agent(s). The chain
    *     is bounded (see `mentionFlow.ts`: depth cap, total-replies cap, a
@@ -693,7 +707,7 @@ export function useWorkspace(): UseWorkspace {
 
         const targetId = opts.conversationId ?? null;
 
-        // Invite into the room the user is looking at — this is the point of
+        // Invite into the room the user is looking at \u2014 this is the point of
         // picking a template: it joins the team you are already talking to.
         const conversations = s.conversations.map((c) => {
           if (c.id !== targetId || c.kind !== 'channel') return c;
@@ -832,7 +846,7 @@ export function useWorkspace(): UseWorkspace {
             : { ...c, agentIds: c.agentIds.filter((agentId) => agentId !== id) },
         )
         .filter((c): c is Conversation => Boolean(c))
-        // A channel with nobody left in it is noise — drop it.
+        // A channel with nobody left in it is noise \u2014 drop it.
         .filter((c) => c.kind === 'direct' || c.agentIds.length > 0);
 
       const messages: Record<string, Message[]> = {};
