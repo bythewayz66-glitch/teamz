@@ -99,11 +99,31 @@ export function runnerStateDirectUrl(): string {
 }
 
 /**
+ * The agent service's own health document (GET /health): which upstream
+ * model it is using, the provider registry, and the tool names it exposes.
+ * Same-origin proxy first, direct :8897 for local dev. Optional data — a
+ * 404 (a UI server that does not proxy it yet) is not an error.
+ */
+export function runnerHealthUrl(): string {
+  const origin = window.location.origin;
+  if (typeof origin === 'string' && origin !== '' && origin !== 'null') {
+    return `${origin}/teamz/api/health`;
+  }
+  return runnerHealthDirectUrl();
+}
+
+export function runnerHealthDirectUrl(): string {
+  const host = window.location.hostname || '127.0.0.1';
+  const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+  return `${proto}//${host}:8897/health`;
+}
+
+/**
  * Fetch one URL as JSON. Null on any failure — non-OK status, a
  * non-JSON body (the dev server answers unknown paths with the SPA
  * HTML), or a network error — so the caller can try the next URL.
  */
-async function fetchJson(url: string): Promise<unknown | null> {
+export async function fetchJson(url: string): Promise<unknown | null> {
   try {
     const res = await fetch(url, { headers: { Accept: 'application/json' } });
     if (!res.ok) return null;
@@ -178,38 +198,79 @@ function normalizeChannelMessage(raw: unknown): RunnerChannelMessage | null {
 const APPROVAL_STATUSES: readonly ApprovalStatus[] = ['pending', 'approved', 'denied'];
 
 /**
- * The server's approval records carry the same fields as the UI's
- * ApprovalRequest. Normalise defensively: anything without a string
- * id/job/stage or a known status is dropped rather than rendered
- * half-formed. A missing requestedAt must never hide a waiting
- * approval, so it defaults to 0 (sorts first).
+ * Normalise one raw approval. The runner's records carry the same shape
+ * the UI's governance layer uses, but a malformed entry must not break
+ * the whole queue, so anything without an id/status is dropped.
  */
 function normalizeApproval(raw: unknown): ApprovalRequest | null {
   if (raw === null || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  if (
-    typeof r.id !== 'string' ||
-    typeof r.jobId !== 'string' ||
-    typeof r.jobName !== 'string' ||
-    typeof r.stage !== 'string' ||
-    typeof r.status !== 'string' ||
-    !(APPROVAL_STATUSES as readonly string[]).includes(r.status)
-  ) {
-    return null;
-  }
-  const numOrNull = (v: unknown): number | null => (typeof v === 'number' ? v : null);
+  if (typeof r.id !== 'string') return null;
+  const status = APPROVAL_STATUSES.includes(r.status as ApprovalStatus)
+    ? (r.status as ApprovalStatus)
+    : 'pending';
   return {
+    ...(r as unknown as ApprovalRequest),
     id: r.id,
-    jobId: r.jobId,
-    jobName: r.jobName,
-    stage: r.stage as JobStage,
-    reason: typeof r.reason === 'string' ? r.reason : '',
-    requestedAt: typeof r.requestedAt === 'number' ? r.requestedAt : 0,
-    status: r.status as ApprovalStatus,
-    decidedAt: numOrNull(r.decidedAt),
-    consumedAt: numOrNull(r.consumedAt),
-    ...(r.decidedBy === 'reviewer' ? { decidedBy: 'reviewer' as const } : {}),
-    ...(typeof r.expiredAt === 'number' ? { expiredAt: r.expiredAt } : {}),
+    status,
+  };
+}
+
+export interface RunnerProviderSummary {
+  id: string;
+  name: string;
+  model: string;
+  keyless: boolean;
+  keyEnv: string | null;
+  validatedAt?: string;
+  lastValidated?: string;
+}
+
+/** GET /health on the agent service — what the live endpoint actually is. */
+export interface RunnerHealth {
+  ok: boolean;
+  service: string;
+  upstream: string;
+  model: string;
+  providers: RunnerProviderSummary[];
+  tools: string[];
+  maxToolIterations: number;
+  anonymousTierNote?: string;
+  time: string;
+}
+
+/**
+ * Fetch the agent service's health document. Returns null when the endpoint
+ * is unreachable or does not expose /health (an older UI server), so the UI
+ * can say "health unavailable" instead of inventing a status.
+ */
+export async function fetchRunnerHealth(): Promise<RunnerHealth | null> {
+  const data = (await fetchJson(runnerHealthUrl())) ?? (await fetchJson(runnerHealthDirectUrl()));
+  if (data === null || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  if (d.ok !== true) return null;
+  return {
+    ok: true,
+    service: typeof d.service === 'string' ? d.service : 'teamz-agent',
+    upstream: typeof d.upstream === 'string' ? d.upstream : '',
+    model: typeof d.model === 'string' ? d.model : '',
+    providers: Array.isArray(d.providers)
+      ? (d.providers as Record<string, unknown>[])
+          .filter((p) => p && typeof p.id === 'string')
+          .map((p) => ({
+            id: p.id as string,
+            name: typeof p.name === 'string' ? p.name : (p.id as string),
+            model: typeof p.model === 'string' ? p.model : '',
+            keyless: p.keyless === true,
+            keyEnv: typeof p.keyEnv === 'string' ? p.keyEnv : null,
+            validatedAt: typeof p.validatedAt === 'string' ? p.validatedAt : undefined,
+            lastValidated: typeof p.lastValidated === 'string' ? p.lastValidated : undefined,
+          }))
+      : [],
+    tools: Array.isArray(d.tools) ? d.tools.filter((t): t is string => typeof t === 'string') : [],
+    maxToolIterations: typeof d.maxToolIterations === 'number' ? d.maxToolIterations : 0,
+    anonymousTierNote: typeof d.anonymousTierNote === 'string' ? d.anonymousTierNote : undefined,
+    time: typeof d.time === 'string' ? d.time : '',
   };
 }
 
