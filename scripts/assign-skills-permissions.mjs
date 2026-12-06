@@ -19,6 +19,10 @@ import { readFileSync, writeFileSync } from 'node:fs';
 const DRY_RUN = process.argv.includes('--dry-run');
 const CATALOG = JSON.parse(readFileSync(new URL('../skills-catalog.json', import.meta.url), 'utf-8'));
 const KNOWN_SKILLS = new Map(CATALOG.skills.map((s) => [s.key, s.label]));
+// The guidance line for each skill. Written into the roster record so the
+// deployed endpoint (which runs alone in /opt/teamz-agent and cannot read
+// this repo's catalog) can render it. See docs/roster-audit.md, section 3.
+const KNOWN_DESCRIPTIONS = new Map(CATALOG.skills.map((s) => [s.key, s.description]));
 
 const READ = ['wikipedia', 'weather', 'calculator', 'web_search', 'fetch_url', 'repo_read', 'room_read', 'toolchest_search'];
 const STANDARD = [...READ, 'toolchest_call'];
@@ -99,10 +103,14 @@ const OVERRIDES = {
   'agent-pixel': 'writer',
   'agent-sage': 'governance',
   'agent-atlas': 'leadership',
-  'agent-daily-planner': 'assistant',
-  'agent-reading-companion': 'assistant',
-  'agent-personal-growth-mentor': 'assistant',
-  'agent-meeting-notes-specialist': 'assistant',
+  // These five fell through to the `assistant` fallback because no keyword
+  // matched their id (docs/roster-audit.md, section 1). Each has a clear
+  // role, so it gets the profile that role actually needs.
+  'agent-daily-planner': 'leadership',
+  'agent-reading-companion': 'writer',
+  'agent-personal-growth-mentor': 'leadership',
+  'agent-meeting-notes-specialist': 'writer',
+  'agent-customer-interviewer': 'researcher',
   'agent-ethics-reviewer': 'governance',
   'agent-legal-reviewer': 'governance',
   'agent-compliance-officer': 'governance',
@@ -130,6 +138,29 @@ function profileFor(agent) {
   return 'assistant';
 }
 
+/**
+ * A distinguishing skill per agent, for the seven agents whose whole skill
+ * list was drawn from the fleet's five most common skills (docs/roster-audit.md,
+ * section 1). Those agents were indistinguishable from each other on skills
+ * alone: a code reviewer, a QA tester and a chaos engineer all carried
+ * `testing + debugging + code-review`. Each entry below adds the one skill
+ * that says what the agent actually does, at level 3 so it does not displace
+ * the profile's core depth.
+ *
+ * The catalog has no localization or i18n skill, so the Localization Engineer
+ * gets `accessibility` — the nearest honest fit — rather than a key that does
+ * not exist.
+ */
+const EXTRA_SKILLS = {
+  'agent-code-reviewer': 'security',
+  'agent-qa-tester': 'release-mgmt',
+  'agent-bug-analysis-agent': 'observability',
+  'agent-minimal-change-engineer': 'migration',
+  'agent-test-automation-engineer': 'devops',
+  'agent-localization-engineer': 'accessibility',
+  'agent-chaos-engineer': 'incident-response',
+};
+
 function skillsFor(agent, profileName) {
   const base = PROFILES[profileName].skills.map(([key, level]) => ({ key, label: KNOWN_SKILLS.get(key), level }));
   const specialty = SPECIALTY.find(([re]) => re.test(agent.id))?.[1];
@@ -143,9 +174,20 @@ function skillsFor(agent, profileName) {
       base.unshift({ key: specialty, label: KNOWN_SKILLS.get(specialty), level: 5 });
     }
   }
+  // The distinguishing skill goes on last, at level 3, so it survives the
+  // slice(0, 5) without displacing the profile's core depth. If the agent
+  // already holds it (e.g. a specialty put it there), leave that level alone.
+  const extra = EXTRA_SKILLS[agent.id];
+  if (extra && !base.some((s) => s.key === extra)) {
+    base.push({ key: extra, label: KNOWN_SKILLS.get(extra), level: 3 });
+  }
   for (const s of base) {
     if (!KNOWN_SKILLS.has(s.key)) throw new Error(`unknown skill key ${s.key} for ${agent.id}`);
     if (!s.label) throw new Error(`skill ${s.key} has no label in the catalog`);
+    // Carry the guidance line into the roster record. The endpoint renders
+    // it, so an agent is told what "Code Review" means, not just its name.
+    s.description = KNOWN_DESCRIPTIONS.get(s.key);
+    if (!s.description) throw new Error(`skill ${s.key} has no description in the catalog`);
   }
   return base.slice(0, 5);
 }
