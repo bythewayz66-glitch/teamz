@@ -1,8 +1,11 @@
 name: CI
 
 on:
+  # Every branch: a hollow claim caught on a feature branch is one that never
+  # reaches main. This was `branches: [main]` — a bad skill assignment or an
+  # undeclared credential could live on a branch indefinitely and only surface
+  # at the moment it merged.
   push:
-    branches: [main]
   pull_request:
 
 # Read-only: CI never writes back to the repo.
@@ -30,6 +33,12 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Roster gate: fails on generic filler skills, agents that fell through
+      # to the fallback profile, unknown skill keys, and any credential whose
+      # declared resolution the evidence contradicts. See docs/roster-audit.md.
+      - name: Roster audit
+        run: node scripts/audit-roster.mjs --check
 
       - name: Typecheck
         run: npm run typecheck
