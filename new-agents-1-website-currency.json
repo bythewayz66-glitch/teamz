@@ -14,17 +14,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
