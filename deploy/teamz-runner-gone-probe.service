@@ -1,0 +1,23 @@
+[Unit]
+Description=Teamz runner liveness probe — records `runner_gone` when the runner is down
+Documentation=https://github.com/bythewayz66-glitch/teamz/blob/main/docs/RUNNER_GONE.md
+# Runs on a timer, independent of the runner it watches. If the runner is
+# dead, this is the only thing still running that can say so.
+
+[Service]
+Type=oneshot
+User=teamz
+Group=teamz
+WorkingDirectory=/opt/teamz-runner
+# `systemctl is-active` prints the unit's ActiveState (active / inactive /
+# failed / activating ...). The probe writes `runner_gone` only when that
+# state is not live, or — when systemd cannot be read — when the state file
+# has been quiet past the threshold. Exit 0 = gone recorded, 1 = runner up.
+ExecStart=/bin/sh -c '/usr/bin/node /opt/teamz-runner/runner.mjs --emit-gone --service-state "$(/bin/systemctl is-active teamz-runner.service 2>/dev/null || echo unknown)" --state /var/lib/teamz-runner/state.json --log /var/log/teamz-runner/runner.log'
+# A probe that finds the runner up exits 1; that is a normal result, not a
+# unit failure, so the timer keeps firing without systemd marking it failed.
+SuccessExitStatus=0 1
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

@@ -25,6 +25,8 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUNDLE="$REPO_DIR/dist/runner.mjs"
 UNIT_SRC="$REPO_DIR/deploy/teamz-runner.service"
+PROBE_UNIT_SRC="$REPO_DIR/deploy/teamz-runner-gone-probe.service"
+PROBE_TIMER_SRC="$REPO_DIR/deploy/teamz-runner-gone-probe.timer"
 EXAMPLE_STATE="$REPO_DIR/scripts/runner-state.example.json"
 
 if [[ "$EUID" -ne 0 ]]; then
@@ -68,8 +70,14 @@ chmod 700 /var/lib/teamz-runner
 chmod 600 /var/lib/teamz-runner/state.json
 
 cp "$UNIT_SRC" /etc/systemd/system/teamz-runner.service
+# The liveness probe: records `runner_gone` when the runner is down, so a
+# dead runner is visible instead of looking merely quiet (see
+# docs/RUNNER_GONE.md). Independent of the runner it watches.
+cp "$PROBE_UNIT_SRC" /etc/systemd/system/teamz-runner-gone-probe.service
+cp "$PROBE_TIMER_SRC" /etc/systemd/system/teamz-runner-gone-probe.timer
 systemctl daemon-reload
 systemctl enable teamz-runner.service
+systemctl enable teamz-runner-gone-probe.timer
 
 echo
 echo "Installed. Next steps (do these by hand, after review):"
@@ -77,4 +85,5 @@ echo "  1. Edit /var/lib/teamz-runner/state.json — real agent endpoints,"
 echo "     real job workdirs (the mem20 checkout on jnet1 is /opt/mem20),"
 echo "     and the jobs you want running."
 echo "  2. systemctl start teamz-runner"
-echo "  3. journalctl -u teamz-runner -f   (or tail /var/log/teamz-runner/runner.log)"
+echo "  3. systemctl start teamz-runner-gone-probe.timer"
+echo "  4. journalctl -u teamz-runner -f   (or tail /var/log/teamz-runner/runner.log)"
