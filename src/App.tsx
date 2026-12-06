@@ -29,6 +29,7 @@ import { useMetering } from './store/useMetering';
 import { buildFleetHealth, buildUsageReport, evaluateBudgets, evaluateCredits, queueDrain } from './lib/metering';
 import { useConnectionPolicy } from './store/useConnectionPolicy';
 import type { SearchAction } from './lib/search';
+import { LiveGate } from './components/LiveGate';
 
 export default function App() {
   const ws = useWorkspace();
@@ -204,7 +205,7 @@ export default function App() {
 
   return (
     <div className="site-frame">
-    <SiteNav hasRunner={ops.runner !== null} stale={ops.stale} />
+    <SiteNav hasRunner={ops.runner !== null} stale={ops.stale} status={ws.live.status} />
     <div className={`app-shell${sidebarOpen ? ' sidebar-open' : ''}`}>
       <button
         type="button"
@@ -288,7 +289,9 @@ export default function App() {
           onDismiss={(agentId) => dream.markRead(agentId)}
         />
 
-        {homeModel ? (
+        {ws.state.agents.length === 0 ? (
+          <LiveGate live={ws.live} onRetry={ws.resetWorkspace} />
+        ) : homeModel ? (
           <AgentHome
             home={homeModel}
             now={clock}
