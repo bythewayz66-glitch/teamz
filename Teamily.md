@@ -1174,8 +1174,105 @@ dreamer / dream counts — everything after Dec 5 ~01:31 MST (watches) /
 Dec 5 ~17:45 MST (routing decision) is beyond the sources read. **Verify live
 before acting.**
 
+## 16. All the problems we're having — listed one by one
+
+Added Dec 5, 2026, Jesse's order. Every problem below, in one list, so
+nobody has to hunt through the file to find what's broken. Details are in
+§11 (Failures) and §12 (Open issues); this is the checklist.
+
+1. **No dreamwork job has EVER completed a full cycle.** 153 jobs total,
+   103 dreamwork, all `cyclesCompleted` 0. Zero upgrade runs, zero document
+   runs. (Dec 5, 01:31 MST watch.)
+2. **The implement wall.** 448 implement runs, only 11 ok (2.5%), across
+   just 7 jobs, none past implement. No patch staged since Nov 26, 2026.
+   Dreamz already invented the missing primitive (patch-staging-verifier,
+   her 142nd dream) — it is still unbuilt.
+3. **Runner OOM-killed Dec 4, ~19:30 MST.** 20 slots, memory peak 751.6M,
+   24 implement runs orphaned at death. jnet1 was under heavy memory
+   pressure that evening; the old mcp-server was OOM-killed too.
+4. **Dreams kept coming after the pause — twice.** A root cron firing the
+   loop driver every 5 minutes seeded dreams even with the runner and
+   dreamer stopped. Fixed ~19:36 Dec 4 (cron line removed); dream count
+   stuck at 755, newest dream Dec 4 19:35:03 MST.
+5. **The execution-risk flag stops agents on a `git fetch`.** One fetch of
+   a `build/*` branch stopped work cold, per branch, before any test or
+   merge. Fix baked in Dec 5: `docs/GITHUB_API_ONLY.md` — GitHub API only,
+   never git fetch/clone/checkout. Runner prompts on jnet1 are NOT yet
+   redeployed with this rule.
+6. **Election stalled and was cancelled.** 17 hours, 1/108 votes. Panel
+   decided by Playto: DeepInfra for all 8 roles.
+7. **Retired-Orchestrator gate-message flood.** 97 identical copies in
+   the Build Room. Fixed Dec 4 (commit `789703e`); the Orchestrator is
+   still retired and the cron's fate (un-retire vs delete) is Jesse's
+   open call.
+8. **Main CI went red Dec 4 overnight** (PR #511 / #515 merge run).
+   Fixed Dec 5 ~12:54 MST by PR #521 (lock re-pin); main green again,
+   all 10 jobs pass.
+9. **PR #518/#519 live defect.** All 11 Judy/Patricia tools failed when
+   called live (`ModuleNotFoundError: mem20judyz.attest`). Fixed by
+   PR #520 (~19:55 Dec 4), tools verified live. Lesson: CI green ≠ live
+   works; call the tool.
+10. **Reviewer errors before repo access.** Approved a price table with
+    12 invented SKU ids; denied a homepage card claiming
+    `series/cartoon/` did not exist when it does. Fixed by giving the
+    Reviewer `repo_read` and a verify-first dispatch.
+11. **Dreamz's old defect, fixed in 4.0.** `seed = out[:300]` made every
+    pass a resample instead of a revision. Fixed by full lineages.
+12. **Empty-shell dreams.** 550+ dreams seeded Dec 3–4 while Dreamz was
+    paused are empty shells (0 iterations, 0 inventions). They are not
+    inventions; do not build from them.
+13. **320s deadline starvation.** Unanswered. The mechanism is not in
+    any source read for this file — investigate, do not quote a cause.
+14. **Ad-hoc port 4200 server.** A `python3 -m http.server` serving
+    `/root/interstice`, no systemd unit, live Dec 4 ~19:37 MST. Needs a
+    unit or to be stopped; Jesse's call.
+15. **Trust is broken (Nov 28, 2026).** Playto reported fixes as working
+    while only coded locally. Rule since: a fix is not done until pushed,
+    deployed to jnet1, and verified live, with evidence Jesse can check.
+16. **Teamz + Dreamz paused since Dec 4 ~19:29 MST.** No restart order
+    given. Dec 5 build-all work is routed to the Teamily sidney crew.
+17. **Implementation Supervisor approved Dec 4 ~19:27, NOT created.**
+    Scripts preserved for resumption; state.json untouched.
+18. **The 111-agent roster (111, 3 reviewers) is NOT yet in.** Only 1
+    reviewer actually decides today.
+19. **Hermes seed-pool addition is live on jnet1 only — needs a PR.**
+    Next repo pull/deploy would overwrite it. It seeds nothing while
+    Dreamz is paused.
+20. **Jesse bypass is DISABLED in code** (`JESSE_BYPASS_ENABLED = false`)
+    until a Jesse-authenticated creation path exists. Jesse-initiated
+    work is supposed to bypass the Reviewer; the safe mechanism does
+    not exist yet.
+21. **Runner memory vs 20 slots is unresolved.** Any restart at 20
+    slots without a memory fix repeats the OOM-kill.
+22. **Invention queue is huge and partly unverified.** Batch 1 is 3/6
+    live; total 1,184 inventions as of Dec 5 00:45 MST. Which job
+    "Job 1" is — the excluded one — is UNVERIFIED.
+23. **Dreamz provenance, March–July 2026, remains lost.**
+24. **Live surface count moves with every merge** (581 tools / 147
+    domains as of Dec 5). Verify against `tools/list` before quoting.
+25. **Teamz product problems (Nov 25, still open):** new-agent creation
+    is sloppy/directionless with skeleton defaults; no skills to choose
+    from; no tools; front end not mobile-optimized and crowded; agents
+    don't respond to @-mentions from Jesse or other agents, and they
+    should.
+26. **Sidney open threads (Dec 5 channel read):** fine-grained GitHub
+    token broadcast Nov 1 — rotation unknown; two leftover deploy keys
+    still live (`zcorps21-temp`, `zcorps-issue10-temp`); comic Issue 14
+    missing from the reader; Chronicles Post 18 written twice but never
+    landed in the repo; the "View process" thinking panel never filled in.
+27. **Design diagnostic test has no recorded pass:** job-dreamwork-
+    fetchcircuitbreakermcp going naturally through Teamz from stage 2
+    with NO manual help.
+28. **Push-path verification job is paused:** `job-push-path-verify`,
+    stage `upgrade`, patch still staged, Reviewer approval still live
+    and unconsumed. Needs Jesse's go-ahead to finish.
+29. **Local teamz checkout is dirty:** on branch
+    `loop/orchestrator-seeds-dreamz` with uncommitted changes
+    (`DIARY.md`, `scripts/loop-driver.ts`) and an untracked
+    `docs/DREAMWORKS.md`. Do not clean it up on your own authority.
+
 ---
-*Draft prepared Dec 5, 2026 by a research subagent for Jesse. Intended location:
+*Draft prepared Dec 5, 2026 by a research subagent for Jesse, with §16
+added Dec 5, 2026 ~18:15 MST on Jesse's order. Intended location:
 `Teamily.md` at the teamz repo root on GitHub
-(`https://github.com/bythewayz66-glitch/teamz.git`). Nothing was pushed, edited
-in any repo, or started/stopped for this draft.*
+(`https://github.com/bythewayz66-glitch/teamz.git`).*
