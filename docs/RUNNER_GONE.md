@@ -63,6 +63,51 @@ node /opt/teamz-runner/runner.mjs --emit-gone \
 
 It never dispatches and never writes state — only one JSONL line.
 
+## The read side — fleet-health view
+
+Writing the events is only half of it. Something has to *read* them, or the log
+is just another file nobody looks at.
+
+| File | Role |
+|---|---|
+| `src/lib/runnerLiveness.ts` | pure: `buildRunnerLiveness(lines, now)` → `running` / `gone` / `unknown` |
+| `src/lib/runnerLiveness.test.ts` | 21 deterministic tests |
+| `deploy/serve_teamz.py` | `GET /teamz/api/liveness` — reads the log tail on the UI host |
+| `src/components/MeteringPanel.tsx` | the **Runner liveness** row in the *Fleet health* tab |
+
+### Three outcomes, never a fourth
+
+| State | When | What the row says |
+|---|---|---|
+| `gone` | the last liveness event is an unanswered `runner_gone` | "Runner down" + reason + how long |
+| `running` | a `runner_back`, or a `boot` with no open outage | "Runner up" |
+| `unknown` | no liveness events, or the log could not be read | "no data" **and why** |
+
+`unknown` is the important one. A log with no liveness events is **not** zero
+outages and **not** a healthy runner — it is "we do not know", and the row says
+so in words. The same holds for a missing log file: the endpoint answers
+`ok: false` with the path and the OS error, never an empty `events: []` that
+would render as "0 outages".
+
+### The endpoint
+
+`GET /teamz/api/liveness` is served by the UI host itself, not proxied — the
+event log is a local file there. It reads `TEAMZ_RUNNER_EVENTS` (default
+`/var/log/teamz-runner/runner-events.jsonl`) and returns only the last 50
+liveness events, so the payload stays small however long the log grows.
+
+- `POST` → `405`. Every other `/teamz/api/*` path → `404`, so `/chat` stays
+  unreachable from the UI origin.
+- If the runner's `--log` is not under `/var/log/teamz-runner/`, set
+  `TEAMZ_RUNNER_EVENTS` in `teamz-ui.service` to the same absolute path.
+
+### The row
+
+The *Fleet health* tab polls the route on the panel's existing 60 s cadence.
+Until the first answer it says "asking the UI server…", and if the route is
+absent (an older `serve_teamz.py`) it says the build may be served without it —
+it never falls back to a green chip.
+
 ## Deploy (Reviewer)
 
 1. `npm ci && npm run build:runner` — copy `dist/runner.mjs` to
@@ -74,6 +119,12 @@ It never dispatches and never writes state — only one JSONL line.
 4. Verify: `systemctl stop teamz-runner` → a `runner_gone` line appears;
    `systemctl start teamz-runner` → a `runner_back` line with the downtime.
    `grep -E 'runner_gone|runner_back' /var/log/teamz-runner/runner-events.jsonl`
+5. Deploy the UI build and the updated `deploy/serve_teamz.py` to
+   `/opt/teamz-ui/`, then `systemctl restart teamz-ui.service`, and check
+   `curl -s http://127.0.0.1:8895/teamz/api/liveness | python3 -m json.tool`.
+
+The full step-by-step checklist, with pre-flight, rollback and sign-off, is
+`docs/RUNBOOK_JNET1_RUNNER_GONE.md`.
 
 Roll back by restoring the previous `runner.mjs` and unit file. The events are
 additive: an older runner ignores them, and `findRunnerGone` treats an unknown
@@ -87,5 +138,10 @@ additive: an older runner ignores them, and `findRunnerGone` treats an unknown
   tree and pristine `main`); `npm run build:runner` produces the bundle; the
   probe exits 1 when active and 0 when inactive; a real boot → probe → boot
   cycle wrote `boot`, `runner_gone`, `runner_back`, `boot` in order.
+- **Verified for the read side:** `tsc --noEmit` clean; 21 `runnerLiveness`
+  tests pass; the endpoint was run locally against a real event log and
+  answered `ok: true` with the events, `ok: false` for a missing log, `405` on
+  `POST`, and `404` on `/teamz/api/chat`.
 - **Not verified:** the live jnet1 deploy (systemd units, the timer, a real
-  crash). That is the Reviewer's step above — this build does not deploy.
+  crash) and the row on a real phone. That is the Reviewer's step above — this
+  build does not deploy.

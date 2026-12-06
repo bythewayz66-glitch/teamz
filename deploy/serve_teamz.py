@@ -24,7 +24,13 @@ systemd unit teamz-ui.service).
 
 Env overrides: TEAMZ_DIST (default /opt/teamz-ui/dist),
 TEAMZ_HOST (default 0.0.0.0), TEAMZ_PORT (default 8895),
-TEAMZ_RUNNER_BASE (default http://127.0.0.1:8897).
+TEAMZ_RUNNER_BASE (default http://127.0.0.1:8897),
+TEAMZ_RUNNER_EVENTS (default /var/log/teamz-runner/runner-events.jsonl).
+
+GET /teamz/api/liveness is served from THIS host, not proxied: the runner's
+event log is a local file, and the fleet-health view needs its
+`runner_gone` / `runner_back` tail to say whether the runner is up. Reading
+it here keeps the 338 KB agent service untouched and adds no new service.
 """
 
 import json
@@ -39,6 +45,14 @@ DIST = os.environ.get("TEAMZ_DIST", "/opt/teamz-ui/dist")
 HOST = os.environ.get("TEAMZ_HOST", "0.0.0.0")
 PORT = int(os.environ.get("TEAMZ_PORT", "8895"))
 RUNNER_BASE = os.environ.get("TEAMZ_RUNNER_BASE", "http://127.0.0.1:8897")
+# The runner's append-only event log. Same default the runner uses: a
+# `runner-events.jsonl` next to the runner log.
+RUNNER_EVENTS = os.environ.get(
+    "TEAMZ_RUNNER_EVENTS", "/var/log/teamz-runner/runner-events.jsonl"
+)
+# How many liveness events the endpoint returns. The panel needs the tail to
+# decide the current state; a long log must never bloat the response.
+LIVENESS_TAIL = 50
 
 # Public path -> runner path. Exact matches only; nothing else is proxied.
 PROXY_ROUTES = {
@@ -47,6 +61,7 @@ PROXY_ROUTES = {
     "/teamz/api/health": "/health",
 }
 DREAMS_PATH = "/teamz/api/dreams"
+LIVENESS_PATH = "/teamz/api/liveness"
 DREAM_JOB_PREFIX = "cron-dream-"
 PROXY_TIMEOUT_S = 10
 
@@ -238,6 +253,59 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _liveness(self):
+        """The runner's `runner_gone` / `runner_back` tail, read locally.
+
+        A missing or unreadable log is `ok: false` with the reason - never an
+        empty list, which would read as "no outages". Only the two liveness
+        event types are returned; every other event is skipped.
+        """
+        if self.command != "GET":
+            self.send_error(405, "Method not allowed")
+            return
+        try:
+            with open(RUNNER_EVENTS, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError as e:
+            self._proxy_error(
+                200, "liveness log unreadable: %s" % e
+            )
+            return
+        events = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("event") not in ("runner_gone", "runner_back"):
+                continue
+            events.append(
+                {
+                    "type": raw.get("event"),
+                    "at": raw.get("ts") if isinstance(raw.get("ts"), str) else None,
+                    "reason": raw.get("reason"),
+                    "since": raw.get("since"),
+                    "quietMin": raw.get("quietMin"),
+                    "serviceState": raw.get("serviceState"),
+                    "downMs": raw.get("downMs"),
+                    "goneReason": raw.get("goneReason"),
+                }
+            )
+        body = json.dumps(
+            {"ok": True, "path": RUNNER_EVENTS, "events": events[-LIVENESS_TAIL:]}
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _proxy_error(self, code, detail):
         body = json.dumps({"ok": False, "error": detail}).encode("utf-8")
         self.send_response(code)
@@ -262,6 +330,9 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         if p == DREAMS_PATH:
             self._proxy_dreams()
+            return False
+        if p == LIVENESS_PATH:
+            self._liveness()
             return False
         if p.startswith("/teamz/api/"):
             # Deliberately no proxy here: only the two read-only routes
