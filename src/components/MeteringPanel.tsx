@@ -17,6 +17,7 @@ import {
   type UsageRow,
 } from '../lib/metering';
 import type { UseMetering } from '../store/useMetering';
+import { RunnerLivenessRow } from './RunnerLivenessRow';
 
 type Tab = 'usage' | 'providers' | 'budgets' | 'health' | 'pacing';
 const TABS: Array<[Tab, string]> = [['usage', 'Usage'], ['providers', 'Providers & credit'], ['budgets', 'Budgets'], ['health', 'Fleet health'], ['pacing', 'Pacing']];
@@ -247,6 +248,7 @@ export function MeteringPanel({ open, onClose, agents, usage, credits, budgets, 
 
         {tab === 'health' && (
           <div>
+            <RunnerLivenessRow now={health.now} />
             <div className="meter-cards">
               {HEALTH_ORDER.map((s) => (
                 <button key={s} className="meter-card" style={{ textAlign: 'left', cursor: 'pointer' }} onClick={() => setFilter(filter === s ? 'all' : s)} aria-pressed={filter === s}>
