@@ -198,21 +198,38 @@ function normalizeChannelMessage(raw: unknown): RunnerChannelMessage | null {
 const APPROVAL_STATUSES: readonly ApprovalStatus[] = ['pending', 'approved', 'denied'];
 
 /**
- * Normalise one raw approval. The runner's records carry the same shape
- * the UI's governance layer uses, but a malformed entry must not break
- * the whole queue, so anything without an id/status is dropped.
+ * The server's approval records carry the same fields as the UI's
+ * ApprovalRequest. Normalise defensively: anything without a string
+ * id/job/stage or a known status is dropped rather than rendered
+ * half-formed. A missing requestedAt must never hide a waiting
+ * approval, so it defaults to 0 (sorts first).
  */
 function normalizeApproval(raw: unknown): ApprovalRequest | null {
   if (raw === null || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.id !== 'string') return null;
-  const status = APPROVAL_STATUSES.includes(r.status as ApprovalStatus)
-    ? (r.status as ApprovalStatus)
-    : 'pending';
+  if (
+    typeof r.id !== 'string' ||
+    typeof r.jobId !== 'string' ||
+    typeof r.jobName !== 'string' ||
+    typeof r.stage !== 'string' ||
+    typeof r.status !== 'string' ||
+    !(APPROVAL_STATUSES as readonly string[]).includes(r.status)
+  ) {
+    return null;
+  }
+  const numOrNull = (v: unknown): number | null => (typeof v === 'number' ? v : null);
   return {
-    ...(r as unknown as ApprovalRequest),
     id: r.id,
-    status,
+    jobId: r.jobId,
+    jobName: r.jobName,
+    stage: r.stage as JobStage,
+    reason: typeof r.reason === 'string' ? r.reason : '',
+    requestedAt: typeof r.requestedAt === 'number' ? r.requestedAt : 0,
+    status: r.status as ApprovalStatus,
+    decidedAt: numOrNull(r.decidedAt),
+    consumedAt: numOrNull(r.consumedAt),
+    ...(r.decidedBy === 'reviewer' ? { decidedBy: 'reviewer' as const } : {}),
+    ...(typeof r.expiredAt === 'number' ? { expiredAt: r.expiredAt } : {}),
   };
 }
 
