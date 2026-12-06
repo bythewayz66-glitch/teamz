@@ -1,17 +1,17 @@
 /**
- * runnerState \u2014 read-only view of the headless server runner on jnet1.
+ * runnerState - read-only view of the headless server runner on jnet1.
  *
  * The Teamz UI's own Jobs panel is driven by the in-tab runner, whose
  * state lives in localStorage on this device. The 24/7 runner on jnet1
  * keeps its state in /var/lib/teamz-runner/state.json instead, and the
- * UI cannot see it \u2014 that is why Jesse asked "where's all the mem20
+ * UI cannot see it - that is why Jesse asked "where's all the mem20
  * automations". The teamz-agent service (port 8897) exposes that state
  * read-only at GET /runner-state; this module fetches it.
  *
  * The fetch goes through the UI server's same-origin proxy
  * (/teamz/api/runner-state -> 127.0.0.1:8897/runner-state), because a
  * browser on the public internet cannot reach the runner's port
- * directly \u2014 the tunnel only carries the UI itself, so the old
+ * directly - the tunnel only carries the UI itself, so the old
  * https://<host>:8897 fetch failed on every poll and the UI fell back
  * to its 36-agent demo seed. The direct :8897 URL is kept only as a
  * fallback for local dev, where the UI server has no proxy. No writes:
@@ -64,7 +64,7 @@ export interface RunnerAgentSummary {
 /**
  * One recorded runner dispatch in a channel. The runner keeps the newest
  * 200 in state.json; the endpoint exposes the last 20. These are the
- * messages the Build Room's local workspace never sees \u2014 the UI merges
+ * messages the Build Room's local workspace never sees - the UI merges
  * them into the room (dedupe by id) so Jesse can watch the agents
  * actually working.
  */
@@ -109,7 +109,7 @@ export function runnerStateDirectUrl(): string {
 /**
  * The agent service's own health document (GET /health): which upstream
  * model it is using, the provider registry, and the tool names it exposes.
- * Same-origin proxy first, direct :8897 for local dev. Optional data \u2014 a
+ * Same-origin proxy first, direct :8897 for local dev. Optional data - a
  * 404 (a UI server that does not proxy it yet) is not an error.
  */
 export function runnerHealthUrl(): string {
@@ -127,9 +127,9 @@ export function runnerHealthDirectUrl(): string {
 }
 
 /**
- * Fetch one URL as JSON. Null on any failure \u2014 non-OK status, a
+ * Fetch one URL as JSON. Null on any failure - non-OK status, a
  * non-JSON body (the dev server answers unknown paths with the SPA
- * HTML), or a network error \u2014 so the caller can try the next URL.
+ * HTML), or a network error - so the caller can try the next URL.
  */
 export async function fetchJson(url: string): Promise<unknown | null> {
   try {
@@ -251,7 +251,7 @@ export interface RunnerProviderSummary {
   lastValidated?: string;
 }
 
-/** GET /health on the agent service \u2014 what the live endpoint actually is. */
+/** GET /health on the agent service - what the live endpoint actually is. */
 export interface RunnerHealth {
   ok: boolean;
   service: string;
@@ -307,7 +307,7 @@ export async function fetchRunnerHealth(): Promise<RunnerHealth | null> {
 export interface RunnerDreamRun {
   ts: number;
   ok: boolean;
-  /** The reply excerpt the runner kept \u2014 a Dream report when it parsed. */
+  /** The reply excerpt the runner kept - a Dream report when it parsed. */
   detail: string;
 }
 
@@ -333,7 +333,7 @@ export function dreamsUrl(): string {
 
 /**
  * Direct fallback for local dev. The agent service has no /dreams route, so
- * this reads /runner-state and filters the Dream cron jobs here \u2014 the same
+ * this reads /runner-state and filters the Dream cron jobs here - the same
  * derivation the UI server does, kept in one place per side.
  */
 export function dreamsDirectUrl(): string {

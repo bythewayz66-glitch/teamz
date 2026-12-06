@@ -1,9 +1,9 @@
 /**
- * liveWorkspace \u2014 build the UI's workspace from the LIVE runner, not from
+ * liveWorkspace - build the UI's workspace from the LIVE runner, not from
  * `data/mock.ts`.
  *
  * Why this module exists: the Teamz UI used to boot from a hand-written seed
- * (`seedState` in `data/mock.ts`) \u2014 four invented agents (Scout, Atlas, Pixel,
+ * (`seedState` in `data/mock.ts`) - four invented agents (Scout, Atlas, Pixel,
  * Sage) and a scripted Build Room conversation. The 24/7 runner on jnet1 was
  * merged in afterwards, so the first paint was always staged data and the
  * screen only became real after a poll. That is what "the frontend looks
@@ -25,7 +25,7 @@ import type { RunnerAgentSummary, RunnerChannelMessage, RunnerStateSummary } fro
 export const BUILD_ROOM_ID = 'conv-build-room';
 export const BUILD_ROOM_NAME = 'Build Room';
 
-/** Stable accent palette \u2014 index chosen by a hash of the agent id, never random. */
+/** Stable accent palette - index chosen by a hash of the agent id, never random. */
 const ACCENTS = [
   '#7c9cff', '#5fd4a4', '#f0a4c8', '#f5c56b', '#a78bfa',
   '#4fd1c5', '#fb923c', '#f87171', '#60a5fa', '#c084fc',
@@ -63,12 +63,12 @@ export function browserEndpointUrl(serverUrl: string): string {
 }
 
 /**
- * One runner agent \u2192 one UI Agent.
+ * One runner agent -> one UI Agent.
  *
  * `systemPrompt` and `skills` come from the runner's own state (the endpoint
  * carries them since the settings-drawer fix). An agent whose record has no
- * prompt reports an empty one \u2014 the drawer says "not exposed" rather than
- * inventing instructions for a live agent.
+ * prompt reports an empty one - the drawer says so rather than inventing
+ * instructions for a live agent.
  */
 export function agentFromRunner(s: RunnerAgentSummary, now: number): Agent {
   const id = s.id;
@@ -90,10 +90,10 @@ export function agentFromRunner(s: RunnerAgentSummary, now: number): Agent {
 }
 
 /**
- * Runner skill keys \u2192 the UI's AgentSkill shape. The runner stores bare keys
+ * Runner skill keys -> the UI's AgentSkill shape. The runner stores bare keys
  * (`react`, `research`); the UI wants a label and a level. The label is the
- * key with its dashes turned into spaces and its first letter capitalised \u2014
- * derived, never invented \u2014 and the level is a flat 4 because the runner
+ * key with its dashes turned into spaces and its first letter capitalised -
+ * derived, never invented - and the level is a flat 4 because the runner
  * records no depth. An empty or missing list stays empty.
  */
 export function skillsFromRunner(keys: string[] | undefined): AgentSkill[] {
@@ -111,7 +111,7 @@ export function skillsFromRunner(keys: string[] | undefined): AgentSkill[] {
     });
 }
 
-/** One runner channel message \u2192 one UI Message. */
+/** One runner channel message -> one UI Message. */
 export function messageFromRunner(m: RunnerChannelMessage): Message {
   return {
     id: m.id,
@@ -133,7 +133,7 @@ export function messageFromRunner(m: RunnerChannelMessage): Message {
  *   sidebar is not padded with 16 empty DMs.
  * - Messages: the runner's recorded channel messages, oldest first.
  *
- * Returns null when the snapshot carries no agents \u2014 an empty roster is not
+ * Returns null when the snapshot carries no agents - an empty roster is not
  * a workspace, and rendering one would look like a broken app rather than an
  * unreachable runner.
  */
@@ -156,7 +156,7 @@ export function buildLiveWorkspace(runner: RunnerStateSummary, now: number): Wor
     kind: 'channel',
     name: BUILD_ROOM_NAME,
     agentIds: agents.map((a) => a.id),
-    topic: 'Live runner room \u2014 every message here was recorded by the 24/7 runner',
+    topic: 'Live runner room - every message here was recorded by the 24/7 runner',
     createdAt: now,
     session: {
       kind: 'room',
