@@ -129,7 +129,17 @@ export interface StageRun {
   approvalId: string | null;
   /** How this run did its work: an agent reply, or an allowlisted command. */
   kind: 'prompt' | 'command';
+  /**
+   * Why a failed run failed, in a stable machine-readable form, when the
+   * failure came from a lifecycle rule rather than the agent. Set by the
+   * dispatch-timeout rule (`dispatch-timeout`). Absent on ordinary agent
+   * failures and on successful runs.
+   */
+  failureReason?: StageRunFailureReason;
 }
+
+/** Stable codes for a run failed by a lifecycle rule, not by the agent. */
+export type StageRunFailureReason = 'dispatch-timeout' | 'orphaned';
 
 export interface ProductJob {
   id: string;
@@ -171,6 +181,13 @@ export interface ProductJob {
    * The in-tab runner never executes commands at all.
    */
   allowedCommands?: string[][];
+  /**
+   * Per-job override for how long a dispatched run may stay in flight before
+   * the dispatch-timeout rule fails it (Teamily.md: "default 30 min;
+   * per-run/job override via `dispatch_timeout_seconds`"). Milliseconds.
+   * Absent means the 30-minute default.
+   */
+  dispatchTimeoutMs?: number;
 }
 
 /** Exact-match allowlist check: the argv must equal one entry, element for element. */
@@ -203,6 +220,8 @@ export interface CreateJobInput {
   enabled?: boolean;
   workdir?: string;
   allowedCommands?: string[][];
+  /** Per-job dispatch timeout in ms (see `ProductJob.dispatchTimeoutMs`). */
+  dispatchTimeoutMs?: number;
 }
 
 /**
@@ -298,6 +317,7 @@ export function createJob(input: CreateJobInput, nowMs: number = Date.now()): Pr
     lastResetAt: null,
     workdir: input.workdir,
     allowedCommands: allowlist.length > 0 ? allowlist.map((a) => [...a]) : undefined,
+    dispatchTimeoutMs: input.dispatchTimeoutMs,
   };
 }
 
@@ -540,6 +560,13 @@ export function completeStageRun(
     if (verdict && !verdict.advance) {
       effectiveOk = false;
       effectiveOutput = `implement gate refused: ${verdict.reason}`;
+    } else if (verdict) {
+      // Record what the gate actually verified, not just that it passed.
+      // The run history is the only place an operator can see that a stage
+      // advanced on a real staged patch (and which file) rather than on a
+      // chat reply — without it, a passing gate and an absent gate look
+      // identical in the log.
+      effectiveOutput = `${output}\n\n[implement gate] ${verdict.reason}`;
     }
   }
   const finished: StageRun = {
@@ -680,6 +707,10 @@ export function deserializeJob(raw: unknown): ProductJob {
       allowedCommands: Array.isArray(d.allowedCommands)
         ? (d.allowedCommands as unknown[]).map((a) => (Array.isArray(a) ? a.map(String) : []))
         : undefined,
+      dispatchTimeoutMs:
+        typeof d.dispatchTimeoutMs === 'number' && Number.isFinite(d.dispatchTimeoutMs)
+          ? d.dispatchTimeoutMs
+          : undefined,
     },
     typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
   );
