@@ -127,7 +127,13 @@ describe('restart mid-tick — checkpoint plus orphan reaping', () => {
     expect(fired).not.toContain('ping');
   });
 
-  it('without the boot sweep, the orphan blocks its job until the 2 h age backstop reaps it', async () => {
+  it('without the boot sweep, the dispatch-timeout rule frees the job at 30 min, long before the 2 h backstop', async () => {
+    // This test used to assert the opposite: that an orphan blocked its job
+    // until the 2 h ORPHAN_RUN_MAX_AGE_MS backstop. That was the gap the
+    // job-lifecycle-timeout primitive closes. A run whose process is alive
+    // but whose agent never answered is not an orphan — it blew its budget,
+    // and it must fail at the job's own timeout (default 30 min), not sit on
+    // a dead stage for 90 extra minutes while other jobs wait behind it.
     const deps = (prompts: string[]) => ({
       dispatchPrompt: async (_a: RunnerAgent, p: string) => {
         prompts.push(p);
@@ -141,19 +147,25 @@ describe('restart mid-tick — checkpoint plus orphan reaping', () => {
     });
     let state = await killedMidStage();
     const early: string[] = [];
+    // 11 ticks at 10 min = 110 min. The old rule would still be blocked here
+    // (2 h = 120 min); the new rule frees the job at 30 min.
+    let timedOut: { status: string; failureReason?: string } | undefined;
     for (let i = 1; i <= 11; i++) {
       state = (await processDueWithRhythm(state, new Date(T0 + i * 10 * MIN), deps(early))).state;
+      // Capture the timed-out run the moment it appears: once the job
+      // finishes its cycle it auto-resets and clears its run history, so
+      // looking for it at the end would find nothing.
+      timedOut ??= state.jobs[0].runs.find((r) => r.failureReason === 'dispatch-timeout');
     }
-    // No stage ran early: a stage dispatch's prompt carries the
-    // "[runner context:" line buildStagePrompt appends. (The plain
-    // /Design|Build/ regex used to work, but since teamz #30 the cron
-    // prompts also carry the room's recent messages, which quote the
-    // stage's earlier output — the words are present, the stage did
-    // not run.)
-    expect(early.filter((p) => p.includes('[runner context:'))).toHaveLength(0);
-    const late: string[] = [];
-    state = (await processDueWithRhythm(state, new Date(T0 + ORPHAN_RUN_MAX_AGE_MS + 10 * MIN), deps(late))).state;
-    expect(late.some((p) => p.includes('[runner context:'))).toBe(true);
+    // The stage ran again well before the 2 h backstop. A stage dispatch's
+    // prompt carries the "[runner context:" line buildStagePrompt appends.
+    expect(early.filter((p) => p.includes('[runner context:'))).not.toHaveLength(0);
+    // And the timed-out run was recorded with its machine-readable cause.
+    expect(timedOut, 'the 30 min rule must have failed the stuck run').toBeTruthy();
+    expect(timedOut!.status).toBe('failed');
+    // The 2 h backstop is still there as the outer bound, but it is no
+    // longer what frees this job.
+    expect(ORPHAN_RUN_MAX_AGE_MS).toBeGreaterThan(30 * MIN);
   });
 
   it('boot sweep fails the orphan, keeps the stage, and the job runs on the first tick', async () => {
