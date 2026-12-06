@@ -18,12 +18,11 @@ The fallback profile is **`assistant`** — an agent that matches no keyword lan
 | Profile | Agents |
 |---|---|
 | `engineer` | 38 |
-| `researcher` | 17 |
+| `researcher` | 18 |
 | `business` | 13 |
-| `writer` | 10 |
-| `leadership` | 7 |
+| `writer` | 12 |
+| `leadership` | 9 |
 | `governance` | 6 |
-| `assistant` | 5 |
 | `prompt` | 4 |
 | `support` | 3 |
 | `reviewer` | 1 |
@@ -37,29 +36,18 @@ A skill held by more than 35% of the fleet is not a signal about any one agent's
 
 | Skill | Agents holding it | Share |
 |---|---|---|
-| `research` | 48 | 45% |
+| `research` | 46 | 43% |
 | `testing` | 42 | 39% |
 | `code-review` | 39 | 36% |
-| `writing` | 38 | 36% |
 | `debugging` | 38 | 36% |
 
-**Agents whose every skill is one of the fleet's five most common (7):** their skill list is the profile default, not a role-specific set.
+**Agents whose every skill is one of the fleet's five most common (0):** their skill list is the profile default, not a role-specific set.
 
-- `agent-code-reviewer` — code-review, debugging, testing
-- `agent-qa-tester` — testing, debugging, code-review
-- `agent-bug-analysis-agent` — debugging, code-review, testing
-- `agent-minimal-change-engineer` — code-review, debugging, testing
-- `agent-test-automation-engineer` — testing, debugging, code-review
-- `agent-localization-engineer` — writing, debugging, code-review, testing
-- `agent-chaos-engineer` — testing, debugging, code-review
+None — every agent holds at least one skill outside the fleet-wide top five.
 
-**Agents in the fallback profile `assistant` (5):** the classifier could not place them by keyword.
+**Agents in the fallback profile `assistant` (0):** the classifier could not place them by keyword.
 
-- `agent-daily-planner` — research, writing, project-mgmt
-- `agent-reading-companion` — research, writing, project-mgmt
-- `agent-meeting-notes-specialist` — research, writing, project-mgmt
-- `agent-personal-growth-mentor` — research, writing, project-mgmt
-- `agent-customer-interviewer` — research, writing, project-mgmt
+None.
 
 ### Skills not in the catalog
 
@@ -71,19 +59,16 @@ Agents sharing an identical skill list are indistinguishable to the model on ski
 
 | Agents | Skill signature |
 |---|---|
-| 7 | `research+fact-checking+data-analysis` |
-| 5 | `research+writing+project-mgmt` |
+| 8 | `research+fact-checking+data-analysis` |
+| 7 | `project-mgmt+orchestration+writing` |
+| 6 | `writing+editing+research` |
 | 5 | `data-engineering+debugging+code-review+testing` |
-| 5 | `project-mgmt+orchestration+writing` |
-| 4 | `writing+editing+research` |
 | 4 | `devops+debugging+code-review+testing` |
 | 4 | `data-analysis+research+fact-checking` |
-| 3 | `testing+debugging+code-review` |
 | 3 | `prompt-engineering+model-eval+testing` |
 | 3 | `compliance+review+ethics` |
 | 3 | `performance+debugging+code-review+testing` |
 | 2 | `memory-curation+fact-checking+documentation` |
-| 2 | `code-review+debugging+testing` |
 | 2 | `backend+debugging+code-review+testing` |
 | 2 | `onboarding+debugging+code-review+testing` |
 | 2 | `marketing+research+writing` |
@@ -102,88 +87,76 @@ credential, whether the source it declares is consumed in the repo, whether a
 deploy unit or env example sets it, and whether it is in this process env.
 No value is read or printed.
 
-| Credential | Inventory status | Consumed in code | Deploy/env sets it | In process env | Resolution |
-|---|---|---|---|---|---|
-| `stripe-secret-key` | missing | yes | no | no | external (unverified here) |
-| `stripe-publishable-key` | missing | yes | no | no | **unresolved** |
-| `github-token` | present | yes | no | no | external (unverified here) |
-| `cloudflare-api-token` | present | **no** | no | no | **unresolved** |
-| `pollinations-api-key` | missing | yes | no | no | external (unverified here) |
-| `ionos-credentials` | missing-on-jnet1 | **no** | no | no | **unresolved** |
-| `teamily-server-key` | missing | **no** | no | no | **unresolved** |
-| `agensi-oauth` | present | **no** | no | no | **unresolved** |
+| Credential | Inventory status | Consumed in code | Deploy/env sets it | Evidence supports | Declared | Verdict |
+|---|---|---|---|---|---|---|
+| `stripe-secret-key` | missing | yes | no | external | `blocked` | ok |
+| `stripe-publishable-key` | missing | yes | no | external | `blocked` | ok |
+| `github-token` | present | yes | no | external | `external` | ok |
+| `cloudflare-api-token` | present | no | no | manual | `manual` | ok |
+| `pollinations-api-key` | missing | yes | no | external | `external` | ok |
+| `ionos-credentials` | missing-on-jnet1 | no | no | manual | `manual` | ok |
+| `teamily-server-key` | missing | no | no | manual | `manual` | ok |
+| `agensi-oauth` | present | no | no | manual | `manual` | ok |
 
-`resolved` = the code consumes a declared source and it is reachable here.
-`external` = the code consumes it and the inventory documents a mechanism
-(systemd drop-in, gh CLI, connector, secure flow) this repo cannot confirm.
-`unresolved` = no declared source is consumed at all.
+**Evidence supports** is what the code says on its own: `repo` if a declared
+source is both consumed and reachable here, `external` if it is consumed but
+reached from outside, `manual` if nothing in the repo consumes it.
 
-### Unresolved credentials
+**Declared** is what `docs/credential-inventory.json` says, written by
+`scripts/declare-credential-resolution.mjs`. A credential with no declaration,
+an unknown state, or a state the evidence contradicts is a **CONTRADICTION**
+and fails `--check`. The declaration is where a decision gets recorded — the
+gate checks the claim, it does not invent one.
 
-#### `stripe-publishable-key` — Stripe publishable key (live)
+### Contradictions
 
-- **Inventory status:** missing
-- **Needed by:** mem20 shop checkout on jnet1
-- **Declared source:** /opt/mem20/secrets/.env
-- **Why unresolved:** consumed in code, but nothing declares how it is reached and it is not in this process env
-- **Consumed at:** /opt/mem20/secrets/.env → scripts/create-stripe-prices.py
-- **Agents whose prompt names it:** agent-billing-support
+None — every declared resolution matches what the code shows.
 
-#### `cloudflare-api-token` — Cloudflare API token (DNS / zones)
+### By declared resolution
 
-- **Inventory status:** present
-- **Needed by:** Cloudflare DNS and zone management for the mem20 domains
-- **Declared source:** /root/.cloudflare-ddns.token, /root/.cloudflare.env
-- **Why unresolved:** no declared source is consumed anywhere in scripts/, src/, deploy/, server/
-
-#### `ionos-credentials` — IONOS credentials (registrar for mem20.com/.org/.store/.info)
-
-- **Inventory status:** missing-on-jnet1
-- **Needed by:** IONOS panel (nameservers already switched Nov 25, 2026)
-- **Declared source:** (none parsed)
-- **Why unresolved:** no declared source is consumed anywhere in scripts/, src/, deploy/, server/
-
-#### `teamily-server-key` — Teamily server key (Teamily API access)
-
-- **Inventory status:** missing
-- **Needed by:** Any Teamily link (none built — Teamz and Teamily are strictly separate)
-- **Declared source:** (none parsed)
-- **Why unresolved:** no declared source is consumed anywhere in scripts/, src/, deploy/, server/
-
-#### `agensi-oauth` — Agensi OAuth (Agensi skills/tools)
-
-- **Inventory status:** present
-- **Needed by:** Muse Agensi connector
-- **Declared source:** (none parsed)
-- **Why unresolved:** no declared source is consumed anywhere in scripts/, src/, deploy/, server/
-
-
-### External — reachable in principle, unverified from this repo
-
-- `stripe-secret-key` — consumed in code; the inventory documents an external mechanism (systemd drop-in, gh CLI, connector, or the secure flow) that this repo cannot confirm
-  - consumed at: /opt/mem20/secrets/.env → scripts/create-stripe-prices.py
-- `github-token` — consumed in code; the inventory documents an external mechanism (systemd drop-in, gh CLI, connector, or the secure flow) that this repo cannot confirm
-  - consumed at: /opt/teamz-runner/push-mem20.py → scripts/runner-state.example.json; /opt/teamz-runner/push-mem20.py → src/lib/jobs.test.ts; /opt/teamz-runner/push-mem20.py → src/lib/jobs.ts; /opt/teamz-runner/push-mem20.py → src/lib/runner-flows.test.ts
-- `pollinations-api-key` — consumed in code; the inventory documents an external mechanism (systemd drop-in, gh CLI, connector, or the secure flow) that this repo cannot confirm
-  - consumed at: POLLINATIONS_API_KEY → scripts/agent-endpoint/agent.mjs
-
-### Resolved credentials
+**repo** (0)
 
 None.
 
-## 3. The render gap (from `src/lib/runnerPromptParity.test.ts`)
+**external** (2)
+
+- `github-token` — Consumed by the governed push path (docs/PUSH_PATH.md) through root gh auth on jnet1. The value never leaves root files, so this repo cannot confirm it.
+  - consumed at: /opt/teamz-runner/push-mem20.py → scripts/runner-state.example.json; /opt/teamz-runner/push-mem20.py → src/lib/jobs.test.ts; /opt/teamz-runner/push-mem20.py → src/lib/jobs.ts; /opt/teamz-runner/push-mem20.py → src/lib/runner-flows.test.ts
+- `pollinations-api-key` — Consumed by scripts/agent-endpoint/agent.mjs (POLLINATIONS_API_KEY), reached through the systemd EnvironmentFile /etc/teamz-agent.env documented in deploy/teamz-agent.service. Unset today, so the endpoint runs on the anonymous tier.
+  - consumed at: POLLINATIONS_API_KEY → scripts/agent-endpoint/agent.mjs; POLLINATIONS_API_KEY → scripts/declare-credential-resolution.mjs
+
+**blocked** (2)
+
+- `stripe-secret-key` — create-stripe-prices.py reads STRIPE_SECRET_KEY from /opt/mem20/secrets/.env, and that file does not exist on jnet1 (inventory status: missing). The code path is real and the value is genuinely absent — this is the declared blocker for the live shop deploy, not an untracked dependency.
+  - consumed at: /opt/mem20/secrets/.env → scripts/create-stripe-prices.py; /opt/mem20/secrets/.env → scripts/declare-credential-resolution.mjs
+- `stripe-publishable-key` — Same file and the same blocker as stripe-secret-key: consumed by the shop checkout path, and /opt/mem20/secrets/.env does not exist on jnet1.
+  - consumed at: /opt/mem20/secrets/.env → scripts/create-stripe-prices.py; /opt/mem20/secrets/.env → scripts/declare-credential-resolution.mjs
+
+**manual** (4)
+
+- `cloudflare-api-token` — Token files exist on jnet1 and are root-held. No code under scripts/, src/, deploy/ or server/ consumes them: DNS is managed by hand, and on the VM by the Muse Cloudflare connector. Manual by design — not an unclaimed automated dependency.
+- `ionos-credentials` — Held by Jesse in the IONOS account. No repo code can or should reach a registrar credential; nameservers were switched by hand on Nov 25, 2026.
+- `teamily-server-key` — No Teamily link exists and none is being built. Nothing consumes it; Jesse places it via the secure flow only if that changes.
+- `agensi-oauth` — A Muse connector on the VM, not a jnet1 artifact. No repo code consumes it.
+
+## 3. Skill guidance in the rendered prompt
 
 The parity test proves the runner prompt is **faithful** to the roster: every
 agent's instructions, skill labels, permitted tools and budget survive the
-render. It also pins one place where the render is **thinner than the roster**:
+render. Until this change it was also **thinner than the roster** in one place:
 
-`buildToolSystemPrompt` renders `## Skills` as bare labels —
+`buildToolSystemPrompt` rendered `## Skills` as bare labels —
 `Code Review, Testing, Debugging` — and never the description the catalog
-declares for each key. `skills-catalog.json`'s own note says the endpoint
-"puts the top 6 by level into the agent's system prompt"; it puts the labels
-in, not the guidance. An agent is told it has "Code Review" and never told what
-that means — the same hollow claim the skill-vocabulary bridge fixed in Agent
+declares for each key. An agent was told it had "Code Review" and never what
+that meant: the same hollow claim the skill-vocabulary bridge fixed in Agent
 settings, one layer up.
 
-This is recorded, not fixed: changing the render changes every agent's prompt
-and is a separate, reviewable change.
+**Fixed.** `scripts/assign-skills-permissions.mjs` now writes each skill's
+catalog description into the roster record (`{key, label, level, description}`),
+and both renders — `scripts/agent-endpoint/agent.mjs` and
+`src/lib/toolLoop.ts` — emit `- Label (L4): description`. The description
+rides on the roster rather than being read from the catalog at runtime, because
+the endpoint runs alone in `/opt/teamz-agent` and cannot see this repo.
+`src/lib/runnerPromptParity.test.ts` asserts every roster skill carries the
+catalog's guidance verbatim and that every one of them reaches the prompt —
+the GAP test that pinned the old behaviour is inverted, not deleted.
