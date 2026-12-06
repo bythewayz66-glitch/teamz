@@ -151,3 +151,55 @@ describe('checkStagedPatch — test evidence for code', () => {
     expect(isCodeFile('Makefile')).toBe(false);
   });
 });
+
+describe('checkStagedPatch — evidence is bound to the exact patch', () => {
+  const codePatch = () => patch({ file: 'src/lib/jobs.ts' });
+  const SHA = 'a'.repeat(64);
+
+  it('passes when the evidence names the same patch hash', () => {
+    const result = checkStagedPatch(codePatch(), FILE, {
+      patchSha256: SHA,
+      testEvidence: { jobId: 'job-dreamwork-example', passed: true, patchSha256: SHA },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('denies evidence produced against a different patch', () => {
+    const result = checkStagedPatch(codePatch(), FILE, {
+      patchSha256: SHA,
+      testEvidence: { jobId: 'job-dreamwork-example', passed: true, patchSha256: 'b'.repeat(64) },
+    });
+    expect(result.code).toBe('stale-test-evidence');
+  });
+
+  it('denies evidence that does not name a patch at all when a hash is required', () => {
+    const result = checkStagedPatch(codePatch(), FILE, {
+      patchSha256: SHA,
+      testEvidence: { jobId: 'job-dreamwork-example', passed: true },
+    });
+    expect(result.code).toBe('stale-test-evidence');
+  });
+
+  it('denies evidence that predates the patch', () => {
+    const result = checkStagedPatch(codePatch(), FILE, {
+      stagedAt: 2_000,
+      testEvidence: { jobId: 'job-dreamwork-example', passed: true, ranAt: 1_000 },
+    });
+    expect(result.code).toBe('stale-test-evidence');
+  });
+
+  it('accepts evidence produced after the patch was staged', () => {
+    const result = checkStagedPatch(codePatch(), FILE, {
+      stagedAt: 1_000,
+      testEvidence: { jobId: 'job-dreamwork-example', passed: true, ranAt: 2_000 },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('does not require a hash when the caller cannot compute one', () => {
+    const result = checkStagedPatch(codePatch(), FILE, {
+      testEvidence: { jobId: 'job-dreamwork-example', passed: true },
+    });
+    expect(result.ok).toBe(true);
+  });
+});
