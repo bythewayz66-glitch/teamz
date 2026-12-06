@@ -3,6 +3,9 @@ import {
   applyStagedPatch,
   countOccurrences,
   isBlockedPatchPath,
+  isGatedStage,
+  MIN_REPORT_CHARS,
+  verifyStageOutput,
   verifyStagedPatch,
   type StagedPatch,
 } from './patch-gate';
@@ -104,5 +107,179 @@ describe('applyStagedPatch', () => {
     expect(out).toContain('export const LIMIT = 25;');
     expect(out).not.toContain('export const LIMIT = 10;');
     expect(out).toContain('export const NAME = "notes";');
+  });
+});
+
+/* ---------------------------------------------------------------------------
+ * Stage gates — design / build / implement / upgrade / document
+ * ------------------------------------------------------------------------- */
+
+const LONG = 'x'.repeat(MIN_REPORT_CHARS + 50);
+
+describe('isGatedStage', () => {
+  it('gates the five prompt stages and not the draft stages', () => {
+    for (const s of ['design', 'build', 'implement', 'upgrade', 'document']) {
+      expect(isGatedStage(s)).toBe(true);
+    }
+    for (const s of ['release', 'advertise', 'sell', 'nonsense']) {
+      expect(isGatedStage(s)).toBe(false);
+    }
+  });
+});
+
+describe('verifyStageOutput — implement', () => {
+  it('accepts a valid staged patch', () => {
+    const r = verifyStageOutput('implement', 'staged the fix', {
+      jobId: JOB,
+      patch: patch(),
+      fileText: FILE,
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it('rejects a summary with nothing staged — the implement wall', () => {
+    const r = verifyStageOutput('implement', LONG, { jobId: JOB, patch: null, fileText: null });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/no patch was staged/);
+  });
+
+  it('accepts an explicit NO-CHANGE with nothing staged', () => {
+    const r = verifyStageOutput('implement', 'NO-CHANGE — the claim checks out', {
+      jobId: JOB,
+      patch: null,
+      fileText: null,
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it('rejects NO-CHANGE when a patch is also staged', () => {
+    const r = verifyStageOutput('implement', 'NO-CHANGE', {
+      jobId: JOB,
+      patch: patch(),
+      fileText: FILE,
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/NO-CHANGE but a patch is staged/);
+  });
+});
+
+describe('verifyStageOutput — design', () => {
+  it('accepts a plan with a list', () => {
+    const plan = `${LONG}\n\n- check docs/surface.json for the tool count\n- check the cartoon page for episode status`;
+    expect(verifyStageOutput('design', plan, { jobId: JOB }).ok).toBe(true);
+  });
+
+  it('accepts a plan that names a file', () => {
+    const plan = `${LONG} The proof lives in docs/surface.json.`;
+    expect(verifyStageOutput('design', plan, { jobId: JOB }).ok).toBe(true);
+  });
+
+  it('rejects a stub', () => {
+    const r = verifyStageOutput('design', 'I will look into it.', { jobId: JOB });
+    expect(r.ok).toBe(false);
+  });
+
+  it('rejects prose with no file and no list', () => {
+    const r = verifyStageOutput('design', LONG, { jobId: JOB });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/not a plan/);
+  });
+});
+
+describe('verifyStageOutput — build', () => {
+  it('accepts a report that names a file', () => {
+    const report = `${LONG}\nChanged src/lib/jobs.ts to add the gate.`;
+    expect(verifyStageOutput('build', report, { jobId: JOB }).ok).toBe(true);
+  });
+
+  it('rejects a report that names no file', () => {
+    const r = verifyStageOutput('build', LONG, { jobId: JOB });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/names no file/);
+  });
+});
+
+describe('verifyStageOutput — upgrade', () => {
+  it('accepts a command stage that printed PUSHED', () => {
+    const r = verifyStageOutput('upgrade', '', {
+      jobId: JOB,
+      kind: 'command',
+      command: { ok: true, exitCode: 0, output: 'PUSHED abc1234 docs/x.md +1/-1 origin/main=abc1234', blocked: false, blockedReason: null },
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it('accepts NOTHING-TO-PUSH', () => {
+    const r = verifyStageOutput('upgrade', '', {
+      jobId: JOB,
+      kind: 'command',
+      command: { ok: true, exitCode: 0, output: 'NOTHING-TO-PUSH', blocked: false, blockedReason: null },
+    });
+    expect(r.ok).toBe(true);
+  });
+
+  it('rejects a command that exited 0 with no push record', () => {
+    const r = verifyStageOutput('upgrade', '', {
+      jobId: JOB,
+      kind: 'command',
+      command: { ok: true, exitCode: 0, output: 'done', blocked: false, blockedReason: null },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/no push record/);
+  });
+
+  it('rejects a failed command', () => {
+    const r = verifyStageOutput('upgrade', '', {
+      jobId: JOB,
+      kind: 'command',
+      command: { ok: false, exitCode: 1, output: 'refused', blocked: false, blockedReason: null },
+    });
+    expect(r.ok).toBe(false);
+  });
+
+  it('rejects a blocked command', () => {
+    const r = verifyStageOutput('upgrade', '', {
+      jobId: JOB,
+      kind: 'command',
+      command: { ok: false, exitCode: null, output: '', blocked: true, blockedReason: 'not on allowlist' },
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/blocked/);
+  });
+
+  it('accepts a prompt upgrade report that carries a version', () => {
+    const report = `${LONG}\nBumped VERSION to 4.0.1 and regenerated the manifest.`;
+    expect(verifyStageOutput('upgrade', report, { jobId: JOB }).ok).toBe(true);
+  });
+
+  it('rejects a prompt upgrade report with no version', () => {
+    const r = verifyStageOutput('upgrade', LONG, { jobId: JOB });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/no version/);
+  });
+});
+
+describe('verifyStageOutput — document', () => {
+  it('accepts a multi-line report', () => {
+    const report = `${LONG}\n\nSecond paragraph of the report.`;
+    expect(verifyStageOutput('document', report, { jobId: JOB }).ok).toBe(true);
+  });
+
+  it('rejects a single-line report', () => {
+    const r = verifyStageOutput('document', LONG, { jobId: JOB });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/single line/);
+  });
+
+  it('rejects a refusal', () => {
+    const r = verifyStageOutput('document', `I cannot complete this task. ${LONG}`, { jobId: JOB });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/refusal/);
+  });
+
+  it('rejects a placeholder', () => {
+    const r = verifyStageOutput('document', `TODO: write the report. ${'y'.repeat(300)}`, { jobId: JOB });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toMatch(/placeholder/);
   });
 });
