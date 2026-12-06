@@ -31,7 +31,7 @@ import {
   SENIORITY_ORDER,
   SENIORITY_PREFIX,
   SENIORITY_PROMPT,
-} from './seniority';
+from './seniority';
 
 import { engineeringTemplates } from './engineering';
 import { designTemplates } from './design';
@@ -77,6 +77,13 @@ export {
   getSkillsForCategory,
   searchSkills,
 } from './skills';
+export {
+  FLEET_SKILLS,
+  getFleetSkill,
+  isFleetSkillKey,
+  resolveSkillKey,
+} from './fleetSkills';
+export type { FleetSkill, ResolvedSkill, SkillSource } from './fleetSkills';
 export {
   SKILL_BUNDLES,
   agentSkillsForKeys,
