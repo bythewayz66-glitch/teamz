@@ -78,6 +78,13 @@ export {
   searchSkills,
 } from './skills';
 export {
+  FLEET_SKILLS,
+  getFleetSkill,
+  isFleetSkillKey,
+  resolveSkillKey,
+} from './fleetSkills';
+export type { FleetSkill, ResolvedSkill, SkillSource } from './fleetSkills';
+export {
   SKILL_BUNDLES,
   agentSkillsForKeys,
   bundleIsFullySelected,

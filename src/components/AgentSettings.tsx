@@ -14,7 +14,7 @@ import {
   skillsMissingFromPrompt,
   type SkillGuidance,
 } from '../lib/agentPrompt';
-import { getSkillByKey, CATEGORY_ORDER } from '../data/templates';
+import { CATEGORY_ORDER, resolveSkillKey } from '../data/templates';
 
 function parseBudget(raw: string): number | undefined {
   const trimmed = raw.trim();
@@ -24,33 +24,29 @@ function parseBudget(raw: string): number | undefined {
 }
 
 /**
- * Convert registry keys to the agent's skill list. Registry skills resolve
- * to their real name; legacy keys that predate the registry (the seed agents
- * carry bare keys like `research`) are kept as name-only skills rather than
- * dropped, so editing an old agent never silently loses its skills.
+ * Convert registry keys to the agent's skill list.
+ *
+ * A key may come from either vocabulary: a `category.id` registry key, or a
+ * bare fleet-catalog key (`code-review`, `orchestration`) as written by
+ * `scripts/assign-skills-permissions.mjs`. `resolveSkillKey` knows both, so a
+ * roster agent's skills keep their real label AND their real description
+ * instead of degrading to a name-only fallback. Only a key neither vocabulary
+ * knows falls back to a title-cased name.
  */
 function agentSkillsFromKeys(keys: string[]): AgentSkill[] {
   return keys.map((key, index) => {
-    try {
-      const skill = getSkillByKey(key);
-      return { key, label: skill.name, level: Math.max(2, 5 - Math.floor(index * 0.7)) };
-    } catch {
-      const raw = key.split('.').pop() ?? key;
-      const label = raw.replace(/-/g, ' ');
-      return { key, label: label.charAt(0).toUpperCase() + label.slice(1), level: 4 };
-    }
+    const resolved = resolveSkillKey(key);
+    return { key, label: resolved.name, level: Math.max(2, 5 - Math.floor(index * 0.7)) };
   });
 }
 
 /** What an agent's skills contribute to a prompt - name plus real guidance. */
 function skillGuidanceFromAgentSkills(skills: AgentSkill[]): SkillGuidance[] {
   return skills.map((skill) => {
-    try {
-      const resolved = getSkillByKey(skill.key);
-      return { name: resolved.name, description: resolved.description };
-    } catch {
-      return { name: skill.label };
-    }
+    const resolved = resolveSkillKey(skill.key);
+    return resolved.description
+      ? { name: resolved.name, description: resolved.description }
+      : { name: resolved.name };
   });
 }
 
