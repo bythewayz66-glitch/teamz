@@ -7,13 +7,12 @@ dist/ and redirects / to /teamz/. No Node needed on the server.
 
 It also proxies the runner's READ-ONLY state to the browser, same-origin:
 GET /teamz/api/runner-state, GET /teamz/api/usage and GET /teamz/api/health
-forward to the teamz-agent service on 127.0.0.1:8897. GET /teamz/api/dreams
-is derived from /runner-state (the Dream cron jobs and their runs). That is the whole fix
+forward to the teamz-agent service on 127.0.0.1:8897. That is the whole fix
 for the public UI showing demo data: the browser used to fetch the runner at
 https://<host>:8897, a port the tunnel never exposes, so every poll failed
 and the UI fell back to its 36-agent demo seed. Same-origin proxying keeps
 the UI current with the runner on every 60s poll. The UI no longer has a
-demo seed at all \u2014 an unreachable runner shows an explicit offline state.
+demo seed at all - an unreachable runner shows an explicit offline state.
 
 Only those three exact GET paths are proxied. /chat is NEVER proxied:
 it dispatches agents (shell, files, GitHub), and this server is public,
@@ -47,10 +46,6 @@ PROXY_ROUTES = {
     "/teamz/api/usage": "/usage",
     "/teamz/api/health": "/health",
 }
-# Dream reports are derived from the runner's own state, not a separate
-# upstream route: the agent service exposes no /dreams, and inventing one
-# would mean a second source of truth. This path reads /runner-state and
-# returns only the Dream cron jobs (id `cron-dream-*`) with their runs.
 DREAMS_PATH = "/teamz/api/dreams"
 DREAM_JOB_PREFIX = "cron-dream-"
 PROXY_TIMEOUT_S = 10
@@ -175,7 +170,7 @@ class Handler(SimpleHTTPRequestHandler):
             self._proxy_error(502, "runner unreachable: %s" % e)
 
     def _proxy_dreams(self):
-        """GET /teamz/api/dreams \u2014 the Dream reports, read-only.
+        """GET /teamz/api/dreams - the Dream reports, read-only.
 
         Derived from the runner's own state: every cron job whose id starts
         with `cron-dream-` is one enrolled agent's Dream schedule, and its
