@@ -510,6 +510,36 @@ export function setDefaultImplementGate(gate: JobImplementGate | undefined): voi
   defaultImplementGate = gate;
 }
 
+/**
+ * The stage gate for design / build / upgrade / document
+ * (`lib/stageGate.ts`).
+ *
+ * Same shape and same reasoning as the implement gate above: a stage that
+ * claims to have produced a plan, a build, a push or a report must have the
+ * shape of one, not just a chat reply. It runs at this single choke point —
+ * inside the tick, before the run is recorded — so there is no window in
+ * which a killed tick could leave a gated stage recorded as `ok` with
+ * nothing behind it. (A post-tick reconciliation pass would have exactly
+ * that window: a tick killed between `processDue` and the reconcile call
+ * would skip the gate entirely.)
+ *
+ * It receives the run's kind so a command stage is judged on its output
+ * (the push record) rather than on prose.
+ */
+export type JobStageGate = (
+  job: ProductJob,
+  stage: JobStage,
+  output: string,
+  kind: 'prompt' | 'command',
+) => { advance: boolean; reason: string };
+
+let defaultStageGate: JobStageGate | undefined;
+
+/** Install (or clear) the process-wide stage gate. Live runner only. */
+export function setDefaultStageGate(gate: JobStageGate | undefined): void {
+  defaultStageGate = gate;
+}
+
 export function completeStageRun(
   job: ProductJob,
   runId: string,
@@ -540,6 +570,17 @@ export function completeStageRun(
     if (verdict && !verdict.advance) {
       effectiveOk = false;
       effectiveOutput = `implement gate refused: ${verdict.reason}`;
+    }
+  }
+  // The stage gate for design / build / upgrade / document. Same rule, same
+  // place: a successful run of a gated stage is only successful if the gate
+  // agrees the deliverable has the shape it claims. Consulted here, inside
+  // the tick, so a killed tick cannot leave a gated stage recorded as `ok`.
+  if (effectiveOk && defaultStageGate && run.stage !== 'implement') {
+    const verdict = defaultStageGate(job, run.stage, effectiveOutput, run.kind);
+    if (!verdict.advance) {
+      effectiveOk = false;
+      effectiveOutput = `stage gate refused: ${verdict.reason}`;
     }
   }
   const finished: StageRun = {
