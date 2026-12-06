@@ -10,17 +10,20 @@
       {
         "key": "memory-curation",
         "label": "Memory Curation",
-        "level": 5
+        "level": 5,
+        "description": "Keeping mem20's memories clean, grounded, and useful."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "documentation",
         "label": "Documentation",
-        "level": 4
+        "level": 4,
+        "description": "Writing docs that match the live system."
       }
     ],
     "permissions": [
@@ -45,19 +48,22 @@
     "provider": "deepinfra",
     "skills": [
       {
-        "key": "research",
-        "label": "Research",
-        "level": 4
+        "key": "project-mgmt",
+        "label": "Project Management",
+        "level": 5,
+        "description": "Plans, deadlines, and keeping work moving."
+      },
+      {
+        "key": "orchestration",
+        "label": "Orchestration",
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 4
-      },
-      {
-        "key": "project-mgmt",
-        "label": "Project Management",
-        "level": 3
+        "level": 3,
+        "description": "Clear, direct prose for users and the team."
       }
     ],
     "permissions": [
@@ -69,9 +75,11 @@
       "repo_read",
       "room_read",
       "toolchest_search",
-      "toolchest_call"
+      "toolchest_call",
+      "stage_patch",
+      "shell"
     ],
-    "memoryMethod": "namespaces"
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-research-assistant",
@@ -84,17 +92,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
@@ -121,17 +132,20 @@
       {
         "key": "writing",
         "label": "Writing",
-        "level": 5
+        "level": 5,
+        "description": "Clear, direct prose for users and the team."
       },
       {
         "key": "editing",
         "label": "Editing",
-        "level": 4
+        "level": 4,
+        "description": "Tightening copy and catching errors."
       },
       {
         "key": "research",
         "label": "Research",
-        "level": 3
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       }
     ],
     "permissions": [
@@ -159,17 +173,26 @@
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 5
+        "level": 5,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
+      },
+      {
+        "key": "security",
+        "label": "Security",
+        "level": 3,
+        "description": "Threats, auth, secrets handling, and safe defaults."
       }
     ],
     "permissions": [
@@ -198,17 +221,26 @@
       {
         "key": "testing",
         "label": "Testing",
-        "level": 5
+        "level": 5,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
+      },
+      {
+        "key": "release-mgmt",
+        "label": "Release Management",
+        "level": 3,
+        "description": "Shipping: staging, rollout, rollback, and the governed push."
       }
     ],
     "permissions": [
@@ -237,17 +269,26 @@
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 5
+        "level": 5,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
+      },
+      {
+        "key": "observability",
+        "label": "Observability",
+        "level": 3,
+        "description": "Logs, metrics, and knowing what the system is doing."
       }
     ],
     "permissions": [
@@ -276,22 +317,26 @@
       {
         "key": "frontend",
         "label": "Frontend",
-        "level": 5
+        "level": 5,
+        "description": "React UI, mobile layout, and the Teamz app surface."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -320,22 +365,26 @@
       {
         "key": "backend",
         "label": "Backend",
-        "level": 5
+        "level": 5,
+        "description": "Server-side design: endpoints, services, and data flow."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -364,22 +413,26 @@
       {
         "key": "data-engineering",
         "label": "Data Engineering",
-        "level": 5
+        "level": 5,
+        "description": "Pipelines, schemas, and data quality."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -408,22 +461,26 @@
       {
         "key": "backend",
         "label": "Backend",
-        "level": 5
+        "level": 5,
+        "description": "Server-side design: endpoints, services, and data flow."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -452,17 +509,20 @@
       {
         "key": "prompt-engineering",
         "label": "Prompt Engineering",
-        "level": 5
+        "level": 5,
+        "description": "Writing prompts that finish in a handful of calls."
       },
       {
         "key": "model-eval",
         "label": "Model Evaluation",
-        "level": 4
+        "level": 4,
+        "description": "Evaluating LLM behavior, prompts, and outputs."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 3
+        "level": 3,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -491,17 +551,26 @@
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 5
+        "level": 5,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
+      },
+      {
+        "key": "migration",
+        "label": "Migration",
+        "level": 3,
+        "description": "Moving systems and data without breaking them."
       }
     ],
     "permissions": [
@@ -530,22 +599,26 @@
       {
         "key": "devops",
         "label": "DevOps",
-        "level": 5
+        "level": 5,
+        "description": "Deployments, services, systemd, and keeping jnet1 healthy."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -574,22 +647,26 @@
       {
         "key": "onboarding",
         "label": "Onboarding",
-        "level": 5
+        "level": 5,
+        "description": "Bringing new people and agents up to speed."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -618,22 +695,26 @@
       {
         "key": "documentation",
         "label": "Documentation",
-        "level": 5
+        "level": 5,
+        "description": "Writing docs that match the live system."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 5
+        "level": 5,
+        "description": "Clear, direct prose for users and the team."
       },
       {
         "key": "editing",
         "label": "Editing",
-        "level": 4
+        "level": 4,
+        "description": "Tightening copy and catching errors."
       },
       {
         "key": "research",
         "label": "Research",
-        "level": 3
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       }
     ],
     "permissions": [
@@ -661,22 +742,26 @@
       {
         "key": "security",
         "label": "Security",
-        "level": 5
+        "level": 5,
+        "description": "Threats, auth, secrets handling, and safe defaults."
       },
       {
         "key": "debugging",
         "label": "Debugging",
-        "level": 4
+        "level": 4,
+        "description": "Tracing a failure to its root cause from logs, code, and live state."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "testing",
         "label": "Testing",
-        "level": 4
+        "level": 4,
+        "description": "Writing and running tests; verifying a fix through the real call path."
       }
     ],
     "permissions": [
@@ -705,17 +790,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
@@ -742,17 +830,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
@@ -777,19 +868,22 @@
     "provider": "deepinfra",
     "skills": [
       {
-        "key": "research",
-        "label": "Research",
-        "level": 4
-      },
-      {
         "key": "writing",
         "label": "Writing",
-        "level": 4
+        "level": 5,
+        "description": "Clear, direct prose for users and the team."
       },
       {
-        "key": "project-mgmt",
-        "label": "Project Management",
-        "level": 3
+        "key": "editing",
+        "label": "Editing",
+        "level": 4,
+        "description": "Tightening copy and catching errors."
+      },
+      {
+        "key": "research",
+        "label": "Research",
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       }
     ],
     "permissions": [
@@ -801,9 +895,10 @@
       "repo_read",
       "room_read",
       "toolchest_search",
-      "toolchest_call"
+      "toolchest_call",
+      "stage_patch"
     ],
-    "memoryMethod": "namespaces"
+    "memoryMethod": "ledger"
   },
   {
     "id": "agent-reality-checker",
@@ -816,17 +911,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
@@ -853,17 +951,20 @@
       {
         "key": "writing",
         "label": "Writing",
-        "level": 5
+        "level": 5,
+        "description": "Clear, direct prose for users and the team."
       },
       {
         "key": "editing",
         "label": "Editing",
-        "level": 4
+        "level": 4,
+        "description": "Tightening copy and catching errors."
       },
       {
         "key": "research",
         "label": "Research",
-        "level": 3
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       }
     ],
     "permissions": [
@@ -889,19 +990,22 @@
     "provider": "deepinfra",
     "skills": [
       {
-        "key": "research",
-        "label": "Research",
-        "level": 4
-      },
-      {
         "key": "writing",
         "label": "Writing",
-        "level": 4
+        "level": 5,
+        "description": "Clear, direct prose for users and the team."
       },
       {
-        "key": "project-mgmt",
-        "label": "Project Management",
-        "level": 3
+        "key": "editing",
+        "label": "Editing",
+        "level": 4,
+        "description": "Tightening copy and catching errors."
+      },
+      {
+        "key": "research",
+        "label": "Research",
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       }
     ],
     "permissions": [
@@ -913,9 +1017,10 @@
       "repo_read",
       "room_read",
       "toolchest_search",
-      "toolchest_call"
+      "toolchest_call",
+      "stage_patch"
     ],
-    "memoryMethod": "namespaces"
+    "memoryMethod": "ledger"
   },
   {
     "id": "agent-ceo-assistant",
@@ -928,17 +1033,20 @@
       {
         "key": "project-mgmt",
         "label": "Project Management",
-        "level": 5
+        "level": 5,
+        "description": "Plans, deadlines, and keeping work moving."
       },
       {
         "key": "orchestration",
         "label": "Orchestration",
-        "level": 4
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 3
+        "level": 3,
+        "description": "Clear, direct prose for users and the team."
       }
     ],
     "permissions": [
@@ -967,17 +1075,20 @@
       {
         "key": "project-mgmt",
         "label": "Project Management",
-        "level": 5
+        "level": 5,
+        "description": "Plans, deadlines, and keeping work moving."
       },
       {
         "key": "orchestration",
         "label": "Orchestration",
-        "level": 4
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 3
+        "level": 3,
+        "description": "Clear, direct prose for users and the team."
       }
     ],
     "permissions": [
@@ -1004,19 +1115,22 @@
     "provider": "deepinfra",
     "skills": [
       {
-        "key": "research",
-        "label": "Research",
-        "level": 4
+        "key": "project-mgmt",
+        "label": "Project Management",
+        "level": 5,
+        "description": "Plans, deadlines, and keeping work moving."
+      },
+      {
+        "key": "orchestration",
+        "label": "Orchestration",
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 4
-      },
-      {
-        "key": "project-mgmt",
-        "label": "Project Management",
-        "level": 3
+        "level": 3,
+        "description": "Clear, direct prose for users and the team."
       }
     ],
     "permissions": [
@@ -1028,9 +1142,11 @@
       "repo_read",
       "room_read",
       "toolchest_search",
-      "toolchest_call"
+      "toolchest_call",
+      "stage_patch",
+      "shell"
     ],
-    "memoryMethod": "namespaces"
+    "memoryMethod": "self-model"
   },
   {
     "id": "agent-reviewer",
@@ -1043,22 +1159,26 @@
       {
         "key": "review",
         "label": "Review",
-        "level": 5
+        "level": 5,
+        "description": "Final-check review: correctness, completeness, and whether the work matches the job."
       },
       {
         "key": "code-review",
         "label": "Code Review",
-        "level": 4
+        "level": 4,
+        "description": "Reading diffs and code for correctness, blast radius, and minimal-change discipline."
       },
       {
         "key": "ethics",
         "label": "Ethics",
-        "level": 4
+        "level": 4,
+        "description": "Fairness, honesty, and doing right by users."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       }
     ],
     "permissions": [
@@ -1088,22 +1208,26 @@
       {
         "key": "orchestration",
         "label": "Orchestration",
-        "level": 5
+        "level": 5,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "triage",
         "label": "Triage",
-        "level": 5
+        "level": 5,
+        "description": "Reading the Build Room, sorting what needs assigning from what is blocked or gated."
       },
       {
         "key": "project-mgmt",
         "label": "Project Management",
-        "level": 4
+        "level": 4,
+        "description": "Plans, deadlines, and keeping work moving."
       },
       {
         "key": "review",
         "label": "Review",
-        "level": 4
+        "level": 4,
+        "description": "Final-check review: correctness, completeness, and whether the work matches the job."
       }
     ],
     "permissions": [
@@ -1135,17 +1259,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
@@ -1172,17 +1299,20 @@
       {
         "key": "security",
         "label": "Security",
-        "level": 5
+        "level": 5,
+        "description": "Threats, auth, secrets handling, and safe defaults."
       },
       {
         "key": "research",
         "label": "Research",
-        "level": 3
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "devops",
         "label": "DevOps",
-        "level": 3
+        "level": 3,
+        "description": "Deployments, services, systemd, and keeping jnet1 healthy."
       }
     ],
     "permissions": [
@@ -1211,17 +1341,20 @@
       {
         "key": "project-mgmt",
         "label": "Project Management",
-        "level": 5
+        "level": 5,
+        "description": "Plans, deadlines, and keeping work moving."
       },
       {
         "key": "orchestration",
         "label": "Orchestration",
-        "level": 4
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 3
+        "level": 3,
+        "description": "Clear, direct prose for users and the team."
       }
     ],
     "permissions": [
@@ -1250,17 +1383,20 @@
       {
         "key": "triage",
         "label": "Triage",
-        "level": 5
+        "level": 5,
+        "description": "Reading the Build Room, sorting what needs assigning from what is blocked or gated."
       },
       {
         "key": "orchestration",
         "label": "Orchestration",
-        "level": 4
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "review",
         "label": "Review",
-        "level": 3
+        "level": 3,
+        "description": "Final-check review: correctness, completeness, and whether the work matches the job."
       }
     ],
     "permissions": [
@@ -1287,17 +1423,20 @@
       {
         "key": "research",
         "label": "Research",
-        "level": 5
+        "level": 5,
+        "description": "Finding real answers from live sources and verifying them."
       },
       {
         "key": "fact-checking",
         "label": "Fact-Checking",
-        "level": 4
+        "level": 4,
+        "description": "Checking claims against code, tree, git history, and the live surface."
       },
       {
         "key": "data-analysis",
         "label": "Data Analysis",
-        "level": 3
+        "level": 3,
+        "description": "Turning usage, finance, and product data into answers."
       }
     ],
     "permissions": [
@@ -1324,17 +1463,20 @@
       {
         "key": "writing",
         "label": "Writing",
-        "level": 5
+        "level": 5,
+        "description": "Clear, direct prose for users and the team."
       },
       {
         "key": "editing",
         "label": "Editing",
-        "level": 4
+        "level": 4,
+        "description": "Tightening copy and catching errors."
       },
       {
         "key": "research",
         "label": "Research",
-        "level": 3
+        "level": 3,
+        "description": "Finding real answers from live sources and verifying them."
       }
     ],
     "permissions": [
@@ -1362,17 +1504,20 @@
       {
         "key": "compliance",
         "label": "Compliance",
-        "level": 5
+        "level": 5,
+        "description": "Rules, audits, and staying inside them."
       },
       {
         "key": "review",
         "label": "Review",
-        "level": 4
+        "level": 4,
+        "description": "Final-check review: correctness, completeness, and whether the work matches the job."
       },
       {
         "key": "ethics",
         "label": "Ethics",
-        "level": 4
+        "level": 4,
+        "description": "Fairness, honesty, and doing right by users."
       }
     ],
     "permissions": [
@@ -1399,17 +1544,20 @@
       {
         "key": "project-mgmt",
         "label": "Project Management",
-        "level": 5
+        "level": 5,
+        "description": "Plans, deadlines, and keeping work moving."
       },
       {
         "key": "orchestration",
         "label": "Orchestration",
-        "level": 4
+        "level": 4,
+        "description": "Running a fleet: assigning work, sequencing stages, unblocking stuck jobs."
       },
       {
         "key": "writing",
         "label": "Writing",
-        "level": 3
+        "level": 3,
+        "description": "Clear, direct prose for users and the team."
       }
     ],
     "permissions": [
