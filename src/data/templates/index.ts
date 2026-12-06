@@ -31,7 +31,7 @@ import {
   SENIORITY_ORDER,
   SENIORITY_PREFIX,
   SENIORITY_PROMPT,
-from './seniority';
+} from './seniority';
 
 import { engineeringTemplates } from './engineering';
 import { designTemplates } from './design';

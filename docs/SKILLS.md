@@ -12,7 +12,7 @@ cosmetic one. This note records both, the defect, and the fix.
 - This is the vocabulary the **creation wizard**, the **SkillPicker**, the
   **15 bundles** (`bundles.ts`) and the **prompt composer**
   (`lib/agentPrompt.ts`) all speak.
-- Bundles are release-gated: `src/data/library/bundleReleases.ts`` holds a
+- Bundles are release-gated: `src/data/library/bundleReleases.ts` holds a
   fingerprint per bundle and `skillLibrary.test.ts` fails if a bundle or one
   of its skills changes without a new release entry. **Do not edit this
   registry to make another vocabulary fit** — you would break the release
@@ -55,7 +55,7 @@ One module that knows **both** vocabularies and never invents a skill:
 - `FLEET_SKILLS` — the 53 catalog skills, copied **verbatim** from
   `skills-catalog.json` (key, label, description).
 - `resolveSkillKey(key)` — resolves a key from **either** vocabulary and
-  reports where it came from: `'registry'`, `'fleet'`, or `'unknown'. An
+  reports where it came from: `'registry'`, `'fleet'`, or `'unknown'`. An
   unknown key still gets a title-cased name, but it is labelled `unknown`
   rather than passed off as a real skill.
 - `isFleetSkillKey` / `getFleetSkill` — the small helpers.
