@@ -21,6 +21,7 @@ import {
   type RunnerState,
 } from './runner-lib';
 import { currentStage, resumeJob } from '../src/lib/jobs';
+import { reconcileStageGates } from './stage-gate';
 import {
   assertNotCreditRefusal,
   creditExhaustedProviders,
@@ -129,9 +130,26 @@ export async function processDueWithRhythm(
   };
   const out = await processDue(state, now, wrapped);
 
+  // Stage gates: processDue advances a job the moment a dispatch returns, so
+  // a gated stage whose deliverable is not actually there (implement with no
+  // patch staged, a stub design/build/document reply, an upgrade command that
+  // pushed nothing) is demoted here — the run is marked failed with the
+  // gate's reason and the job's stage pointer moves back so it retries. This
+  // is the mechanical check the prompt stages were missing; see
+  // docs/PATCH_GATE.md.
+  const gateLines = reconcileStageGates(out.state, nowMs);
+  for (const line of gateLines) {
+    deps.log(line);
+    try {
+      deps.onRhythmEvent?.('stage_gate', { line });
+    } catch {
+      // Telemetry never breaks the tick.
+    }
+  }
+
   const byId = new Map(out.state.jobs.map((j) => [j.id, j]));
   const restored = originalOrder.map((id) => byId.get(id)).filter((j): j is NonNullable<typeof j> => Boolean(j));
   for (const j of out.state.jobs) if (!originalOrder.includes(j.id)) restored.push(j);
   out.state.jobs = restored;
-  return { ...out, fired: [...events.map((e) => e.line), ...out.fired] };
+  return { ...out, fired: [...events.map((e) => e.line), ...gateLines, ...out.fired] };
 }
