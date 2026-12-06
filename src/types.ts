@@ -63,6 +63,12 @@ export interface Agent {
   endpointUrl: string;
   /** Model identifier — whatever your server expects (gpt-4o, llama3.1:70b, ...). */
   model: string;
+  /**
+   * Provider id the runner dispatches this agent through (e.g. `deepinfra`).
+   * Present only on agents that came from the live runner; absent on
+   * hand-made ones, which use the workspace's own provider setting.
+   */
+  provider?: string;
   /** System prompt / operating instructions for this agent. */
   systemPrompt: string;
   /** Skills derived from the template this agent came from. */
