@@ -455,8 +455,8 @@ describe('stage_patch', () => {
 });
 
 describe('dispatch deadline', () => {
-  it('gives the tool loop 320s (Jesse, Nov 26, 2026 — was 57s)', () => {
-    expect(endpoint.DISPATCH_DEADLINE_MS).toBe(320_000);
+  it('gives the tool loop 590s (Jesse, Dec 7, 2026 — was 320s; the runner abort moved 330s -> 600s Dec 4 and the deadline never followed, so every dispatch died at 320s)', () => {
+    expect(endpoint.DISPATCH_DEADLINE_MS).toBe(590_000);
   });
 });
 

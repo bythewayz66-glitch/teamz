@@ -231,9 +231,14 @@ const MODEL =
 // Anonymous tier: ~1 reply / 45s per IP. Keep a safety margin. Keyed
 // requests are billed, not subject to the anonymous per-IP window.
 const MIN_GAP_MS = KEYED ? 0 : 50_000;
-// The runner aborts a dispatch after 330s; the loop must be done and the
-// HTTP response flushed before that. 320s leaves ~10s of margin.
-export const DISPATCH_DEADLINE_MS = 320_000;
+// The runner aborts a dispatch after 600s (DISPATCH_TIMEOUT_MS in
+// runner-lib.ts, raised 330s -> 600s Dec 4 2026); the loop must be done
+// and the HTTP response flushed before that. 590s leaves ~10s of margin.
+// Jesse, Dec 7 2026: the old 320s deadline (set Nov 26, when the runner
+// aborted at 330s) was never raised with it, so every dispatch died at
+// 320s with "no time left in dispatch budget" and no job ever finished
+// a cycle — last ok stage run Dec 4 19:08 MST.
+export const DISPATCH_DEADLINE_MS = 590_000;
 // Cap on any single upstream call. The loop tightens this per call to
 // whatever time is left to the deadline.
 const UPSTREAM_TIMEOUT_MS = 45_000;
