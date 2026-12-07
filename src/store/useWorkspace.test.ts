@@ -48,3 +48,59 @@ describe('mergeRunnerAgents — Build Room holds the whole live fleet', () => {
     expect(new Set(nextRoom.agentIds).size).toBe(nextRoom.agentIds.length);
   });
 });
+
+// The sidebar's "N agents · N working · N active 24h" line reads agent.status.
+// Before this, mergeRunnerAgents never touched status, so the counts froze at
+// whatever the first load produced and a newly-seen agent read `offline`
+// until a reload. These pin the activity map through the merge.
+describe('mergeRunnerAgents — status comes from the runner activity map', () => {
+  const act = (id: string, status: 'busy' | 'online' | 'offline') => ({
+    agentId: id,
+    status,
+    inFlight: status === 'busy' ? 1 : 0,
+    lastRunAt: status === 'offline' ? null : 1_000,
+    runs24h: status === 'offline' ? 0 : 1,
+    ok24h: status === 'offline' ? 0 : 1,
+    failed24h: 0,
+  });
+
+  it('overwrites a stale status with the runner\'s reading', () => {
+    const prev = structuredClone(seedState);
+    // Seed: scout online, pixel busy, sage offline.
+    const activity = new Map([
+      ['agent-scout', act('agent-scout', 'busy')],
+      ['agent-pixel', act('agent-pixel', 'offline')],
+      ['agent-sage', act('agent-sage', 'online')],
+    ]);
+    const serverAgents: RunnerAgentSummary[] = [
+      { id: 'agent-scout', name: 'Scout', endpointUrl: 'http://127.0.0.1:8897/chat' },
+      { id: 'agent-pixel', name: 'Pixel', endpointUrl: 'http://127.0.0.1:8897/chat' },
+      { id: 'agent-sage', name: 'Sage', endpointUrl: 'http://127.0.0.1:8897/chat' },
+    ];
+    const next = mergeRunnerAgents(prev, serverAgents, activity);
+    const byId = new Map(next.agents.map((a) => [a.id, a]));
+    expect(byId.get('agent-scout')!.status).toBe('busy');
+    expect(byId.get('agent-pixel')!.status).toBe('offline');
+    expect(byId.get('agent-sage')!.status).toBe('online');
+  });
+
+  it('gives a newly-seen agent its real status, not a default', () => {
+    const prev = structuredClone(seedState);
+    const activity = new Map([['agent-newcomer', act('agent-newcomer', 'busy')]]);
+    const next = mergeRunnerAgents(
+      prev,
+      [{ id: 'agent-newcomer', name: 'Newcomer', endpointUrl: 'http://127.0.0.1:8897/chat' }],
+      activity,
+    );
+    expect(next.agents.find((a) => a.id === 'agent-newcomer')!.status).toBe('busy');
+  });
+
+  it('leaves status alone when no activity map is supplied', () => {
+    const prev = structuredClone(seedState);
+    const before = prev.agents.find((a) => a.id === 'agent-scout')!.status;
+    const next = mergeRunnerAgents(prev, [
+      { id: 'agent-scout', name: 'Scout', endpointUrl: 'http://127.0.0.1:8897/chat' },
+    ]);
+    expect(next.agents.find((a) => a.id === 'agent-scout')!.status).toBe(before);
+  });
+});
