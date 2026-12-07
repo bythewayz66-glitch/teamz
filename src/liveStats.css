@@ -1,0 +1,97 @@
+/* ==========================================================================
+   Live stats bar — the runner's real numbers, under the site nav.
+   Every value comes from lib/liveStats; this file only styles them.
+   ========================================================================== */
+
+.live-stats {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  flex-wrap: wrap;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-rail) 70%, transparent);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.live-stats.is-stale {
+  border-bottom-style: dashed;
+  border-bottom-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+}
+
+.live-stat {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  padding: 8px 14px;
+  border: 0;
+  border-right: 1px solid var(--line-soft);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.live-stat b {
+  font: 600 0.95rem var(--mono);
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.live-stat b.is-ok { color: var(--green); }
+.live-stat b.is-warn { color: var(--amber); }
+.live-stat b.is-bad { color: var(--red); }
+.live-stat b.is-mute { color: var(--text-mute); }
+
+.live-stat span {
+  font: 500 0.66rem var(--mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-mute);
+}
+
+.live-stat.is-link {
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.live-stat.is-link:hover,
+.live-stat.is-link:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.live-stat.is-link:hover b { color: var(--accent); }
+
+.live-stats-age {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  padding: 0 4px 0 14px;
+  font: 500 0.68rem var(--mono);
+  color: var(--text-mute);
+  white-space: nowrap;
+}
+
+.live-stats.is-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  font: 500 0.75rem var(--mono);
+  color: var(--text-dim);
+}
+
+.live-stats-lead { color: var(--text-dim); }
+.live-stats-note { color: var(--text-mute); }
+
+@media (max-width: 860px) {
+  .live-stats { padding: 0 8px; }
+  .live-stat { padding: 7px 10px; }
+  .live-stats-age { display: none; }
+}

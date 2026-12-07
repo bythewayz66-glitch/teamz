@@ -127,7 +127,14 @@ export function Sidebar({
   const channels = conversations.filter((c) => c.kind === 'channel');
   const directs = conversations.filter((c) => c.kind === 'direct');
 
-  const onlineCount = agents.filter((a) => a.status !== 'offline').length;
+  /**
+   * Real activity, not a constant. `agent.status` is derived from the runner's
+   * own run records (see `lib/liveStats`): busy = a dispatch is open, online =
+   * ran in the last 24h, offline = neither. The old build hardcoded every
+   * agent to `online`, so this line always read "16 agents · 16 live".
+   */
+  const workingCount = agents.filter((a) => a.status === 'busy').length;
+  const activeCount = agents.filter((a) => a.status !== 'offline').length;
 
   const renderAgent = (agent: Agent) => {
     const direct = directs.find((c) => c.agentIds[0] === agent.id);
@@ -150,7 +157,7 @@ export function Sidebar({
               </span>
               <span className="agent-meta">
                 <StatusDot status={agent.status} size={6} />
-                {agent.status === 'online' ? 'Online' : agent.status === 'busy' ? 'Busy' : 'Offline'}
+                {agent.status === 'busy' ? 'Working' : agent.status === 'online' ? 'Active 24h' : 'Idle'}
                 <span className="dot-sep">·</span>
                 <span className="agent-model">
                   {agent.origin?.role ?? agent.model}
@@ -255,7 +262,9 @@ export function Sidebar({
         </div>
         <div className="brand-copy">
           <strong>teamz</strong>
-          <span>{agents.length} agents · {onlineCount} live</span>
+          <span>
+            {agents.length} agents · {workingCount} working · {activeCount} active 24h
+          </span>
         </div>
         <button
           ref={closeBtnRef}

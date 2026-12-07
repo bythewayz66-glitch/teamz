@@ -20,6 +20,7 @@
 
 import type { Agent, AgentSkill, Conversation, Message, WorkspaceState } from '../types';
 import type { RunnerAgentSummary, RunnerChannelMessage, RunnerStateSummary } from '../api/runnerState';
+import { buildAgentActivity, type AgentActivity } from './liveStats';
 
 /** The one channel the runner actually writes into. */
 export const BUILD_ROOM_ID = 'conv-build-room';
@@ -69,16 +70,28 @@ export function browserEndpointUrl(serverUrl: string): string {
  * carries them since the settings-drawer fix). An agent whose record has no
  * prompt reports an empty one - the drawer says so rather than inventing
  * instructions for a live agent.
+ *
+ * `status` is NOT a constant. It used to be hardcoded `'online'`, which made
+ * the sidebar print "16 agents \u00b7 16 live" for a fleet where most agents had
+ * not run in a day. It now comes from the runner's own run records via
+ * `buildAgentActivity`: busy while a dispatch is open, online if it ran in the
+ * last 24h, offline otherwise. With no activity map (a caller that has not
+ * built one) the agent is `offline`, never a claimed `online`.
  */
-export function agentFromRunner(s: RunnerAgentSummary, now: number): Agent {
+export function agentFromRunner(
+  s: RunnerAgentSummary,
+  now: number,
+  activity?: Map<string, AgentActivity>,
+): Agent {
   const id = s.id;
   const h = hash(id);
+  const act = activity?.get(id);
   return {
     id,
     name: s.name || id,
     emoji: EMOJI[h % EMOJI.length],
     accent: ACCENTS[h % ACCENTS.length],
-    status: 'online',
+    status: act ? act.status : 'offline',
     endpointUrl: browserEndpointUrl(s.endpointUrl ?? ''),
     model: s.model || '',
     systemPrompt: s.systemPrompt ?? '',
@@ -138,7 +151,10 @@ export function messageFromRunner(m: RunnerChannelMessage): Message {
  * unreachable runner.
  */
 export function buildLiveWorkspace(runner: RunnerStateSummary, now: number): WorkspaceState | null {
-  const agents = runner.agents.filter((a) => a && a.id).map((a) => agentFromRunner(a, now));
+  const activity = buildAgentActivity(runner, now);
+  const agents = runner.agents
+    .filter((a) => a && a.id)
+    .map((a) => agentFromRunner(a, now, activity));
   if (agents.length === 0) return null;
 
   const messages: Record<string, Message[]> = { [BUILD_ROOM_ID]: [] };
