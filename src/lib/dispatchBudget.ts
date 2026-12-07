@@ -23,8 +23,8 @@
  * `TEAMZ_DAILY_DISPATCH_CAP` in scripts/runner.ts).
  */
 
-/** Default cap: a safety margin under the anonymous tier's 100/day. */
-export const DEFAULT_DAILY_DISPATCH_CAP = 90;
+/** Default cap: 190/day (Jesse, Dec 7, 2026 — was 90, a safety margin under the anonymous tier's 100/day). The fleet runs on keyed DeepInfra, which has no per-IP daily cap, and 90 starved the machine mid-day (Dec 7: 91/90 by 03:36 MST, nothing could dispatch). */
+export const DEFAULT_DAILY_DISPATCH_CAP = 190;
 
 /** The persisted daily counter. */
 export interface DispatchBudgetState {

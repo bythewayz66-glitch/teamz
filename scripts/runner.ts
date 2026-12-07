@@ -407,10 +407,11 @@ const PATCH_DIR = process.env.PATCH_DIR ?? '/var/lib/teamz-runner/patches';
 const MEM20_ROOT = process.env.MEM20_ROOT ?? '/opt/mem20';
 /**
  * Daily dispatch budget (Dec 6, 2026): the hard ceiling on upstream
- * model calls per UTC day. Default 90 — a safety margin under the
- * anonymous Pollinations tier's 100 replies/day. With a Pollinations
- * API key the provider has no per-IP daily cap, so raise this (e.g.
- * TEAMZ_DAILY_DISPATCH_CAP=2000). A non-numeric or negative value falls
+ * model calls per UTC day. Default 190 — raised from 90 by Jesse,
+ * Dec 7, 2026, after the 90 cap starved the machine mid-day (91/90
+ * by 03:36 MST). With a Pollinations API key the provider has no
+ * per-IP daily cap, so raise this further with e.g.
+ * TEAMZ_DAILY_DISPATCH_CAP=2000. A non-numeric or negative value falls
  * back to the default rather than disabling the governor.
  */
 const DAILY_DISPATCH_CAP = (() => {
