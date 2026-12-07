@@ -16,6 +16,7 @@ import {
   parseRate,
   recordUsageDay,
   type CostRate,
+  type UsageDay,
   type UsageLedger,
 } from '../lib/usageLedger';
 
@@ -55,6 +56,12 @@ export interface Operations {
   runner: RunnerSnapshot | null;
   /** True when the last poll failed and `runner` is a saved copy. */
   stale: boolean;
+  /**
+   * Today's token totals as `GET /usage` last reported them, or null when
+   * that endpoint has not answered. Kept separate from the ledger: the ledger
+   * is this browser's history, this is the runner's own count for today.
+   */
+  usageDay: UsageDay | null;
   ledger: UsageLedger;
   rate: CostRate | null;
   setRate: (rate: CostRate | null) => void;
@@ -63,6 +70,7 @@ export interface Operations {
 export function useOperations(): Operations {
   const [runner, setRunner] = useState<RunnerSnapshot | null>(loadSnapshot);
   const [stale, setStale] = useState(true);
+  const [usageDay, setUsageDay] = useState<UsageDay | null>(null);
   const [ledger, setLedger] = useState<UsageLedger>(() => {
     try {
       return parseLedger(localStorage.getItem(LEDGER_KEY));
@@ -102,6 +110,7 @@ export function useOperations(): Operations {
       fetchUsageDay()
         .then((day) => {
           if (cancelled || !day) return;
+          setUsageDay(day);
           setLedger((prev) => {
             const next = recordUsageDay(prev, day);
             if (next !== prev) save(LEDGER_KEY, next);
@@ -130,5 +139,5 @@ export function useOperations(): Operations {
     }
   }, []);
 
-  return { runner, stale, ledger, rate, setRate };
+  return { runner, stale, usageDay, ledger, rate, setRate };
 }
