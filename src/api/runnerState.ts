@@ -87,6 +87,12 @@ export interface RunnerStateSummary {
   approvals: ApprovalRequest[];
   agents: RunnerAgentSummary[];
   channelMessages: RunnerChannelMessage[];
+  /**
+   * Provider rate-limit rescues the runner recorded (it keeps the newest 20).
+   * Optional: an endpoint that predates the field simply omits it, and the
+   * stats bar then reports no rescues rather than inventing a count.
+   */
+  rateLimitRescues?: unknown[];
   fetchedAt: number;
 }
 
@@ -428,6 +434,7 @@ export async function fetchRunnerState(): Promise<RunnerStateSummary> {
           .map(normalizeChannelMessage)
           .filter((m): m is RunnerChannelMessage => m !== null)
       : [],
+    rateLimitRescues: Array.isArray(r.rateLimitRescues) ? r.rateLimitRescues : [],
     fetchedAt: Date.now(),
   };
 }
