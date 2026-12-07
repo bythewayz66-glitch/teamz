@@ -447,7 +447,11 @@ describe('run-patch-tests.py — the allowlisted test runner', () => {
       newText: "export const GATED_STAGES: readonly JobStage[] = ['release', 'advertise', 'sell']; // check",
       message: 'governance check',
     });
-    const { code, out } = runScript(path, process.cwd());
+    // NOTE: --evidence-dir must point at a temp dir — the script's
+    // default (/var/lib/teamz-runner/patch-tests) does not exist in CI
+    // and the runner cannot create it, so the script dies on the
+    // evidence write before it ever prints a marker.
+    const { code, out } = runScript(path, process.cwd(), ['--evidence-dir', tmpDir()]);
     expect(out).toContain('TESTS PASS job-governance-check');
     expect(code).toBe(0);
   }, 60_000);
@@ -466,7 +470,7 @@ describe('run-patch-tests.py — the allowlisted test runner', () => {
       newText: 'After the week, the cron entry is deleted.',
       message: 'docs check',
     });
-    const { code, out } = runScript(path, process.cwd());
+    const { code, out } = runScript(path, process.cwd(), ['--evidence-dir', tmpDir()]);
     expect(code).toBe(0);
     expect(out).toContain('TESTS PASS job-docs-check docs-only, no code');
   });
@@ -484,7 +488,7 @@ describe('run-patch-tests.py — the allowlisted test runner', () => {
       newText: 'export function reapOrphansOnDisk(path: string, nowMs: number): RhythmEvent[] { // check',
       message: 'runner check',
     });
-    const { code, out } = runScript(path, process.cwd());
+    const { code, out } = runScript(path, process.cwd(), ['--evidence-dir', tmpDir()]);
     expect(code).toBe(1);
     expect(out).toContain('TESTS FAIL job-runner-check');
     expect(out).toContain('no test command configured for scripts/runner-tick.ts');
