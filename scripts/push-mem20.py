@@ -23,13 +23,16 @@ for each patch:
      path that stays inside /opt/mem20, and a one-line message.
      Blocked, always: .github/ and .git/ paths, requirements.txt (the
      starlette cap lives there — Jesse decides that one), anything under
-     secrets/, and *.env files.
+     secrets/, and *.env files. The table is NOT defined here: it is
+     generated from `src/lib/blockedPathGuard.ts` into
+     `blocked-paths.generated.json` next to this file, so this script,
+     `stage_patch`, and the mechanical gate all read one table.
   3. The runner state shows the job sitting on its push stage
      ('upgrade') AND a live approval for that job + stage: approved,
-     decidedBy 'reviewer', not yet consumed. The runner's governance
-     gate is the primary enforcement; this is the on-disk re-check —
-     the runner persists state before the gated command stage runs, so
-     the approval is on disk by the time this script reads it.
+     decidedBy 'reviewer', not yet consumed, not expired. The runner's
+     governance gate is the primary enforcement; this is the on-disk
+     re-check — the runner persists state before the gated command stage
+     runs, so the approval is on disk by the time this script reads it.
   4. The repo is on branch main, the tree is clean, and HEAD equals
      origin/main (fetched first) — a moved remote means re-sync first.
      Re-checked for EVERY patch in the batch, since each push moves HEAD.
@@ -72,10 +75,56 @@ MAX_NEW_TEXT_CHARS = 5000
 MAX_MESSAGE_CHARS = 200
 GIT_TIMEOUT_S = 60
 
-BLOCKED_PREFIXES = (".github/", ".git/")
-BLOCKED_NAMES = {"requirements.txt"}
-BLOCKED_SEGMENTS = {"secrets", ".git"}
-BLOCKED_SUFFIXES = (".env",)
+# The blocked-path table is NOT defined here. `src/lib/blockedPathGuard.ts`
+# is the single source; `npm run build:blocked-paths` writes
+# `blocked-paths.generated.json` next to this file, and the mechanical gate
+# and `stage_patch` read the same table. The dict below is only the
+# fallback for a single-file deploy that ships this script without the JSON
+# (the sudoers rule names one file, so that deploy shape is real). It is not
+# a second source of truth: `src/lib/blockedPathGuard.test.ts` asserts this
+# fallback equals the constants, so drift is a red test, not a silent gap.
+BLOCKED_PATHS_JSON = Path(__file__).resolve().parent / "blocked-paths.generated.json"
+BLOCKED_PATHS_FALLBACK = {
+    "version": 1,
+    "prefixes": [".github/", ".git/"],
+    "files": ["requirements.txt"],
+    "segments": ["secrets", ".git"],
+    "suffixes": [".env"],
+}
+
+
+def load_blocked_paths():
+    """The blocked-path table, from the generated JSON when it is present.
+
+    A missing JSON is not an error: the fallback is the same table, and
+    refusing to push because a build artefact is absent would take the
+    governed path down for a packaging mistake. A JSON that is present but
+    malformed IS an error — a corrupt table must be loud, never silently
+    replaced by a possibly older fallback.
+    """
+    try:
+        raw = BLOCKED_PATHS_JSON.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return BLOCKED_PATHS_FALLBACK
+    except OSError as err:
+        raise RuntimeError(f"cannot read {BLOCKED_PATHS_JSON.name}: {err}")
+    try:
+        table = json.loads(raw)
+    except ValueError as err:
+        raise RuntimeError(f"{BLOCKED_PATHS_JSON.name} is not valid JSON: {err}")
+    for key in ("prefixes", "files", "segments", "suffixes"):
+        if not isinstance(table.get(key), list) or not all(
+            isinstance(v, str) for v in table[key]
+        ):
+            raise RuntimeError(f"{BLOCKED_PATHS_JSON.name}: bad {key!r} list")
+    return table
+
+
+BLOCKED = load_blocked_paths()
+BLOCKED_PREFIXES = tuple(BLOCKED["prefixes"])
+BLOCKED_NAMES = set(BLOCKED["files"])
+BLOCKED_SEGMENTS = set(BLOCKED["segments"])
+BLOCKED_SUFFIXES = tuple(BLOCKED["suffixes"])
 
 JOB_ID_RE = re.compile(r"^job-[a-z0-9][a-z0-9-]*$")
 GIT_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LC_ALL": "C"}
@@ -210,6 +259,7 @@ def find_live_approval(job_id):
             and approval.get("status") == "approved"
             and approval.get("decidedBy") == "reviewer"
             and approval.get("consumedAt") is None
+            and not approval.get("expiredAt")
         ):
             return approval.get("id")
     return None
