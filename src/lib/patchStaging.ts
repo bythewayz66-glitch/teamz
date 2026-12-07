@@ -32,6 +32,14 @@
  * paths) so the gate cannot pass something the push path would refuse.
  */
 
+import {
+  BLOCKED_FILES,
+  BLOCKED_PREFIXES,
+  BLOCKED_SEGMENTS,
+  BLOCKED_SUFFIXES,
+  isPathBlocked,
+} from './blockedPathGuard';
+
 /** The patch JSON `stage_patch` writes to `<patchDir>/<jobId>.json`. */
 export interface StagedPatch {
   jobId: string;
@@ -63,11 +71,18 @@ export const DEFAULT_PATCH_LIMITS: PatchLimits = {
   maxChangedLines: 50,
 };
 
-/** Paths a staged patch may never touch — same list as stage_patch. */
-export const PATCH_BLOCKED_PREFIXES: readonly string[] = ['.github/', '.git/'];
-export const PATCH_BLOCKED_NAMES: readonly string[] = ['requirements.txt'];
-export const PATCH_BLOCKED_SEGMENTS: readonly string[] = ['secrets', '.git'];
-export const PATCH_BLOCKED_SUFFIXES: readonly string[] = ['.env'];
+/**
+ * Paths a staged patch may never touch — same list as stage_patch.
+ *
+ * These are re-exports of the single source in `blockedPathGuard.ts`, kept
+ * under their old names so existing callers and tests do not change. They
+ * are not a second table: editing them here is impossible, and the guard's
+ * own test asserts the generated JSON and both non-TS consumers agree.
+ */
+export const PATCH_BLOCKED_PREFIXES: readonly string[] = BLOCKED_PREFIXES;
+export const PATCH_BLOCKED_NAMES: readonly string[] = BLOCKED_FILES;
+export const PATCH_BLOCKED_SEGMENTS: readonly string[] = BLOCKED_SEGMENTS;
+export const PATCH_BLOCKED_SUFFIXES: readonly string[] = BLOCKED_SUFFIXES;
 
 /** Why a patch was refused. Stable codes so callers can branch on them. */
 export type PatchRejectionCode =
@@ -93,20 +108,14 @@ export type PatchVerdict =
 const JOB_ID_RE = /^job-[a-z0-9][a-z0-9-]*$/;
 
 /**
- * Is this repo-relative path one the push path refuses? Mirrors
- * `pathBlocked` in agent.mjs: blocked prefixes, exact names, any path
- * segment, and suffixes. A path that escapes the repo (`..`, absolute) is
- * also refused — it is not a repo path at all.
+ * Is this repo-relative path one the push path refuses? Delegates to the
+ * single source in `blockedPathGuard.ts` — blocked prefixes, blocked file
+ * names at any depth, any blocked path segment, and blocked suffixes. A
+ * path that escapes the repo (`..`, absolute, backslash, empty segment) is
+ * also refused: it is not a repo path at all.
  */
 export function isBlockedPath(rel: string): boolean {
-  if (!rel || rel.startsWith('/') || rel.includes('\\')) return true;
-  const segments = rel.split('/');
-  if (segments.some((s) => s === '..' || s === '')) return true;
-  if (PATCH_BLOCKED_PREFIXES.some((p) => rel.startsWith(p))) return true;
-  if (PATCH_BLOCKED_NAMES.includes(rel)) return true;
-  if (segments.some((s) => PATCH_BLOCKED_SEGMENTS.includes(s))) return true;
-  if (PATCH_BLOCKED_SUFFIXES.some((s) => rel.endsWith(s))) return true;
-  return false;
+  return isPathBlocked(rel);
 }
 
 /** Count non-overlapping occurrences of `needle` in `haystack`. */

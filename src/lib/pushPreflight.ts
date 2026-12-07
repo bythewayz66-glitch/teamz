@@ -1,255 +1,328 @@
 /**
- * Push preflight — predict the privileged script's refusals before it runs.
+ * Push preflight — the six refusals, predicted before the root script runs.
  *
- * `scripts/push-mem20.py` performs nine checks before it commits anything.
- * All nine run *inside* the root script, which means they run *after* the
- * tick has been consumed and the Reviewer approval has been spent. A refusal
- * that was computable in advance therefore costs a full cycle to discover.
+ * `docs/PUSH_PATH.md` lists six checks `scripts/push-mem20.py` performs
+ * "before it commits anything". All six run INSIDE the root script, after the
+ * approval has been spent and the tick has been consumed. So a refusal a
+ * machine could have computed for free — a dirty tree, `HEAD != origin/main`,
+ * a patch for a job that is not on its push stage — costs a whole dispatch
+ * cycle to discover. On Nov 26, 2026 that is exactly what happened: the push
+ * was refused for a moved remote, the upgrade stage retried on its interval,
+ * and refused the same way every time (see `docs/PUSH_PATH.md`, "First
+ * end-to-end run").
  *
- * `docs/PUSH_PATH.md` records exactly that: the push was refused because
- * remote `main` had moved, the upgrade stage retried on its interval, and it
- * refused the same way each time. "The retry loop works as designed" — and
- * accomplished nothing, because the condition was knowable before dispatch.
+ * This module is the same six checks as a pure function the runner calls
+ * FIRST. It imports nothing, touches no filesystem, and runs no git: the
+ * caller supplies `repo: { branch, clean, head, remoteHead }`. That keeps it
+ * testable and lets the in-tab runner use it too.
  *
- * This module is the same nine checks as a pure function. The runner calls it
- * first and does not dispatch the push stage when it returns blockers. The
- * root script keeps its own checks: defence in depth, and the script is the
- * only thing that runs as root, so it must never trust its caller.
+ * The root script keeps its checks — defence in depth. They should never
+ * fire, and `pushPreflight.test.ts` asserts the two implementations agree on
+ * a fixture matrix so "should never fire" is a checked claim, not a hope.
  *
- * Two implementations of one rule drift. That is the real risk here, and the
- * mitigation is the parity test in `pushPreflight.test.ts`: every fixture is
- * asserted against both this function and a transcription of the script's
- * guard, so the moment they disagree the suite fails. `blockedPathGuard`
- * (#14) removes the duplication structurally; until then the test is the
- * contract.
- *
- * Deliberately pure: no fs, no git, no clock. The caller reads the repo and
- * the state and hands them in, which is what makes every case testable.
+ * Deliberately NOT here:
+ *  - Whether the change is a good idea. That is the Reviewer's judgment.
+ *  - The approval fingerprint. A live approval that was granted for a
+ *    DIFFERENT patch is refused by `approvalFingerprint.ts` with its own code
+ *    (`approval_stale_patch`); this module answers "is there a live reviewer
+ *    approval at all". Two mechanical refusals, two codes, one cause each.
  */
 
-import { countOccurrences, isBlockedPatchPath, type StagedPatch } from './patch-gate';
+import type { StagedPatch } from './patchStaging';
+import { changedLineCount, countOccurrences } from './patchStaging';
+import { isBlockedPath } from './blockedPathGuard';
 
-/**
- * Every way the push can be refused, named once.
- *
- * `multiple_patches` is kept for compatibility with the invention spec, but
- * its meaning changed on Nov 28, 2026: the script now drains up to
- * `MAX_BATCH_PATCHES` (106) per invocation, so "more than one patch" is
- * legal. The blocker now fires only when the queue exceeds that cap. Naming
- * it `multiple_patches` while it means "batch too large" would be a lie in
- * the log, so the code is `batch_too_large` and `multiple_patches` is gone.
- */
+/** The refusal codes. Exactly the nine the doc enumerates. */
 export type Blocker =
   | 'no_patch'
-  | 'batch_too_large'
+  | 'multiple_patches'
   | 'invalid_patch'
   | 'blocked_path'
   | 'not_on_push_stage'
   | 'no_live_approval'
-  | 'approval_digest_mismatch'
   | 'dirty_tree'
   | 'head_behind_remote'
   | 'diff_shape';
 
-/** Limits, copied from `scripts/push-mem20.py` and asserted by the parity test. */
-export const PUSH_LIMITS = {
-  maxDiffLines: 50,
-  maxBatchPatches: 106,
-  maxOldTextChars: 2000,
-  maxNewTextChars: 5000,
-  maxMessageChars: 200,
-} as const;
-
-const JOB_ID_RE = /^job-[a-z0-9][a-z0-9-]*$/;
-
-/** The repo facts the script reads with git, handed in by the caller. */
-export interface RepoFacts {
-  /** Branch the script requires. */
-  branch: string;
-  /** `git status --porcelain` is empty. */
-  clean: boolean;
-  /** Local HEAD sha. */
-  head: string;
-  /** `origin/main` sha after a fetch. */
-  remoteHead: string;
-  /** Current text of each file a patch touches, keyed by repo-relative path. */
-  fileText: Record<string, string | null>;
+export interface BlockerDetail {
+  code: Blocker;
+  /** One line, safe to record on the run and show the agent. */
+  reason: string;
+  /** The patch this blocker is about, when it is about one. */
+  file?: string;
 }
 
-/** The runner-state facts the script re-checks on disk. */
-export interface PushStateFacts {
-  /** The job's current stage. */
-  currentStage: string;
-  /** A live, unconsumed Reviewer approval exists for (job, 'upgrade'). */
-  hasLiveApproval: boolean;
-  /** Digest the approval was granted for, when the approval carries one. */
-  approvalDigest?: string | null;
+/** The minimum of a runner job this module reads. */
+export interface PreflightJob {
+  id: string;
+  stages: { stage: string }[];
+  currentStageIndex?: number;
+}
+
+/** The minimum of an approval record this module reads. */
+export interface PreflightApproval {
+  id: string;
+  jobId: string;
+  stage: string;
+  status: string;
+  decidedBy?: string;
+  consumedAt?: number | null;
+  expiredAt?: number | null;
+}
+
+export interface PreflightState {
+  jobs: PreflightJob[];
+  approvals: PreflightApproval[];
+}
+
+export interface PreflightRepo {
+  branch: string;
+  clean: boolean;
+  head: string;
+  remoteHead: string;
 }
 
 export interface PreflightInput {
   patches: StagedPatch[];
-  state: PushStateFacts;
-  repo: RepoFacts;
-  /** Digest of the patch being pushed, when the caller computed one. */
-  patchDigest?: string | null;
+  state: PreflightState;
+  repo: PreflightRepo;
+  /**
+   * Current text of each patch's target file, when the caller can read it.
+   * Supplied, `invalid_patch` can catch an `oldText` that is gone or
+   * ambiguous — the script's check 5 — before the dispatch. Omitted, that
+   * check is left to the script (the preflight is then strictly weaker, never
+   * wrong in the other direction).
+   */
+  currentText?: (file: string) => string | null;
+  /** Stage name a push runs on. Defaults to the governed push stage. */
+  pushStage?: string;
+  /**
+   * How many patches one invocation may push. Mirrors the script's
+   * `MAX_BATCH_PATCHES` (106) so the two agree; a single-patch deployment
+   * passes 1 and gets the original "exactly one patch" rule.
+   */
+  maxPatches?: number;
+  /** Diff cap, counted added + removed like `git diff --numstat`. */
+  maxChangedLines?: number;
+  /** Branch a push may run on. Defaults to `main`. */
+  branch?: string;
 }
 
 export interface PreflightResult {
   ok: boolean;
+  /** The distinct codes, in the order the script checks them. */
   blockers: Blocker[];
-  /** One human sentence per blocker, in the same order. */
-  reasons: string[];
+  /** Every blocker with its reason — one entry per patch where relevant. */
+  details: BlockerDetail[];
 }
 
-const PUSH_STAGE = 'upgrade';
-const REQUIRED_BRANCH = 'main';
+export const PUSH_STAGE = 'upgrade';
+export const MAX_BATCH_PATCHES = 106;
+export const MAX_CHANGED_LINES = 50;
 
-/** Count the lines a patch's diff would add and remove. */
-export function diffLineCount(oldText: string, newText: string): number {
-  const oldLines = oldText.split('\n').length;
-  const newLines = newText.split('\n').length;
-  return oldLines + newLines;
+const JOB_ID_RE = /^job-[a-z0-9][a-z0-9-]*$/;
+
+/**
+ * Is this a live Reviewer approval for the job's push stage? Mirrors
+ * `find_live_approval` in `scripts/push-mem20.py`: approved, decided by the
+ * Reviewer, not consumed — and (added here and in the script together) not
+ * expired, because an approval past its TTL was never meant to authorise a
+ * push either.
+ */
+export function hasLivePushApproval(state: PreflightState, jobId: string, pushStage: string): boolean {
+  return state.approvals.some(
+    (a) =>
+      a.jobId === jobId &&
+      a.stage === pushStage &&
+      a.status === 'approved' &&
+      a.decidedBy === 'reviewer' &&
+      a.consumedAt === null &&
+      !a.expiredAt,
+  );
+}
+
+/** Is the job sitting on its push stage? */
+export function isOnPushStage(state: PreflightState, jobId: string, pushStage: string): boolean {
+  const job = state.jobs.find((j) => j.id === jobId);
+  if (!job) return false;
+  const idx = job.currentStageIndex;
+  if (typeof idx !== 'number' || idx < 0 || idx >= job.stages.length) return false;
+  return job.stages[idx]?.stage === pushStage;
 }
 
 /**
- * The nine checks, in the order the script performs them, so the first
- * blocker reported is the one the script would have hit first.
+ * Everything wrong with one patch, considered alone: is it well-formed, may
+ * it touch that path, does it apply, is its resulting diff within the cap.
+ */
+function patchBlockers(
+  patch: StagedPatch,
+  input: Required<Pick<PreflightInput, 'maxChangedLines'>> & {
+    currentText?: (file: string) => string | null;
+  },
+): BlockerDetail[] {
+  const found: BlockerDetail[] = [];
+  const file = typeof patch.file === 'string' ? patch.file : '';
+
+  // Shape — the same checks `validate_patch` makes in the script.
+  if (typeof patch.jobId !== 'string' || !JOB_ID_RE.test(patch.jobId)) {
+    found.push({ code: 'invalid_patch', reason: `bad jobId ${JSON.stringify(patch.jobId)}`, file });
+  }
+  if (typeof patch.oldText !== 'string' || !patch.oldText) {
+    found.push({ code: 'invalid_patch', reason: 'oldText is empty', file });
+  }
+  if (typeof patch.newText !== 'string' || !patch.newText) {
+    found.push({ code: 'invalid_patch', reason: 'newText is empty', file });
+  }
+  if (
+    typeof patch.message !== 'string' ||
+    !patch.message.trim() ||
+    patch.message.includes('\n') ||
+    patch.message.trim().length > 200
+  ) {
+    found.push({ code: 'invalid_patch', reason: 'message is not one line of 1-200 chars', file });
+  }
+  if (!file) {
+    found.push({ code: 'invalid_patch', reason: 'no file path', file });
+  }
+
+  // Blocked path — one predicate, shared with stage_patch and the gate.
+  const blocked = isBlockedPath(file);
+  if (blocked.blocked) {
+    found.push({
+      code: 'blocked_path',
+      reason: `${file} is blocked (${blocked.rule}: ${blocked.detail})`,
+      file,
+    });
+  }
+
+  // Applies cleanly, when the caller could read the file.
+  const text = file ? input.currentText?.(file) ?? null : null;
+  if (text !== null && typeof patch.oldText === 'string' && patch.oldText) {
+    const occurrences = countOccurrences(text, patch.oldText);
+    if (occurrences === 0) {
+      found.push({ code: 'invalid_patch', reason: `oldText not found in ${file}`, file });
+    } else if (occurrences > 1) {
+      found.push({
+        code: 'invalid_patch',
+        reason: `oldText occurs ${occurrences} times in ${file} — must occur exactly once`,
+        file,
+      });
+    }
+  }
+
+  // Diff shape — added + removed, the same count `git diff --numstat` makes.
+  if (typeof patch.oldText === 'string' && typeof patch.newText === 'string') {
+    if (patch.newText === '') {
+      found.push({ code: 'diff_shape', reason: 'patch deletes the file', file });
+    } else {
+      const changed = changedLineCount(patch.oldText, patch.newText);
+      if (changed > input.maxChangedLines) {
+        found.push({
+          code: 'diff_shape',
+          reason: `${changed} changed lines, cap is ${input.maxChangedLines} — split the patch`,
+          file,
+        });
+      }
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Predict every reason the governed push would refuse, before dispatching it.
+ *
+ * Returns every blocker that applies, not just the first — a runner that
+ * fixes one and retries blindly should see the whole list once instead of
+ * discovering the next refusal a cycle later.
  */
 export function preflightPush(input: PreflightInput): PreflightResult {
-  const blockers: Blocker[] = [];
-  const reasons: string[] = [];
-  const add = (b: Blocker, why: string) => {
-    blockers.push(b);
-    reasons.push(why);
-  };
+  const pushStage = input.pushStage ?? PUSH_STAGE;
+  const maxPatches = input.maxPatches ?? MAX_BATCH_PATCHES;
+  const maxChangedLines = input.maxChangedLines ?? MAX_CHANGED_LINES;
+  const branch = input.branch ?? 'main';
+  const patches = Array.isArray(input.patches) ? input.patches : [];
+  const details: BlockerDetail[] = [];
 
-  const { patches, state, repo } = input;
-
-  // 1. Something is staged.
+  // Check 1 — is there anything to push, and one approval per patch.
   if (patches.length === 0) {
-    add('no_patch', 'no staged patch — the push stage has nothing to apply');
-    return { ok: false, blockers, reasons };
+    details.push({ code: 'no_patch', reason: 'no staged patch — the push has nothing to do' });
   }
-
-  // 2. The batch fits the script's cap.
-  if (patches.length > PUSH_LIMITS.maxBatchPatches) {
-    add(
-      'batch_too_large',
-      `${patches.length} patches queued, the script drains at most ${PUSH_LIMITS.maxBatchPatches} per run`,
-    );
+  if (patches.length > maxPatches) {
+    details.push({
+      code: 'multiple_patches',
+      reason: `${patches.length} patches pending, one invocation may push ${maxPatches}`,
+    });
   }
-
-  // 3. Each patch is well-formed. The script stops the batch on the first
-  //    bad one, so reporting all of them here is strictly more useful.
+  // Two patches for one job cannot both be covered by that job's single
+  // approval: the script would push both under the same approval id, and the
+  // Reviewer would have seen only one of them. Refuse rather than guess.
+  const perJob = new Map<string, number>();
   for (const p of patches) {
-    if (!JOB_ID_RE.test(p.jobId ?? '')) {
-      add('invalid_patch', `bad jobId ${JSON.stringify(p.jobId)}`);
-      continue;
-    }
-    if (typeof p.oldText !== 'string' || !p.oldText || p.oldText.length > PUSH_LIMITS.maxOldTextChars) {
-      add('invalid_patch', `${p.jobId}: oldText must be 1-${PUSH_LIMITS.maxOldTextChars} chars`);
-      continue;
-    }
-    if (typeof p.newText !== 'string' || !p.newText || p.newText.length > PUSH_LIMITS.maxNewTextChars) {
-      add('invalid_patch', `${p.jobId}: newText must be 1-${PUSH_LIMITS.maxNewTextChars} chars`);
-      continue;
-    }
-    const msg = typeof p.message === 'string' ? p.message.trim() : '';
-    if (!msg || msg.length > PUSH_LIMITS.maxMessageChars || msg.includes('\n')) {
-      add('invalid_patch', `${p.jobId}: message must be one line, 1-${PUSH_LIMITS.maxMessageChars} chars`);
+    if (typeof p.jobId !== 'string') continue;
+    perJob.set(p.jobId, (perJob.get(p.jobId) ?? 0) + 1);
+  }
+  for (const [jobId, count] of perJob) {
+    if (count > 1) {
+      details.push({
+        code: 'multiple_patches',
+        reason: `${count} patches staged for ${jobId} — one approval cannot cover two patches`,
+      });
     }
   }
 
-  // 4. No patch touches a blocked path.
-  for (const p of patches) {
-    if (typeof p.file === 'string' && isBlockedPatchPath(p.file)) {
-      add('blocked_path', `${p.jobId}: ${p.file} is a blocked path`);
+  for (const patch of patches) {
+    // Checks 2 and 5 — validity, blocked path, applies, diff shape.
+    details.push(...patchBlockers(patch, { maxChangedLines, currentText: input.currentText }));
+
+    // Check 3 — the job is on its push stage and has a live approval.
+    if (typeof patch.jobId === 'string' && JOB_ID_RE.test(patch.jobId)) {
+      if (!isOnPushStage(input.state, patch.jobId, pushStage)) {
+        details.push({
+          code: 'not_on_push_stage',
+          reason: `${patch.jobId} is not on its "${pushStage}" stage`,
+          file: patch.file,
+        });
+      } else if (!hasLivePushApproval(input.state, patch.jobId, pushStage)) {
+        details.push({
+          code: 'no_live_approval',
+          reason: `${patch.jobId} has no live Reviewer approval for "${pushStage}"`,
+          file: patch.file,
+        });
+      }
     }
   }
 
-  // 5. The job is on its push stage.
-  if (state.currentStage !== PUSH_STAGE) {
-    add(
-      'not_on_push_stage',
-      `job is on ${JSON.stringify(state.currentStage)}, the push stage is ${JSON.stringify(PUSH_STAGE)}`,
-    );
+  // Check 4 — the repo is in the one state a push may start from.
+  //
+  // `head_behind_remote` is the code for "the repo is not pushable as-is":
+  // either it is on the wrong branch, or `HEAD != origin/main`. The two are
+  // one check in the script and one refusal for the runner, but the reason
+  // names which it was, so the resync plan has something to work from.
+  if (!input.repo.clean) {
+    details.push({ code: 'dirty_tree', reason: 'working tree is not clean' });
+  }
+  if (input.repo.branch !== branch) {
+    details.push({
+      code: 'head_behind_remote',
+      reason: `repo is on branch ${JSON.stringify(input.repo.branch)}, not ${JSON.stringify(branch)}`,
+    });
+  } else if (input.repo.head !== input.repo.remoteHead) {
+    details.push({
+      code: 'head_behind_remote',
+      reason: `HEAD ${input.repo.head.slice(0, 12)} != origin/${branch} ${input.repo.remoteHead.slice(0, 12)} — re-sync first`,
+    });
   }
 
-  // 6. A live approval exists.
-  if (!state.hasLiveApproval) {
-    add('no_live_approval', 'no live unconsumed Reviewer approval for this job and stage');
+  const blockers: Blocker[] = [];
+  for (const d of details) {
+    if (!blockers.includes(d.code)) blockers.push(d.code);
   }
-
-  // 7. The approval was granted for *this* patch. Only checked when both
-  //    digests are known — a caller that has not computed them yet gets the
-  //    other eight checks, not a false pass.
-  if (
-    state.hasLiveApproval &&
-    state.approvalDigest &&
-    input.patchDigest &&
-    state.approvalDigest !== input.patchDigest
-  ) {
-    add(
-      'approval_digest_mismatch',
-      `approval was granted for ${state.approvalDigest.slice(0, 19)}… but the staged patch is ${input.patchDigest.slice(0, 19)}…`,
-    );
-  }
-
-  // 8. The tree is clean and on the right branch.
-  if (repo.branch !== REQUIRED_BRANCH) {
-    add('dirty_tree', `repo is on ${JSON.stringify(repo.branch)}, the push path requires ${JSON.stringify(REQUIRED_BRANCH)}`);
-  }
-  if (!repo.clean) {
-    add('dirty_tree', 'working tree is not clean — the script refuses to push on top of unrelated changes');
-  }
-
-  // 9. HEAD equals origin/main.
-  if (repo.head !== repo.remoteHead) {
-    add(
-      'head_behind_remote',
-      `remote main is at ${repo.remoteHead.slice(0, 8)} but the repo is at ${repo.head.slice(0, 8)} — re-sync first`,
-    );
-  }
-
-  // 10. The diff has the shape the script accepts: oldText occurs exactly
-  //     once, the change is within the line cap, and it deletes nothing.
-  for (const p of patches) {
-    if (typeof p.file !== 'string' || typeof p.oldText !== 'string') continue;
-    const text = repo.fileText[p.file];
-    if (text === null || text === undefined) {
-      add('diff_shape', `${p.jobId}: ${p.file} does not exist in the repo`);
-      continue;
-    }
-    const hits = countOccurrences(text, p.oldText);
-    if (hits === 0) {
-      add('diff_shape', `${p.jobId}: oldText not found in ${p.file}`);
-      continue;
-    }
-    if (hits > 1) {
-      add('diff_shape', `${p.jobId}: oldText occurs ${hits} times in ${p.file}, it must occur exactly once`);
-      continue;
-    }
-    const lines = diffLineCount(p.oldText, p.newText);
-    if (lines > PUSH_LIMITS.maxDiffLines) {
-      add(
-        'diff_shape',
-        `${p.jobId}: diff changes ${lines} lines, the cap is ${PUSH_LIMITS.maxDiffLines}`,
-      );
-    }
-    if (p.newText.trim() === '') {
-      add('diff_shape', `${p.jobId}: the patch would empty ${p.file} — deletions are refused`);
-    }
-  }
-
-  return { ok: blockers.length === 0, blockers, reasons };
+  return { ok: blockers.length === 0, blockers, details };
 }
 
-/**
- * The one-line summary the tick log records. A refusal that names its blocker
- * is actionable; "push failed" is not.
- */
+/** A one-line summary for the stage output: the codes, or `ok`. */
 export function describePreflight(result: PreflightResult): string {
-  if (result.ok) return 'push preflight: clear';
-  const codes = result.blockers.join(',');
-  return `push preflight: ${result.blockers.length} blocker(s) [${codes}] — ${result.reasons[0]}`;
+  if (result.ok) return 'PUSH PREFLIGHT OK';
+  return `PUSH PREFLIGHT BLOCKED: ${result.blockers.join(', ')}`;
 }
