@@ -1478,14 +1478,7 @@ export async function applyRunnerEdits(
 ): Promise<EnforcementResult> {
   if (edits.length === 0) return { applied: [], backupPath: null, detail: 'nothing to enforce' };
   const statePath = options.statePath ?? RUNNER_STATE_PATH;
-  const service = options.service ?? RUNNER_SERVICE;
   const log = options.log ?? (() => {});
-  const execFn =
-    options.execFn ??
-    (async (command: string, args: string[]) => {
-      const out = await execFileAsync(command, args, { timeout: 60_000 });
-      return { stdout: out.stdout as string, stderr: out.stderr as string };
-    });
   const readState = options.readState ?? (() => readFileSync(statePath, 'utf-8'));
   // Atomic write (tmp + rename) so the runner never reads a partial
   // file: the runner reloads state from disk on its next tick, so no
