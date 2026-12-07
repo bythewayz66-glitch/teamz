@@ -754,7 +754,13 @@ describe('skills and permissions (teamz #24)', () => {
       25,
     );
     expect(prompt).toContain('## Skills');
-    expect(prompt).toContain('Testing, Debugging');
+    // Skills render one per line, deepest first, as `- Label (L5)`.
+    // The old assertion pinned a bare comma-separated label list, which told
+    // the model the skill's name and nothing about what it means; the parity
+    // test in runnerPromptParity.test.ts now requires the guidance line too.
+    expect(prompt).toContain('- Testing (L5)');
+    expect(prompt).toContain('- Debugging (L4)');
+    expect(prompt).not.toContain('Testing, Debugging');
   });
 
   it('permissions filter the tool inventory the model is told about', () => {
