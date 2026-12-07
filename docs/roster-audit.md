@@ -121,7 +121,7 @@ None.
 **external** (2)
 
 - `github-token` — Consumed by the governed push path (docs/PUSH_PATH.md) through root gh auth on jnet1. The value never leaves root files, so this repo cannot confirm it.
-  - consumed at: /opt/teamz-runner/push-mem20.py → scripts/dream-bridge/README.md; /opt/teamz-runner/push-mem20.py → scripts/dream-bridge/deploy_on_approval.py; /opt/teamz-runner/push-mem20.py → scripts/dream-bridge/dream_bridge.py; /opt/teamz-runner/push-mem20.py → scripts/dream-bridge/test_dream_bridge.py
+  - consumed at: /opt/teamz-runner/push-mem20.py → scripts/runner-state.example.json; /opt/teamz-runner/push-mem20.py → src/lib/jobs.test.ts; /opt/teamz-runner/push-mem20.py → src/lib/jobs.ts; /opt/teamz-runner/push-mem20.py → src/lib/runner-flows.test.ts
 - `pollinations-api-key` — Consumed by scripts/agent-endpoint/agent.mjs (POLLINATIONS_API_KEY), reached through the systemd EnvironmentFile /etc/teamz-agent.env documented in deploy/teamz-agent.service. Unset today, so the endpoint runs on the anonymous tier.
   - consumed at: POLLINATIONS_API_KEY → scripts/agent-endpoint/agent.mjs; POLLINATIONS_API_KEY → scripts/declare-credential-resolution.mjs
 
