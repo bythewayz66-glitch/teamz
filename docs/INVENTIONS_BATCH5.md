@@ -2,6 +2,10 @@
 
 Date: 2026-12-06. Author: Software Architect.
 
+> **Part of the register.** The definitive list of every invention, its source
+doc, what it does and the build order is [`INVENTIONS.md`](INVENTIONS.md).
+This file is the primary source for Batch 5; the register is the map over it.
+
 Five inventions, each a **pure, DOM-free module in `src/lib/` with its own test
 file**, each closing a gap that is visible in the code today. None of them
 duplicates a Batch 1–4 invention or an existing module.
