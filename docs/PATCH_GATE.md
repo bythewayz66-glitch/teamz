@@ -12,6 +12,16 @@ that replies with a plausible summary and stages nothing still advances the
 job, the push step has nothing to apply, and the cycle stalls. That is the
 implement wall.
 
+> **Status update (2026-12-06 audit).** The runner hook described below **is now
+> applied**, but through a different module: `src/lib/patchStaging.ts` exports
+> `verifyStagedPatch` and `evaluateImplementGate`, and `scripts/runner.ts:676`
+> calls `installImplementGate()`, which installs the gate process-wide via
+> `setDefaultImplementGate` (`src/lib/jobs.ts`). `src/lib/patch-gate.ts` is
+> imported by nothing except its own test — it is a duplicate of the
+> `patchStaging` surface. The "NOT YET APPLIED" heading and the `patch-gate`
+> import below are therefore stale; read them as the original design, not the
+> current wiring. See [`INVENTIONS.md`](INVENTIONS.md) §2.
+
 ## What the gate checks
 
 `src/lib/patch-gate.ts` is pure and DOM-free (no fs, no network), so both

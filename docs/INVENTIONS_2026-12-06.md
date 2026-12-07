@@ -2,6 +2,17 @@
 
 Principal Architect. Each one is scoped to a defect or blind spot that is **already visible in `main`**, not a speculative feature. Every entry names the file it lands in, the falsifiable test that proves it works, and what it costs.
 
+> **Part of the register.** The definitive list of every invention, its source
+doc, what it does and the build order is [`INVENTIONS.md`](INVENTIONS.md).
+This file is the primary source for the 2026-12-06 five; the register is the map
+over it. **Status: all five are still PROPOSED — none is on `main`.**
+>
+> **Correction to #2 (`gate-ledger`):** the implement gate is already wired,
+> through `src/lib/patchStaging.ts` (`evaluateImplementGate`, installed at
+> `scripts/runner.ts:676`), not through `src/lib/patch-gate.ts` — that module is
+> imported by nothing but its own test. The remaining work in #2 is the ledger,
+> not the wiring. See [`INVENTIONS.md`](INVENTIONS.md) §2.
+
 Ordering is by value-per-hour, not by glamour.
 
 ---

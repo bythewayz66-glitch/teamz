@@ -177,6 +177,12 @@ destructive actions) always go to Jesse, never the Reviewer. See
 
 ### The roster and the automations
 
+> **Inventions.** The definitive register of every Dreamz invention — source doc,
+> what it does, build order — is [`docs/INVENTIONS.md`](docs/INVENTIONS.md).
+> The two primary sources are [`docs/INVENTIONS_BATCH5.md`](docs/INVENTIONS_BATCH5.md)
+> (built) and [`docs/INVENTIONS_2026-12-06.md`](docs/INVENTIONS_2026-12-06.md)
+> (proposed).
+
 The runner drives **31 agents** (`runner-agents.json`, the single source
 of truth — the same prompts live in the UI seed, `src/data/mock.ts`): the
 26 Teamily agents, plus Reviewer, Orchestrator, Provider Researcher,
