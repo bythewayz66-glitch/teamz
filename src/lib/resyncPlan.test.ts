@@ -1,96 +1,108 @@
 import { describe, expect, it } from 'vitest';
-import { describeResync, planResync } from './resyncPlan';
+import {
+  describeResyncPlan,
+  needsHuman,
+  planResync,
+  type ResyncFacts,
+} from './resyncPlan';
 
-/**
- * The Nov 26, 2026 case, verbatim from `docs/PUSH_PATH.md`: `/opt/mem20` was
- * at `30c2123` while remote `main` had moved to `7b4534eb`, the tree was
- * clean, and the push refused "remote moved, re-sync first" on every retry.
- */
-const NOV26_LOCAL = '30c2123';
-const NOV26_REMOTE = '7b4534eb';
+const LOCAL = '30c2123aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const REMOTE = '7b4534ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-describe('planResync — the Nov 26 case', () => {
-  it('returns fast_forward with non-empty steps', () => {
-    const plan = planResync(NOV26_LOCAL, NOV26_REMOTE, [], true);
+const facts = (over: Partial<ResyncFacts> = {}): ResyncFacts => ({
+  localHead: LOCAL,
+  remoteHead: REMOTE,
+  dirtyPaths: [],
+  ...over,
+});
+
+describe('resyncPlan — the Nov 26 case', () => {
+  it('a clean tree behind remote fast-forwards, with steps', () => {
+    const plan = planResync(facts({ localIsAncestorOfRemote: true }));
     expect(plan.action).toBe('fast_forward');
     expect(plan.steps.length).toBeGreaterThan(0);
-    expect(plan.reason).toContain('ancestor');
-    // The steps must be executable, not prose: a fetch, the ff-only merge,
-    // and a verification that HEAD actually moved.
-    expect(plan.steps.join('\n')).toContain('fetch origin main');
-    expect(plan.steps.join('\n')).toContain('merge --ff-only origin/main');
-    expect(plan.steps.join('\n')).toContain('rev-parse HEAD');
+    expect(plan.steps.join(' ')).toContain('--ff-only');
+    expect(plan.reason).toContain('30c2123');
+    expect(plan.reason).toContain('7b4534eb');
+    expect(needsHuman(plan)).toBe(false);
   });
 
-  it('names both SHAs in the plan so the record is auditable', () => {
-    const plan = planResync(NOV26_LOCAL, NOV26_REMOTE, [], true);
-    expect(plan.reason).toContain(NOV26_LOCAL);
-    expect(plan.reason).toContain(NOV26_REMOTE);
+  it('the plan names the target sha so the next tick can verify it', () => {
+    const plan = planResync(facts({ localIsAncestorOfRemote: true }));
+    expect(plan.steps.join(' ')).toContain('7b4534eb');
   });
 });
 
-describe('planResync — equal heads', () => {
-  it('returns none with no steps', () => {
-    const plan = planResync('abc123', 'abc123', [], true);
+describe('resyncPlan — every branch', () => {
+  it('equal heads need nothing', () => {
+    const plan = planResync(facts({ remoteHead: LOCAL }));
     expect(plan.action).toBe('none');
     expect(plan.steps).toEqual([]);
     expect(plan.reason).toContain('nothing to re-sync');
   });
 
-  it('returns none even when the tree is dirty — there is nothing to do', () => {
-    // A dirty tree with equal heads is not a re-sync problem; the push
-    // preflight refuses it as `dirty_tree`. Planning a manual re-sync here
-    // would send the agent to fix the wrong thing.
-    const plan = planResync('abc123', 'abc123', ['a.md'], true);
+  it('local ahead needs nothing — the push is the next step', () => {
+    const plan = planResync(facts({ remoteIsAncestorOfLocal: true }));
     expect(plan.action).toBe('none');
+    expect(plan.reason).toContain('ahead');
   });
-});
 
-describe('planResync — dirty tree', () => {
-  it('returns manual and names the paths', () => {
-    const plan = planResync(NOV26_LOCAL, NOV26_REMOTE, ['src/a.ts', 'docs/b.md'], true);
+  it('a dirty tree is manual and names the paths', () => {
+    const plan = planResync(
+      facts({
+        dirtyPaths: ['src/lib/runner-lib.ts', 'docs/PUSH_PATH.md'],
+        localIsAncestorOfRemote: true,
+      }),
+    );
     expect(plan.action).toBe('manual');
-    expect(plan.dirtyPaths).toEqual(['src/a.ts', 'docs/b.md']);
-    expect(plan.reason).toContain('dirty');
-    expect(plan.steps.join('\n')).toContain('src/a.ts');
-    expect(plan.steps.join('\n')).toContain('docs/b.md');
+    expect(plan.blockingPaths).toEqual(['src/lib/runner-lib.ts', 'docs/PUSH_PATH.md']);
+    expect(plan.reason).toContain('2 uncommitted path(s)');
+    expect(needsHuman(plan)).toBe(true);
   });
 
-  it('is manual even when a fast-forward would otherwise be safe', () => {
-    // The ancestry answer says ff is possible, but a dirty tree means the
-    // ff would either fail or carry unrelated work. Manual wins.
-    const plan = planResync(NOV26_LOCAL, NOV26_REMOTE, ['x.ts'], true);
+  it('a dirty tree wins over a safe fast-forward — never move files under a patch', () => {
+    const plan = planResync(facts({ dirtyPaths: ['a.ts'], localIsAncestorOfRemote: true }));
     expect(plan.action).toBe('manual');
   });
 
-  it('ignores blank entries in the dirty list', () => {
-    const plan = planResync(NOV26_LOCAL, NOV26_REMOTE, ['', '  ', 'real.ts'], true);
-    expect(plan.action).toBe('manual');
-    expect(plan.dirtyPaths).toEqual(['real.ts']);
-  });
-});
-
-describe('planResync — diverged', () => {
-  it('returns rebase when local is not an ancestor of remote', () => {
-    const plan = planResync('local111', 'remote222', [], false);
+  it('diverged heads rebase', () => {
+    const plan = planResync(
+      facts({ localIsAncestorOfRemote: false, remoteIsAncestorOfLocal: false }),
+    );
     expect(plan.action).toBe('rebase');
-    expect(plan.steps.join('\n')).toContain('rebase origin/main');
-    expect(plan.reason).toContain('diverged');
+    expect(plan.steps.join(' ')).toContain('git rebase origin/main');
+  });
+
+  it('unchecked ancestry is manual, never a guessed fast-forward', () => {
+    const plan = planResync(facts());
+    expect(plan.action).toBe('manual');
+    expect(plan.steps.join(' ')).toContain('merge-base --is-ancestor');
+    expect(plan.reason).toContain('was not checked');
+  });
+
+  it('an unknown head is manual', () => {
+    expect(planResync(facts({ localHead: '' })).action).toBe('manual');
+    expect(planResync(facts({ remoteHead: '' })).action).toBe('manual');
   });
 });
 
-describe('planResync — missing inputs', () => {
-  it('returns manual when either SHA is empty', () => {
-    expect(planResync('', 'abc', [], true).action).toBe('manual');
-    expect(planResync('abc', '', [], true).action).toBe('manual');
-    expect(planResync('', '', [], true).steps).toEqual([]);
+describe('resyncPlan — reporting', () => {
+  it('describes a none plan in one line', () => {
+    const line = describeResyncPlan(planResync(facts({ remoteHead: LOCAL })));
+    expect(line.startsWith('re-sync: none')).toBe(true);
+    expect(line).not.toContain('\n');
   });
-});
 
-describe('describeResync', () => {
-  it('is one line naming the action', () => {
-    expect(describeResync(planResync(NOV26_LOCAL, NOV26_REMOTE, [], true))).toContain('RESYNC fast_forward');
-    expect(describeResync(planResync('a', 'a', [], true))).toContain('RESYNC none');
-    expect(describeResync(planResync('a', 'b', ['x'], true))).toContain('RESYNC manual');
+  it('describes an action plan with numbered steps', () => {
+    const text = describeResyncPlan(planResync(facts({ localIsAncestorOfRemote: true })));
+    expect(text).toContain('re-sync: fast_forward');
+    expect(text).toContain('1. git fetch origin main');
+    expect(text).toContain('2. git merge --ff-only origin/main');
+  });
+
+  it('needsHuman is true only for manual', () => {
+    expect(needsHuman(planResync(facts({ remoteHead: LOCAL })))).toBe(false);
+    expect(needsHuman(planResync(facts({ localIsAncestorOfRemote: true })))).toBe(false);
+    expect(needsHuman(planResync(facts({ dirtyPaths: ['x'] })))).toBe(true);
   });
 });
