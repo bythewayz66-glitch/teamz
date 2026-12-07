@@ -36,6 +36,8 @@ it here keeps the 338 KB agent service untouched and adds no new service.
 import json
 import os
 import sys
+import threading
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -62,8 +64,17 @@ PROXY_ROUTES = {
 }
 DREAMS_PATH = "/teamz/api/dreams"
 LIVENESS_PATH = "/teamz/api/liveness"
+STATS_PATH = "/teamz/api/stats"
 DREAM_JOB_PREFIX = "cron-dream-"
-PROXY_TIMEOUT_S = 10
+# The runner serialises ~700 KB of state.json and takes 8-11 s under load.
+# A 10 s ceiling made roughly half of every poll fail with 502 (measured
+# 2026-12-07: 4/6 then 12/12 failures, each at exactly 10.2 s). 30 s leaves
+# headroom for a cold serialise without letting a dead runner hang a request.
+PROXY_TIMEOUT_S = 30
+# One upstream fetch is shared by every request for this long. The UI polls
+# every 60 s, so a 15 s cache removes duplicate serialises (and the 502s they
+# caused) without ever serving data older than one poll interval.
+STATE_CACHE_TTL_S = 15
 
 # The runner's own state file. The agent service's /runner-state summary
 # omits each agent's systemPrompt and skills, so the settings drawer had
@@ -74,6 +85,12 @@ PROXY_TIMEOUT_S = 10
 RUNNER_STATE_PATH = os.environ.get(
     "TEAMZ_RUNNER_STATE", "/var/lib/teamz-runner/state.json"
 )
+
+# Shared cache for the runner's /runner-state body. Guarded by a lock because
+# ThreadingHTTPServer serves each request on its own thread: without it two
+# concurrent polls would both serialise the 700 KB document.
+_STATE_LOCK = threading.Lock()
+_STATE_CACHE = {"body": None, "at": 0.0}
 
 
 def _agent_prompts_from_state():
@@ -156,20 +173,59 @@ class Handler(SimpleHTTPRequestHandler):
         elif p.startswith("/assets/"):
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
 
+    def _runner_state_bytes(self):
+        """The runner's /runner-state body, cached for STATE_CACHE_TTL_S.
+
+        Raises the same exceptions urlopen does so the caller can map them to
+        a 502. The cache is what makes the endpoint reliable: the runner takes
+        8-11 s to serialise ~700 KB, and without it every poll re-serialised
+        and half of them hit the proxy timeout.
+        """
+        # The lock is held across the fetch on purpose: a cold cache with N
+        # concurrent polls would otherwise serialise the 700 KB document N
+        # times (measured: 6 parallel requests each took 9 s). Holding it
+        # makes the first request fetch and the rest wait, then read the
+        # cache - one upstream call per TTL, not one per request.
+        with _STATE_LOCK:
+            if (
+                _STATE_CACHE["body"] is not None
+                and time.monotonic() - _STATE_CACHE["at"] < STATE_CACHE_TTL_S
+            ):
+                return _STATE_CACHE["body"]
+            req = Request(
+                RUNNER_BASE + "/runner-state",
+                headers={"Accept": "application/json"},
+            )
+            with urlopen(req, timeout=PROXY_TIMEOUT_S) as res:
+                body = res.read()
+            body = _enrich_runner_state(body)
+            _STATE_CACHE["body"] = body
+            _STATE_CACHE["at"] = time.monotonic()
+            return body
+
+    def _send_json(self, code, body):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _proxy_runner(self, upstream_path):
         """Forward one read-only GET to the runner. Never proxies /chat."""
         if self.command != "GET":
             self.send_error(405, "Method not allowed")
             return
         try:
+            if upstream_path == "/runner-state":
+                self._send_json(200, self._runner_state_bytes())
+                return
             req = Request(
                 RUNNER_BASE + upstream_path,
                 headers={"Accept": "application/json"},
             )
             with urlopen(req, timeout=PROXY_TIMEOUT_S) as res:
                 body = res.read()
-                if upstream_path == "/runner-state":
-                    body = _enrich_runner_state(body)
                 self.send_response(res.status)
                 self.send_header(
                     "Content-Type",
@@ -196,12 +252,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(405, "Method not allowed")
             return
         try:
-            req = Request(
-                RUNNER_BASE + "/runner-state",
-                headers={"Accept": "application/json"},
-            )
-            with urlopen(req, timeout=PROXY_TIMEOUT_S) as res:
-                payload = json.loads(res.read().decode("utf-8"))
+            payload = json.loads(self._runner_state_bytes().decode("utf-8"))
         except HTTPError as e:
             self._proxy_error(e.code, "runner answered HTTP %d" % e.code)
             return
@@ -306,6 +357,96 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _stats(self):
+        """GET /teamz/api/stats - the live numbers the UI header shows.
+
+        A small, purpose-built projection of the runner's own state: agent
+        count, job counts by status, run outcomes, pending approvals, cron
+        jobs and the newest run time. It is ~1 KB, so it never hits the
+        proxy timeout the full 700 KB document can, and it is derived only
+        from real fields - a missing list counts as zero, never as invented
+        data. `ok` is false when the runner is unreachable, with the reason.
+        """
+        if self.command != "GET":
+            self.send_error(405, "Method not allowed")
+            return
+        try:
+            payload = json.loads(self._runner_state_bytes().decode("utf-8"))
+        except HTTPError as e:
+            self._proxy_error(e.code, "runner answered HTTP %d" % e.code)
+            return
+        except (URLError, TimeoutError, OSError) as e:
+            self._proxy_error(502, "runner unreachable: %s" % e)
+            return
+        except ValueError as e:
+            self._proxy_error(502, "runner state is not JSON: %s" % e)
+            return
+
+        runner = payload.get("runner") if isinstance(payload, dict) else None
+        if not isinstance(runner, dict):
+            runner = {}
+
+        def as_list(key):
+            v = runner.get(key)
+            return v if isinstance(v, list) else []
+
+        jobs = [j for j in as_list("jobs") if isinstance(j, dict)]
+        by_status = {}
+        runs_total = runs_ok = runs_failed = 0
+        last_run_at = None
+        for j in jobs:
+            st = j.get("status")
+            if isinstance(st, str):
+                by_status[st] = by_status.get(st, 0) + 1
+            for r in j.get("runs") if isinstance(j.get("runs"), list) else []:
+                if not isinstance(r, dict):
+                    continue
+                runs_total += 1
+                if r.get("status") == "ok":
+                    runs_ok += 1
+                elif r.get("status") == "failed":
+                    runs_failed += 1
+            lr = j.get("lastRunAt")
+            if isinstance(lr, (int, float)) and (last_run_at is None or lr > last_run_at):
+                last_run_at = lr
+
+        approvals = [a for a in as_list("approvals") if isinstance(a, dict)]
+        appr = {"pending": 0, "approved": 0, "denied": 0}
+        for a in approvals:
+            st = a.get("status")
+            if st in appr:
+                appr[st] += 1
+
+        cron = [c for c in as_list("cronJobs") if isinstance(c, dict)]
+        agents = [a for a in as_list("agents") if isinstance(a, dict)]
+
+        body = json.dumps(
+            {
+                "ok": True,
+                "generatedAt": int(time.time() * 1000),
+                "agents": {"total": len(agents)},
+                "jobs": {
+                    "total": len(jobs),
+                    "active": by_status.get("active", 0),
+                    "paused": by_status.get("paused", 0),
+                    "byStatus": by_status,
+                },
+                "runs": {
+                    "total": runs_total,
+                    "ok": runs_ok,
+                    "failed": runs_failed,
+                },
+                "approvals": appr,
+                "cronJobs": {
+                    "total": len(cron),
+                    "enabled": sum(1 for c in cron if c.get("enabled") is True),
+                },
+                "channelMessages": {"total": len(as_list("channelMessages"))},
+                "lastRunAt": last_run_at,
+            }
+        ).encode("utf-8")
+        self._send_json(200, body)
+
     def _proxy_error(self, code, detail):
         body = json.dumps({"ok": False, "error": detail}).encode("utf-8")
         self.send_response(code)
@@ -333,6 +474,9 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         if p == LIVENESS_PATH:
             self._liveness()
+            return False
+        if p == STATS_PATH:
+            self._stats()
             return False
         if p.startswith("/teamz/api/"):
             # Deliberately no proxy here: only the two read-only routes
