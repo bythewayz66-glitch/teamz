@@ -1487,7 +1487,16 @@ export async function applyRunnerEdits(
       return { stdout: out.stdout as string, stderr: out.stderr as string };
     });
   const readState = options.readState ?? (() => readFileSync(statePath, 'utf-8'));
-  const writeState = options.writeState ?? ((text: string) => writeFileSync(statePath, text, 'utf-8'));
+  // Atomic write (tmp + rename) so the runner never reads a partial
+  // file: the runner reloads state from disk on its next tick, so no
+  // restart is needed for edits to take effect.
+  const writeState =
+    options.writeState ??
+    ((text: string) => {
+      const tmp = `${statePath}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, text, 'utf-8');
+      renameSync(tmp, statePath);
+    });
   const backupPath = `${statePath}.bak-${Date.now()}`;
   const backupState =
     options.backupState ?? ((path: string) => copyFileSync(statePath, path));
@@ -1511,54 +1520,53 @@ export async function applyRunnerEdits(
     return { applied: [], backupPath: null, detail, deferred: true };
   }
 
-  log(`loop-driver: stopping ${service} to enforce ${edits.length} runner edit(s)`);
-  await execFn('systemctl', ['stop', service]);
-  try {
-    backupState(backupPath);
-    const parsed = JSON.parse(readState()) as { jobs: Array<Record<string, unknown>> };
-    if (!Array.isArray(parsed.jobs)) {
-      throw new Error(`runner state at ${statePath} has no jobs array`);
-    }
-    const applied: RunnerEdit[] = [];
-    for (const edit of edits) {
-      if (edit.insert !== undefined) {
-        const job = edit.insert.job;
-        const id = typeof job['id'] === 'string' ? job['id'] : '';
-        if (!id) {
-          throw new Error('insert edit has no job id');
-        }
-        if (id !== edit.jobId) {
-          throw new Error(`insert edit jobId ${edit.jobId} does not match job id ${id}`);
-        }
-        if (parsed.jobs.some((candidate) => candidate['id'] === id)) {
-          throw new Error(`runner state already has job ${id} — refusing to insert a duplicate`);
-        }
-        // Index is recomputed from the freshly read state, never
-        // trusted from the tick-start snapshot: a ballot that moved
-        // mid-tick cannot misplace the insert.
-        const index = frontInsertIndex(
-          parsed.jobs as Array<{ id: string }>,
-        );
-        parsed.jobs.splice(index, 0, job);
-        applied.push(edit);
-        continue;
-      }
-      const job = parsed.jobs.find((candidate) => candidate['id'] === edit.jobId);
-      if (!job) {
-        throw new Error(`runner state has no job ${edit.jobId}`);
-      }
-      if (edit.status !== undefined) job['status'] = edit.status;
-      if (edit.enabled !== undefined) job['enabled'] = edit.enabled;
-      job['updatedAt'] = Date.now();
-      applied.push(edit);
-    }
-    writeState(`${JSON.stringify(parsed, null, 2)}\n`);
-    log(`loop-driver: wrote ${applied.length} edit(s) to ${statePath} (backup ${backupPath})`);
-    return { applied, backupPath, detail: `applied ${applied.length} edit(s)` };
-  } finally {
-    log(`loop-driver: restarting ${service}`);
-    await execFn('systemctl', ['start', service]);
+  // NO RESTART (Jesse, Dec 4, 2026 — "remove the restarts"): the
+  // runner reloads state from disk on its next tick, so edits take
+  // effect without stopping it. Stopping/restarting the runner reset
+  // the tick and starved the product loop. The write above is atomic
+  // (tmp + rename), so the runner can never read a partial file.
+  log(`loop-driver: applying ${edits.length} runner edit(s) without restart`);
+  backupState(backupPath);
+  const parsed = JSON.parse(readState()) as { jobs: Array<Record<string, unknown>> };
+  if (!Array.isArray(parsed.jobs)) {
+    throw new Error(`runner state at ${statePath} has no jobs array`);
   }
+  const applied: RunnerEdit[] = [];
+  for (const edit of edits) {
+    if (edit.insert !== undefined) {
+      const job = edit.insert.job;
+      const id = typeof job['id'] === 'string' ? job['id'] : '';
+      if (!id) {
+        throw new Error('insert edit has no job id');
+      }
+      if (id !== edit.jobId) {
+        throw new Error(`insert edit jobId ${edit.jobId} does not match job id ${id}`);
+      }
+      if (parsed.jobs.some((candidate) => candidate['id'] === id)) {
+        throw new Error(`runner state already has job ${id} — refusing to insert a duplicate`);
+      }
+      // Index is recomputed from the freshly read state, never
+      // trusted from the tick-start snapshot: a ballot that moved
+      // mid-tick cannot misplace the insert.
+      const index = frontInsertIndex(
+        parsed.jobs as Array<{ id: string }>,
+      );
+      parsed.jobs.splice(index, 0, job);
+      applied.push(edit);
+      continue;
+    }
+    const job = parsed.jobs.find((candidate) => candidate['id'] === edit.jobId);
+    if (!job) {
+      throw new Error(`runner state has no job ${edit.jobId}`);
+    }
+    if (edit.status !== undefined) job['status'] = edit.status;
+    if (edit.enabled !== undefined) job['enabled'] = edit.enabled;
+    job['updatedAt'] = Date.now();
+    applied.push(edit);
+  }
+  writeState(`${JSON.stringify(parsed, null, 2)}\n`);
+  log(`loop-driver: wrote ${applied.length} edit(s) to ${statePath} (backup ${backupPath}) — no restart`);
+  return { applied, backupPath, detail: `applied ${applied.length} edit(s)` };
 }
 
 /** Verify edits stuck by re-reading the state file (the runner reloads from disk). */
