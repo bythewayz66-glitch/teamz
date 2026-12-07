@@ -149,6 +149,38 @@ panel shows them.
   (402 FREE_LIMIT) — the schedule needs ~127+ dispatches/day, so the
   Pollinations API key is a hard requirement, not a nice-to-have.**
 
+## Daily dispatch budget
+
+The runner has a hard ceiling on upstream model calls per UTC day
+(`src/lib/dispatchBudget.ts`, enforced at the top of every tick in
+`scripts/runner.ts`). It exists because the only validated keyless
+provider — Pollinations anonymous — caps at **100 replies/day/IP** and
+answers `402 FREE_LIMIT` once that is spent. Before this governor the
+runner (20 dispatch slots, 30s per-slot gap) could fire ~2,880
+dispatches a day, burn the 100-reply cap within the first hours, and
+then 402 for the rest of the day: the fleet looked "up" but did
+nothing.
+
+- **Default cap: 90** (`DEFAULT_DAILY_DISPATCH_CAP`) — a safety margin
+  under the anonymous tier's 100/day.
+- **`TEAMZ_DAILY_DISPATCH_CAP`** (env, read in `scripts/runner.ts`)
+  overrides it. With a Pollinations API key the provider has no
+  per-IP daily cap, so raise it (e.g. `2000`). A non-numeric or
+  negative value falls back to the default rather than disabling the
+  governor.
+- **Deferral, not failure.** When the day's budget is spent the tick
+  is skipped entirely: nothing is dispatched, nothing is recorded as
+  failed, and every due cron/job stays due (its `lastRunAt` is not
+  advanced) so it catches up after the UTC reset instead of being
+  recorded as a failed 402 or parked as stuck. Each dispatch that does
+  start is counted before it reaches the endpoint.
+- **Where the count lives.** A sidecar file beside the state file
+  (`dispatch-budget.json`, e.g. `/var/lib/teamz-runner/dispatch-budget.json`),
+  written atomically after every dispatch so a restart mid-tick cannot
+  lose the count. It rolls over at UTC midnight. Keeping it out of
+  `state.json` means the governor is independent of the state schema
+  and survives a state rebuild.
+
 ## Governance
 
 Gated stages (`release` / `advertise` / `sell`, or any stage flagged

@@ -49,6 +49,12 @@ import { evaluateImplementGate, verifyStagedPatch } from '../src/lib/patchStagin
 import { evaluateStageGate, isStageGateStage } from '../src/lib/stageGate';
 import { setDefaultImplementGate, setDefaultStageGate } from '../src/lib/jobs';
 import {
+  DEFAULT_DAILY_DISPATCH_CAP,
+  hasBudget,
+  rollDispatchBudget,
+  type DispatchBudgetState,
+} from '../src/lib/dispatchBudget';
+import {
   appendRunnerGone,
   detectRunnerGone,
   findRunnerGone,
@@ -210,6 +216,37 @@ async function runOneTick(
   // Snapshot as a deep copy: processDue clones the state, so this stays
   // pristine while the tick mutates its own copy.
   const baseline: RunnerState = JSON.parse(JSON.stringify(loaded.state));
+  // Daily dispatch budget (Dec 6, 2026): the hard ceiling on upstream
+  // model calls per UTC day. The only validated keyless provider
+  // (Pollinations anonymous) caps at 100 replies/day and 402s once
+  // spent; without this the runner burned the cap in the first hours
+  // and 402'd for the rest of the day while looking "up". The counter
+  // lives in a sidecar file beside state.json (so it survives restarts
+  // and is independent of the state schema). Roll it over at UTC
+  // midnight, then skip the whole tick when the day's budget is spent:
+  // nothing is dispatched, nothing is recorded as failed, and every due
+  // cron/job stays due (its lastRunAt is not advanced) so it catches up
+  // after the reset.
+  const budgetPath = join(dirname(statePath), 'dispatch-budget.json');
+  const budget: DispatchBudgetState = rollDispatchBudget(
+    readDispatchBudget(budgetPath),
+    Date.now(),
+    DAILY_DISPATCH_CAP,
+  );
+  if (!hasBudget(budget)) {
+    log(
+      `daily dispatch budget spent (${budget.used}/${budget.cap} on ${budget.day}) — skipping this tick; due work stays due and resumes after the UTC reset`,
+    );
+    ctx.telemetry.emit('dispatch_budget_exhausted', {
+      tick: loop.tick,
+      loop: loop.half,
+      used: budget.used,
+      cap: budget.cap,
+      day: budget.day,
+    });
+    writeDispatchBudget(budgetPath, budget);
+    return { state: loaded.state, fired: [] };
+  }
   const { state, fired } = await processDueWithRhythm(loaded.state, new Date(), {
     // Provider ids from the agent endpoint's registry, for the
     // stranded-agent sweep (an agent whose provider is not in the
@@ -225,6 +262,13 @@ async function runOneTick(
     needsDir: '/opt/mem20/store/loop/needs',
     dispatchPrompt: async (agent, prompt, channelId) => {
       openTick(loaded.state);
+      // Count this dispatch against the day's budget before it reaches
+      // the endpoint. The tick-level gate above already refused a spent
+      // budget; this keeps the count exact when a tick dispatches many
+      // times (the budget can run out mid-tick, and the next tick's gate
+      // then stops the rest).
+      budget.used += 1;
+      writeDispatchBudget(budgetPath, budget);
       const id = (ctx.dispatchSeq += 1);
       const startedAtMs = Date.now();
       ctx.inFlight.set(id, { agent: agent.id, startedAtMs });
@@ -361,6 +405,51 @@ async function runOneTick(
 
 const PATCH_DIR = process.env.PATCH_DIR ?? '/var/lib/teamz-runner/patches';
 const MEM20_ROOT = process.env.MEM20_ROOT ?? '/opt/mem20';
+/**
+ * Daily dispatch budget (Dec 6, 2026): the hard ceiling on upstream
+ * model calls per UTC day. Default 90 — a safety margin under the
+ * anonymous Pollinations tier's 100 replies/day. With a Pollinations
+ * API key the provider has no per-IP daily cap, so raise this (e.g.
+ * TEAMZ_DAILY_DISPATCH_CAP=2000). A non-numeric or negative value falls
+ * back to the default rather than disabling the governor.
+ */
+const DAILY_DISPATCH_CAP = (() => {
+  const raw = process.env.TEAMZ_DAILY_DISPATCH_CAP;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_DAILY_DISPATCH_CAP;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_DAILY_DISPATCH_CAP;
+})();
+
+/**
+ * Read the daily dispatch-budget sidecar. A missing, corrupt, or
+ * yesterday-dated file is handled by rollDispatchBudget (it starts a
+ * fresh day); here we only parse. Never throws — a bad file means "no
+ * count yet", which the roll then normalizes.
+ */
+function readDispatchBudget(path: string): DispatchBudgetState | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    if (raw && typeof raw.day === 'string' && typeof raw.used === 'number' && typeof raw.cap === 'number') {
+      return { day: raw.day, used: raw.used, cap: raw.cap };
+    }
+  } catch {
+    // Missing or corrupt: start fresh.
+  }
+  return undefined;
+}
+
+/** Persist the daily dispatch-budget sidecar atomically. Best-effort. */
+function writeDispatchBudget(path: string, budget: DispatchBudgetState): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const tmp = `${path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(budget, null, 2) + '\n', 'utf-8');
+    renameSync(tmp, path);
+  } catch {
+    // Best-effort: a failed write must never break a tick. The count
+    // may under-report by one after a crash, which is the safe direction.
+  }
+}
 
 /** Read a file, returning null when it does not exist (the gate's contract). */
 function readOrNull(path: string): string | null {
