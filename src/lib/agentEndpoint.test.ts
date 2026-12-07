@@ -25,6 +25,12 @@ writeFileSync(
 writeFileSync(join(mem20, 'requirements.txt'), 'starlette<0.47\n', 'utf-8');
 writeFileSync(join(mem20, '.github', 'workflows', 'pr-gate.yml'), 'name: gate\n', 'utf-8');
 writeFileSync(join(mem20, 'secrets', 'x.txt'), 'top secret\n', 'utf-8');
+// Second package dir, for the per-job read-scope tests (Jesse, Dec 4, 2026).
+mkdirSync(join(mem20, 'mem20foo'), { recursive: true });
+writeFileSync(join(mem20, 'mem20foo', 'bar.py'), 'VALUE = 1\n', 'utf-8');
+writeFileSync(join(mem20, 'mem20foo', 'other.py'), 'OTHER = 2\n', 'utf-8');
+mkdirSync(join(mem20, 'mcp'), { recursive: true });
+writeFileSync(join(mem20, 'mcp', 'server.py'), 'SERVER = True\n', 'utf-8');
 
 function writeState(currentStageIndex: number, jobId = 'job-push-verify'): void {
   writeFileSync(
@@ -160,6 +166,195 @@ describe('repo_read', () => {
     const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: FILE }));
     expect(res.ok).toBe(true);
     expect(res.output).toContain('no episode has been produced yet');
+  });
+});
+
+describe('per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak)', () => {
+  const SCOPE_DOCS = { files: ['docs/series/cartoon/index.html'], dirs: ['docs'] };
+  const SCOPE_FOO = { files: ['mem20foo/bar.py'], dirs: ['mem20foo'] };
+
+  it('derives a scope from the files a brief names', () => {
+    const scope = endpoint.deriveReadScope(
+      'Implement the change in docs/series/cartoon/index.html and update mcp/server.py to wire it.',
+    );
+    expect(scope).not.toBeNull();
+    expect(scope?.dirs).toEqual(['docs', 'mcp']);
+    expect(scope?.files).toContain('docs/series/cartoon/index.html');
+    expect(scope?.files).toContain('mcp/server.py');
+  });
+
+  it('derives no scope when the brief names no files', () => {
+    expect(endpoint.deriveReadScope('Explore the repo and find what needs changing.')).toBeNull();
+    expect(endpoint.deriveReadScope('')).toBeNull();
+  });
+
+  it('ignores URL hosts when extracting mentions', () => {
+    const scope = endpoint.deriveReadScope(
+      'See https://github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md for context, then edit docs/series/cartoon/index.html.',
+    );
+    expect(scope?.dirs).toEqual(['docs']);
+    expect(scope?.files).not.toContain('github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md');
+  });
+
+  it('path-shaped prose naming no real repo directory yields no scope (live Dec 4, 2026: a job scoped to just "12" had its grep refused)', () => {
+    expect(
+      endpoint.deriveReadScope('See bythewayz66-glitch/mem20/foo/ and the 12/ step in TODO/ for the plan.'),
+    ).toBeNull();
+    expect(endpoint.deriveReadScope('Version 12/34/ of the plan, see es/mock/ns/ for the old shape.')).toBeNull();
+  });
+
+  it('a new file in a real directory still scopes that directory (the file itself is not listed until it exists)', () => {
+    const scope = endpoint.deriveReadScope('Create mem20foo/newtool.py and wire it in mcp/server.py.');
+    expect(scope).not.toBeNull();
+    expect(scope?.dirs).toEqual(['mcp', 'mem20foo']);
+    expect(scope?.files).toEqual(['mcp/server.py']);
+  });
+
+  it('isPathInReadScope allows named files and their top-level dirs, nothing else', () => {
+    expect(endpoint.isPathInReadScope('docs/series/cartoon/index.html', SCOPE_DOCS)).toBe(true);
+    expect(endpoint.isPathInReadScope('docs/other.md', SCOPE_DOCS)).toBe(true);
+    expect(endpoint.isPathInReadScope('requirements.txt', SCOPE_DOCS)).toBe(false);
+    expect(endpoint.isPathInReadScope('mem20foo/bar.py', SCOPE_DOCS)).toBe(false);
+    expect(endpoint.isPathInReadScope('docs/series/cartoon/index.html', null)).toBe(true);
+  });
+
+  it('readScopeForJob scopes only implement-stage jobs', () => {
+    const brief = 'Stage the patch for job-scope-test in docs/series/cartoon/index.html.';
+    const stateImplement = {
+      jobs: [
+        {
+          id: 'job-scope-test',
+          stages: [{ stage: 'design' }, { stage: 'implement' }, { stage: 'upgrade' }],
+          currentStageIndex: 1,
+        },
+      ],
+    };
+    expect(endpoint.readScopeForJob(brief, 'job-scope-test', stateImplement)?.dirs).toEqual(['docs']);
+    const stateDesign = {
+      jobs: [
+        {
+          id: 'job-scope-test',
+          stages: [{ stage: 'design' }, { stage: 'implement' }, { stage: 'upgrade' }],
+          currentStageIndex: 0,
+        },
+      ],
+    };
+    expect(endpoint.readScopeForJob(brief, 'job-scope-test', stateDesign)).toBeNull();
+    expect(endpoint.readScopeForJob(brief, 'job-no-such-job', stateImplement)).toBeNull();
+    expect(endpoint.readScopeForJob(brief, '', stateImplement)).toBeNull();
+    expect(endpoint.readScopeForJob(brief, 'job-scope-test', null)).toBeNull();
+  });
+
+  it('jobIdFromDispatchText finds the job id in a brief', () => {
+    expect(endpoint.jobIdFromDispatchText('Implement job-dreamwork-foo for the implement stage.')).toBe(
+      'job-dreamwork-foo',
+    );
+    expect(endpoint.jobIdFromDispatchText('No job here.')).toBeNull();
+  });
+
+  it('the scope block tells the agent what it may read', () => {
+    const block = endpoint.readScopePromptBlock(SCOPE_DOCS);
+    expect(block).toContain('Files you may read');
+    expect(block).toContain('docs/');
+    expect(endpoint.readScopePromptBlock(null)).toBe('');
+  });
+
+  it('repo_read allows a read inside the job scope', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: FILE }), {
+      readScope: SCOPE_DOCS,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('no episode has been produced yet');
+  });
+
+  it('repo_read allows a sibling in the same scoped directory', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'mem20foo/other.py' }), {
+      readScope: SCOPE_FOO,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('OTHER = 2');
+  });
+
+  it('repo_read refuses a read outside the job scope and names what may be read', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'requirements.txt' }), {
+      readScope: SCOPE_DOCS,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain('outside this job');
+    expect(res.output).toContain('docs/');
+    const res2 = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'mem20foo/bar.py' }), {
+      readScope: SCOPE_DOCS,
+    });
+    expect(res2.ok).toBe(false);
+    expect(res2.output).toContain('outside this job');
+  });
+
+  it('repo_read without a scope reads as before (graceful degradation)', async () => {
+    const res = await endpoint.executeTool('repo_read', JSON.stringify({ file: 'requirements.txt' }));
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('starlette');
+  });
+
+  it('shell allows a command with no repo path and one inside the scope', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'echo hello', cwd: dir }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('hello');
+    const res2 = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: `cat ${FILE}`, cwd: mem20 }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res2.ok).toBe(true);
+    expect(res2.output).toContain('no episode has been produced yet');
+  });
+
+  it('shell ignores URLs (they are not repo paths)', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'echo https://github.com/bythewayz66-glitch/mem20/blob/main/docs/x.md', cwd: dir }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(true);
+  });
+
+  it('shell ignores .git (version-control metadata, not repo content — a grep -v .git/ exclusion is not a read)', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'grep -r "no episode" docs/ | grep -v .git/', cwd: mem20 }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('no episode has been produced yet');
+  });
+
+  it('shell refuses a command that reads a repo file outside the scope', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'cat requirements.txt', cwd: mem20 }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain('outside this job');
+    const res2 = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: `cat ${join(mem20, 'requirements.txt')}`, cwd: dir }),
+      { readScope: SCOPE_DOCS },
+    );
+    expect(res2.ok).toBe(false);
+    expect(res2.output).toContain('outside this job');
+  });
+
+  it('shell without a scope runs as before (graceful degradation)', async () => {
+    const res = await endpoint.executeTool(
+      'shell',
+      JSON.stringify({ command: 'cat requirements.txt', cwd: mem20 }),
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('starlette');
   });
 });
 
@@ -486,6 +681,170 @@ describe('room_read', () => {
   });
 });
 
+describe('room_write (Jesse, Dec 4, 2026 — create the missing room write tool and give it to everyone)', () => {
+  // Same throwaway state file as the room_read tests.
+  function writeRoomState(): void {
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        agents: [
+          { id: 'agent-backend-architect', name: 'Backend Architect', endpointUrl: 'http://127.0.0.1:8897/chat', model: 'kilo-auto/free', provider: 'kilo' },
+          { id: 'agent-qa-tester', name: 'QA Tester', endpointUrl: 'http://127.0.0.1:8897/chat', model: 'qwen/qwen3.8-27b', provider: 'groq' },
+          { id: 'agent-orchestrator', name: 'Orchestrator', endpointUrl: 'http://127.0.0.1:8897/chat', model: 'kilo-auto/free', provider: 'kilo' },
+        ],
+        jobs: [],
+        triggers: [],
+        approvals: [],
+        cronJobs: [],
+        channelMessages: [
+          { id: 'msg-1', channelId: 'conv-build-room', agentId: 'agent-triage', agentName: 'Triage Agent', kind: 'triage', text: 'Triage for denied build of "Verify" (Reviewer: too risky): REASSIGN: @agent-backend-architect — fix the auth check and resubmit.', ts: 1000 },
+        ],
+        rateLimitRescues: [],
+        rateLimitBackoff: {},
+      }),
+      'utf-8',
+    );
+  }
+
+  function readMessages(): Array<{ id: string; channelId: string; agentId: string; agentName: string; kind: string; text: string; ts: number }> {
+    return JSON.parse(readFileSync(statePath, 'utf-8')).channelMessages;
+  }
+
+  it('posts a message and it lands in the room record room_read reads', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool(
+      'room_write',
+      JSON.stringify({ text: 'Build is green — moving on.' }),
+      { agentId: 'agent-orchestrator', agentName: 'Orchestrator' },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('posted to the Build Room as msg-');
+    const messages = readMessages();
+    expect(messages).toHaveLength(2);
+    const posted = messages[1];
+    expect(posted.channelId).toBe('conv-build-room');
+    expect(posted.agentId).toBe('agent-orchestrator');
+    expect(posted.agentName).toBe('Orchestrator');
+    expect(posted.text).toBe('Build is green — moving on.');
+    // And room_read sees it.
+    const read = await endpoint.executeTool('room_read', JSON.stringify({ what: 'room' }));
+    expect(read.output).toContain('Build is green');
+  });
+
+  it('@mentioning a known agent records kind mention and names the agent', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool(
+      'room_write',
+      JSON.stringify({ text: '@agent-qa-tester — test the new login page and report back.' }),
+      { agentId: 'agent-orchestrator', agentName: 'Orchestrator' },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain('kind mention');
+    expect(res.output).toContain('QA Tester');
+    const posted = readMessages()[1];
+    expect(posted.kind).toBe('mention');
+  });
+
+  it('a plain post from the Orchestrator records kind orchestrator', async () => {
+    writeRoomState();
+    await endpoint.executeTool('room_write', JSON.stringify({ text: 'No unassigned work right now.' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(readMessages()[1].kind).toBe('orchestrator');
+  });
+
+  it('a plain post from a supervisor records kind supervisor', async () => {
+    writeRoomState();
+    await endpoint.executeTool('room_write', JSON.stringify({ text: 'Quality queue is clear.' }), {
+      agentId: 'agent-supervisor-quality',
+      agentName: 'Quality Supervisor',
+    });
+    expect(readMessages()[1].kind).toBe('supervisor');
+  });
+
+  it('a post with no caller context still lands, as kind cron', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool('room_write', JSON.stringify({ text: 'Hello room.' }));
+    expect(res.ok).toBe(true);
+    const posted = readMessages()[1];
+    expect(posted.kind).toBe('cron');
+    expect(posted.agentName).toBe('Unknown agent');
+  });
+
+  it('missing or empty text is refused, not posted', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool('room_write', JSON.stringify({}), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain('room_write needs');
+    expect(readMessages()).toHaveLength(1);
+    const blank = await endpoint.executeTool('room_write', JSON.stringify({ text: '   ' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(blank.ok).toBe(false);
+    expect(readMessages()).toHaveLength(1);
+  });
+
+  it('invalid JSON and an unknown kind are refused, not posted', async () => {
+    writeRoomState();
+    const bad = await endpoint.executeTool('room_write', 'not json{', {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(bad.ok).toBe(false);
+    expect(bad.output).toContain('room_write needs a JSON object');
+    const kind = await endpoint.executeTool('room_write', JSON.stringify({ text: 'Hi.', kind: 'shout' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(kind.ok).toBe(false);
+    expect(kind.output).toContain('unknown kind');
+    expect(readMessages()).toHaveLength(1);
+  });
+
+  it('text over 4000 chars is truncated to 4000', async () => {
+    writeRoomState();
+    await endpoint.executeTool('room_write', JSON.stringify({ text: 'x'.repeat(5000) }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(readMessages()[1].text).toHaveLength(4000);
+  });
+
+  it('appears in the tool inventory only for agents allowed to call it', () => {
+    expect(endpoint.inventoryText(['room_read', 'room_write'])).toContain('room_write');
+    expect(endpoint.inventoryText(['room_read'])).not.toContain('room_write');
+  });
+
+  it('is declared in OPENAI_TOOLS, so the model can actually call it', () => {
+    const declared = new Set(
+      endpoint.openaiToolsFor(['room_write']).map((t: { function: { name: string } }) => t.function.name),
+    );
+    expect(declared.has('room_write')).toBe(true);
+  });
+
+  it('the roomwrite alias resolves to room_write', async () => {
+    writeRoomState();
+    const res = await endpoint.executeTool('roomwrite', JSON.stringify({ text: 'Via alias.' }), {
+      agentId: 'agent-orchestrator',
+      agentName: 'Orchestrator',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.tool).toBe('room_write');
+    expect(readMessages()).toHaveLength(2);
+  });
+
+  it('the permission gate refuses it for agents without room_write', () => {
+    expect(endpoint.isToolAllowed('room_write', ['room_read'])).toBe(false);
+    expect(endpoint.isToolAllowed('room_write', ['room_read', 'room_write'])).toBe(true);
+  });
+});
+
 describe('usage tracking (Jesse, Nov 26, 2026 — exact daily totals, not estimates)', () => {
   const usagePath = join(dir, 'usage-daily.json');
 
@@ -656,6 +1015,82 @@ describe('partial output on iteration limit (teamz #28)', () => {
     // Pollinations enforces a 50s gap between upstream calls in-process
     // (callWithSpacing); two propose calls in this dispatch can each wait
     // out part of that window. The timeout is explicit.
+  }, 180_000);
+});
+
+describe('stated vs enforced iteration budget (Jesse, Dec 4, 2026)', () => {
+  it('resolveIterationBudgets splits the enforced limit from the stated one', () => {
+    expect(endpoint.resolveIterationBudgets({ maxIterations: 500, statedMaxIterations: 100 })).toEqual({
+      enforced: 500,
+      stated: 100,
+    });
+    // A stated budget without an enforced one is clamped to what the
+    // loop allows — the agent is never told a number above its real limit.
+    expect(endpoint.resolveIterationBudgets({ statedMaxIterations: 100 })).toEqual({ enforced: 25, stated: 25 });
+    expect(endpoint.resolveIterationBudgets({ maxIterations: 50 })).toEqual({ enforced: 50, stated: 50 });
+    expect(endpoint.resolveIterationBudgets({})).toEqual({ enforced: 25, stated: 25 });
+  });
+
+  it('a /chat dispatch tells the model the stated budget, not the enforced one', async () => {
+    // The model answers "final" on the first propose call, so the loop
+    // ends after one iteration; what matters here is the system prompt
+    // the upstream call carried, captured from the mocked fetch.
+    const payload = JSON.stringify({
+      choices: [{ message: { content: '{"action":"final","final":"done"}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+    const seenBodies: string[] = [];
+    const realFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url: string, init?: unknown) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, init as RequestInit);
+      if (init && typeof init === 'object' && 'body' in init) seenBodies.push(String((init as { body: unknown }).body));
+      return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { server } = endpoint;
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      expect(port).toBeGreaterThan(0);
+      const res = await fetch(`http://127.0.0.1:${port}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agent: {
+            id: 'agent-minimal-change-engineer',
+            name: 'Minimal Change Engineer',
+            systemPrompt: 'You are Minimal Change Engineer.',
+            // The real implement permissions (runner-agents.json): with
+            // no permissions the endpoint declares every tool, the
+            // prompt busts the free-tier cap, and the budget line is
+            // truncated off the system message before the model sees it.
+            permissions: ['wikipedia', 'weather', 'calculator', 'web_search', 'fetch_url', 'repo_read', 'room_read', 'toolchest_search', 'toolchest_call', 'stage_patch', 'shell'],
+            skills: [
+              { key: 'code-review', label: 'Code Review', level: 5 },
+              { key: 'debugging', label: 'Debugging', level: 4 },
+              { key: 'testing', label: 'Testing', level: 4 },
+            ],
+            maxIterations: 500,
+            statedMaxIterations: 100,
+          },
+          messages: [{ role: 'user', content: 'Stage the patch.' }],
+          channel: { id: 'conv-build-room' },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.reply).toBe('done');
+      // The model was told 100 — not the 500 the loop actually allows.
+      expect(seenBodies.length).toBeGreaterThan(0);
+      const upstream = JSON.parse(seenBodies[0]) as { messages: Array<{ content: string }> };
+      const systemPrompt = upstream.messages[0]?.content ?? '';
+      expect(systemPrompt).toContain('at most 100 tool calls');
+      expect(systemPrompt).not.toContain('at most 500 tool calls');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      vi.unstubAllGlobals();
+    }
   }, 180_000);
 });
 
@@ -1195,7 +1630,7 @@ describe('context accounting (teamz #30)', () => {
 describe('free-API prompt cap (Jesse, Nov 28, 2026 — Pollinations 413, fleet-wide)', () => {
   const { truncateForFreeTier, FREE_PROMPT_CHAR_LIMIT, openaiToolsFor } = endpoint;
   // A real dispatch declares only the tools the agent may call (Dec 1,
-  // 2026 — the full 113-declaration registry is ~31k chars and would
+  // 2026 — the full 114-declaration registry is ~31k chars and would
   // blow the cap on its own, so the cap is measured against the
   // filtered set, exactly as the dispatch does).
   const tools = openaiToolsFor(['room_read', 'calculator', 'wikipedia', 'weather', 'repo_read', 'stage_patch']);
@@ -1258,6 +1693,7 @@ describe('tool declarations (Jesse, Nov 28, 2026 — the Orchestrator was told t
       expect((TOOL_NAMES as string[])).toContain(name);
     }
     expect(declared.has('room_read')).toBe(true);
+    expect(declared.has('room_write')).toBe(true);
     expect(declared.has('repo_read')).toBe(true);
     expect(declared.has('stage_patch')).toBe(true);
     expect(declared.has('fetch_url')).toBe(true);

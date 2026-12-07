@@ -104,10 +104,22 @@ export interface ApprovalRequest {
    * Who decided this request. The Reviewer agent is the sole approver of
    * the change itself; `mechanical-gate` is the pre-Reviewer check that
    * refuses a malformed or unverifiable patch before it ever costs a
-   * Reviewer dispatch (see `lib/patchGate.ts`). Absent on old records
-   * created before the Reviewer became the sole decision-maker.
+   * Reviewer dispatch (see `lib/patchGate.ts`), and `jesse-bypass` is
+   * Jesse-initiated work, judgment skipped by the
+   * disabled-until-authenticated bypass (see scripts/runner-lib.ts).
+   * Absent on old records created before the Reviewer became the sole
+   * decision-maker.
    */
-  decidedBy?: 'reviewer' | 'mechanical-gate';
+  decidedBy?: 'reviewer' | 'mechanical-gate' | 'jesse-bypass';
+  /**
+   * Who the work was initiated by. 'jesse' marks work Jesse himself
+   * created (manual / Jesse-seeded creation path only — never set by
+   * an agent's @mention or a job file). Absent means 'fleet'. The
+   * Jesse bypass reads this flag; it ships DISABLED until the
+   * authenticated creation path exists, so an absent flag never
+   * bypasses anything by accident.
+   */
+  initiatedBy?: 'jesse' | 'fleet';
   /**
    * Epoch ms the runner expired this request because it sat unused past the
    * TTL (see scripts/runner-rhythm.ts). An expired request is neither live
@@ -131,6 +143,7 @@ export function requestApproval(
   stage: JobStage,
   reason: string,
   nowMs: number = Date.now(),
+  initiatedBy?: 'jesse' | 'fleet',
 ): ApprovalRequest {
   return {
     id: `appr-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -142,6 +155,7 @@ export function requestApproval(
     status: 'pending',
     decidedAt: null,
     consumedAt: null,
+    ...(initiatedBy ? { initiatedBy } : {}),
   };
 }
 
@@ -233,6 +247,39 @@ export function decideApproval(
 }
 
 /**
+ * Record a decision on a request, naming who decided it. The label in
+ * the recorded reason says which decider acted, so an audit can tell a
+ * Reviewer decision from a machine one: 'reviewer' keeps the exact
+ * format decideApprovalByReviewer always used; 'mechanical-gate' is
+ * the mechanical review gate's denial; 'jesse-bypass' is the
+ * Jesse-initiated bypass (disabled until authenticated).
+ */
+export function decideApprovalByDecider(
+  request: ApprovalRequest,
+  decision: 'approved' | 'denied',
+  reason: string,
+  decidedBy: 'reviewer' | 'mechanical-gate' | 'jesse-bypass',
+  nowMs: number = Date.now(),
+): ApprovalRequest {
+  if (request.status !== 'pending') {
+    throw new Error(`approval ${request.id} is already ${request.status}`);
+  }
+  const label =
+    decidedBy === 'reviewer'
+      ? 'Reviewer'
+      : decidedBy === 'mechanical-gate'
+        ? 'Mechanical gate'
+        : 'Jesse bypass';
+  return {
+    ...request,
+    status: decision,
+    decidedAt: nowMs,
+    decidedBy,
+    reason: `${request.reason} — ${label} ${decision}: ${reason}`,
+  };
+}
+
+/**
  * Record the Reviewer agent's decision on a request, with its reason
  * attached. The record says who decided it, so an audit can see every
  * decision was the Reviewer's — there is no other approver.
@@ -243,16 +290,7 @@ export function decideApprovalByReviewer(
   reason: string,
   nowMs: number = Date.now(),
 ): ApprovalRequest {
-  if (request.status !== 'pending') {
-    throw new Error(`approval ${request.id} is already ${request.status}`);
-  }
-  return {
-    ...request,
-    status: decision,
-    decidedAt: nowMs,
-    decidedBy: 'reviewer',
-    reason: `${request.reason} — Reviewer ${decision}: ${reason}`,
-  };
+  return decideApprovalByDecider(request, decision, reason, 'reviewer', nowMs);
 }
 
 /**

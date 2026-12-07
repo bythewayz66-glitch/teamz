@@ -8,6 +8,7 @@ import {
   isCommandAllowed,
   isJobDue,
   isRecurringJob,
+  lastGoodRun,
   parkForApproval,
   pauseJob,
   publishDocsTemplate,
@@ -184,6 +185,29 @@ describe('stage progression', () => {
     expect(done2.job.status).toBe('done');
     expect(currentStage(done2.job)).toBeNull();
     expect(startStage(done2.job, [], T0 + 200_000).ok).toBe(false);
+  });
+
+  it('a retry prompt quotes the previous failed attempt, so the agent sees why it failed', () => {
+    let job = twoStageJob();
+    const started = startStage(job, [], T0);
+    expect(started.ok).toBe(true);
+    if (!started.ok) throw new Error('unreachable');
+    job = started.job;
+    const failed = completeStageRun(
+      job,
+      started.run.id,
+      'The design was rejected: it named a file that does not exist.',
+      false,
+      [],
+      T0 + 60_000,
+    );
+    job = failed.job;
+    expect(currentStage(job)?.stage).toBe('design');
+    // The retry prompt for the same stage carries the failure, so the
+    // agent fixes that instead of repeating the same approach.
+    const retryPrompt = buildStagePrompt(job, currentStage(job)!);
+    expect(retryPrompt).toContain('previous attempt at this stage failed');
+    expect(retryPrompt).toContain('named a file that does not exist');
   });
 
   it('a failed run does not advance the stage, so the next tick retries it', () => {
@@ -638,5 +662,44 @@ describe('recurring job auto-reset', () => {
     expect(restored.runs).toHaveLength(0);
     // The restored job can run its next cycle.
     expect(startStage(restored, [], T0 + 4000).ok).toBe(true);
+  });
+
+  it('resetJobCycle keeps the just-finished run for external readers, not for context', () => {
+    let job = recurringJob({ kind: 'cron', expr: '0 */6 * * *' });
+    const first = runStage(job, T0, true, 'designed');
+    const last = runStage(first.job, T0 + 2000, true, 'implemented');
+    expect(last.reset).toBe(true);
+    job = last.job;
+    expect(job.runs).toHaveLength(0);
+    expect(job.lastCompletedRun?.status).toBe('ok');
+    expect(job.lastCompletedRun?.stage).toBe('implement');
+    expect(job.lastCompletedRun?.output).toBe('implemented');
+    // The new cycle builds no context from the previous cycle.
+    expect(lastGoodRun(job, 'design')).toBeUndefined();
+    expect(lastGoodRun(job, 'implement')).toBeUndefined();
+    expect(buildStagePrompt(job, currentStage(job)!)).not.toContain('implemented');
+    // Run the new cycle's design stage: the implement prompt that follows
+    // quotes only the new design output, never the old cycle's.
+    const redesigned = runStage(job, T0 + 4000, true, 'redesigned');
+    expect(redesigned.reset).toBe(false);
+    const implementPrompt = buildStagePrompt(redesigned.job, currentStage(redesigned.job)!);
+    expect(implementPrompt).toContain('redesigned');
+    expect(implementPrompt).not.toContain('implemented');
+  });
+
+  it('deserializeJob preserves lastCompletedRun across the reset', () => {
+    let job = recurringJob({ kind: 'cron', expr: '0 */6 * * *' });
+    const first = runStage(job, T0, true, 'designed');
+    const last = runStage(first.job, T0 + 2000, true, 'implemented');
+    expect(last.reset).toBe(true);
+    const restored = deserializeJob(JSON.parse(serializeJob(last.job)));
+    expect(restored.lastCompletedRun?.output).toBe('implemented');
+    expect(restored.lastCompletedRun?.status).toBe('ok');
+    expect(restored.runs).toHaveLength(0);
+    expect(restored.cyclesCompleted).toBe(1);
+    // A malformed field is dropped, not trusted.
+    const raw = JSON.parse(serializeJob(last.job));
+    raw.lastCompletedRun = 'junk';
+    expect(deserializeJob(raw).lastCompletedRun).toBeNull();
   });
 });

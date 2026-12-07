@@ -136,6 +136,26 @@ describe('UI seed — mock.ts matches the roster exactly', () => {
     expect(mockText).toContain("'agent-orchestrator',\n    ),");
   });
 
+  it('the Orchestrator prompt no longer carries the need/dream sections — the need router owns them (LLM-to-runtime rewrite, Dec 3 2026)', () => {
+    // The DREAMZ SEEDING + NEED-BASED JOBS sections were deleted from
+    // the Orchestrator prompt: its 15-min cron no longer dispatches, so
+    // it cannot seed needs or assign jobs by @mention. The need router
+    // (routeNeeds in runner-lib.ts) detects problems and gaps from
+    // state, writes the need file, and creates the need-based job —
+    // a dream is still never left alone: an unmatched need is recorded
+    // as unassigned in state, never dropped.
+    const orchestrator = roster.find((a: { id: string }) => a.id === 'agent-orchestrator');
+    expect(orchestrator).toBeDefined();
+    expect(orchestrator!.systemPrompt).not.toContain('DREAMZ SEEDING');
+    expect(orchestrator!.systemPrompt).not.toContain('NEED-BASED JOBS');
+    expect(mockText).not.toContain('NEED-BASED JOBS');
+    expect(mockText).not.toContain('never leave a need as a dream alone');
+    // The rest of the prompt is intact — core drive, triage, docs rule.
+    expect(orchestrator!.systemPrompt).toContain('CORE DRIVE');
+    expect(orchestrator!.systemPrompt).toContain('TRIAGE:');
+    expect(orchestrator!.systemPrompt).toContain('DOCS RULE');
+  });
+
   it('every new agent has skills and the tool set', () => {
     // The 4 original agents are defined by id constant (AGENT_SCOUT, …);
     // every other roster agent uses its literal id.

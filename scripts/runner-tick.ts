@@ -18,12 +18,14 @@ import {
   processDue,
   RESCUE_BACKOFF_MAX_MS,
   saveRunnerState,
+  sendStuckJobToDreamz,
   type ProcessDueResult,
   type RateLimitEvent,
   type RunnerDeps,
   type RunnerState,
+  type TickHalf,
 } from './runner-lib';
-import { currentStage, parkForApproval, resumeJob } from '../src/lib/jobs';
+import { currentStage, parkForApproval, pauseJob, resumeJob } from '../src/lib/jobs';
 import { decideApprovalByMechanicalGate, requestApproval } from '../src/lib/governance';
 import { checkStagedPatch, type PatchTestEvidence } from '../src/lib/patchGate';
 import { expireDispatchedRuns } from './job-lifecycle';
@@ -193,18 +195,45 @@ export async function processDueWithRhythm(
   input: RunnerState,
   now: Date,
   deps: TickDeps,
+  opts: { only?: TickHalf } = {},
 ): Promise<ProcessDueResult> {
   const nowMs = now.getTime();
   const state: RunnerState = structuredClone(input);
   const events: RhythmEvent[] = [];
 
-  events.push(...reapOrphanedRuns(state, nowMs));
+  const reaped = reapOrphanedRuns(state, nowMs);
+  events.push(...reaped);
   // The dispatch-timeout rule (job-lifecycle-timeout primitive): a run whose
   // process is alive but whose agent never answered is not an orphan — it
   // blew its budget and must fail at the job's own timeout (default 30 min),
   // not wait for the 2 h orphan backstop. Runs with no startedAt are left
   // alone, never failed on missing evidence.
   events.push(...expireDispatchedRuns(state, nowMs));
+  // Stuck-job rule (Jesse, Dec 4 2026): an orphaned run is a stuck job —
+  // send it to Dreamz and move on. The reaped run is already failed, so
+  // the stage would retry on the next tick; park the job 'paused' instead
+  // (never auto-resumed) so it cannot tight-loop, and let Dreamz dream
+  // about the blocker. Fire-and-forget: the need write never blocks the
+  // tick and never waits for a reply.
+  for (const e of reaped) {
+    const job = state.jobs.find((j) => j.id === e.fields.jobId);
+    if (!job) continue;
+    const stage = String(e.fields.stage ?? '');
+    const file = sendStuckJobToDreamz(
+      deps.needsDir,
+      job,
+      stage,
+      `orphaned run reaped after ${String(e.fields.ageMin ?? '?')} min — the runner that started it is gone`,
+      nowMs,
+      deps.log,
+    );
+    state.jobs = state.jobs.map((j) => (j.id === job.id ? pauseJob(job, nowMs) : j));
+    events.push({
+      type: 'stuck_to_dreamz',
+      line: `job ${job.name} / ${stage}: STUCK (orphaned run) — sent to Dreamz${file ? ` (need ${file})` : ''} — parked, machine moves on`,
+      fields: { jobId: job.id, stage },
+    });
+  }
   const expired = expireStaleApprovals(state, nowMs);
   events.push(...expired);
   // processDue resumes a transiently parked job (no pending or denied request
@@ -281,7 +310,7 @@ export async function processDueWithRhythm(
       return reply;
     },
   };
-  const out = await processDue(state, now, wrapped);
+  const out = await processDue(state, now, wrapped, opts);
 
   const byId = new Map(out.state.jobs.map((j) => [j.id, j]));
   const restored = originalOrder.map((id) => byId.get(id)).filter((j): j is NonNullable<typeof j> => Boolean(j));
