@@ -5480,9 +5480,9 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
       .map((s) => {
         const label = s.label ?? s.key;
         if (!label) return null;
-        const level = typeof s.level === 'number' ? ` (L${s.level})` : '';
-        const guidance = s.description ? `: ${s.description}` : '';
-        return `- ${label}${level}${guidance}`;
+        const level = Number.isFinite(s.level) ? ` (L${s.level})` : '';
+        const description = s.description?.trim();
+        return description ? `- ${label}${level}: ${description}` : `- ${label}${level}`;
       })
       .filter(Boolean);
     if (top.length) blocks.push(`## Skills\n${top.join('\n')}`);
