@@ -2,9 +2,9 @@ import type { Agent, AgentStatus } from '../types';
 import { shapeDef } from '../data/avatars';
 
 const STATUS_LABEL: Record<AgentStatus, string> = {
-  online: 'Online',
-  busy: 'Busy',
-  offline: 'Offline',
+  online: 'Active in the last 24h',
+  busy: 'Working — a dispatch is open',
+  offline: 'Idle — no run in the last 24h',
 };
 
 const STATUS_COLOR: Record<AgentStatus, string> = {
