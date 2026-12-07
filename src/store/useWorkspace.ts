@@ -19,6 +19,7 @@ import { runMentionChain } from '../lib/mentionFlow';
 import { sendToAgent } from '../api/agents';
 import { getSettings } from '../api/settings';
 import { fetchRunnerState, type RunnerAgentSummary } from '../api/runnerState';
+import { buildAgentActivity, type AgentActivity } from '../lib/liveStats';
 import {
   BUILD_ROOM_ID,
   agentFromRunner,
@@ -204,10 +205,22 @@ export interface UseWorkspace {
  * moved) reaches the UI without anyone having to reset demo data.
  * Server is the source of truth for the operational fields (name,
  * endpoint, model, provider) and for what it dispatches with (prompt,
- * skills). Local-only fields (emoji, accent, status) are left alone, and
- * agents that only exist locally are kept.
+ * skills), and — when the caller supplies the activity map — for `status`.
+ * Local-only fields (emoji, accent) are left alone, and agents that only
+ * exist locally are kept.
+ *
+ * `status` is the one operational field that cannot come from the agent
+ * record itself: the runner's agent list says nothing about whether the
+ * agent is working right now. Without `activity` the merged status is left
+ * as-is, which is why every caller that syncs live data must pass
+ * `buildAgentActivity(...)` — otherwise the sidebar keeps a status from the
+ * first load and a newly-seen agent reads `offline` until a reload.
  */
-export function mergeRunnerAgents(prev: WorkspaceState, serverAgents: RunnerAgentSummary[]): WorkspaceState {
+export function mergeRunnerAgents(
+  prev: WorkspaceState,
+  serverAgents: RunnerAgentSummary[],
+  activity?: Map<string, AgentActivity>,
+): WorkspaceState {
   if (serverAgents.length === 0) return prev;
   let changed = false;
   const byId = new Map(prev.agents.map((a) => [a.id, a]));
@@ -216,8 +229,10 @@ export function mergeRunnerAgents(prev: WorkspaceState, serverAgents: RunnerAgen
     if (!s.id) continue;
     const endpointUrl = s.endpointUrl ? browserEndpointUrl(s.endpointUrl) : '';
     const existing = byId.get(s.id);
+    const act = activity?.get(s.id);
     if (existing) {
       const patch: Partial<Agent> = {};
+      if (act && act.status !== existing.status) patch.status = act.status;
       if (s.name && s.name !== existing.name) patch.name = s.name;
       if (endpointUrl && endpointUrl !== existing.endpointUrl) patch.endpointUrl = endpointUrl;
       if (s.model && s.model !== existing.model) patch.model = s.model;
@@ -244,7 +259,7 @@ export function mergeRunnerAgents(prev: WorkspaceState, serverAgents: RunnerAgen
     } else {
       // A new live agent: deterministic tint from its id, and whatever prompt
       // and skills the runner reports \u2014 empty when it reports none.
-      agents.push(agentFromRunner(s, Date.now()));
+      agents.push(agentFromRunner(s, Date.now(), activity));
       changed = true;
     }
   }
@@ -384,7 +399,7 @@ export function useWorkspace(): UseWorkspace {
               }
               if (changed) next = { ...next, messages };
             }
-            next = mergeRunnerAgents(next, s.agents);
+            next = mergeRunnerAgents(next, s.agents, buildAgentActivity(s, Date.now()));
             return next;
           });
         })
