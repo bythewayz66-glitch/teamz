@@ -29,6 +29,8 @@
  *  - `scripts/push-mem20.py` (`validate_patch` / `push_one`, the push side)
  */
 
+import { isPathBlocked } from './blockedPathGuard';
+
 /** A staged patch, exactly as `stage_patch` writes it to `PATCH_DIR`. */
 export interface StagedPatch {
   jobId: string;
@@ -104,12 +106,6 @@ export interface PatchGateResult {
 /** Same shape the staging endpoint and the push script both accept. */
 const JOB_ID_RE = /^job-[a-z0-9][a-z0-9-]*$/;
 
-/** Mirrors `PATCH_BLOCKED_*` in `scripts/agent-endpoint/agent.mjs`. */
-const BLOCKED_PREFIXES = ['.github/', '.git/'];
-const BLOCKED_NAMES = new Set(['requirements.txt']);
-const BLOCKED_SEGMENTS = new Set(['secrets', '.git']);
-const BLOCKED_SUFFIXES = ['.env'];
-
 /** Mirrors `MAX_OLD_TEXT_CHARS` / `MAX_NEW_TEXT_CHARS` / `MAX_MESSAGE_CHARS`. */
 export const MAX_OLD_TEXT_CHARS = 2000;
 export const MAX_NEW_TEXT_CHARS = 5000;
@@ -158,19 +154,14 @@ export function isCodeFile(file: string): boolean {
 }
 
 /**
- * Is this repo-relative path blocked from the governed push path? Blocked
- * paths are the ones the staging endpoint and the push script both refuse:
- * workflow files, git internals, `requirements.txt` (Jesse decides that one),
- * anything under `secrets/`, and `*.env`.
+ * Is this repo-relative path blocked from the governed push path? Delegates
+ * to the single source in `blockedPathGuard.ts` — workflow files, git
+ * internals, `requirements.txt` (Jesse decides that one), anything under
+ * `secrets/`, and `*.env`. The old hand-copied table here was the third
+ * copy of the same list; it is gone.
  */
 export function isBlockedPath(file: string): boolean {
-  const rel = file.replace(/\\/g, '/');
-  if (BLOCKED_PREFIXES.some((p) => rel.startsWith(p))) return true;
-  const segments = rel.split('/');
-  if (segments.some((s) => BLOCKED_SEGMENTS.has(s))) return true;
-  const name = segments[segments.length - 1] ?? '';
-  if (BLOCKED_NAMES.has(name)) return true;
-  return BLOCKED_SUFFIXES.some((suffix) => name.endsWith(suffix));
+  return isPathBlocked(file);
 }
 
 /** Count occurrences of `needle` in `haystack` without regex escaping traps. */
