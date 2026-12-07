@@ -5466,13 +5466,26 @@ export function buildToolSystemPrompt(agent, maxIterations = MAX_TOOL_ITERATIONS
     if (extra) blocks.push(extra.replace('## Team memory', '## Team memory — verified facts, use these first'));
   }
   if (Array.isArray(agent?.skills) && agent.skills.length) {
+    // Render each skill as `- Label (L4): guidance` rather than a bare
+    // comma-separated list of labels. The roster carries the catalog's
+    // guidance line for every skill (assign-skills-permissions.mjs writes
+    // it), and a label alone tells the model nothing about what the skill
+    // means — "Code Review" is a name, not an instruction. The level is
+    // rendered too, so the agent can see which of its skills is deepest.
+    // See docs/roster-audit.md, section 3.
     const top = agent.skills
       .slice()
       .sort((a, b) => (b.level ?? 0) - (a.level ?? 0))
       .slice(0, 6)
-      .map((s) => s.label ?? s.key)
+      .map((s) => {
+        const label = s.label ?? s.key;
+        if (!label) return null;
+        const level = typeof s.level === 'number' ? ` (L${s.level})` : '';
+        const guidance = s.description ? `: ${s.description}` : '';
+        return `- ${label}${level}${guidance}`;
+      })
       .filter(Boolean);
-    if (top.length) blocks.push(`## Skills\n${top.join(', ')}`);
+    if (top.length) blocks.push(`## Skills\n${top.join('\n')}`);
   }
   blocks.push(`## Tools you may call\n${inventoryText(agent?.permissions)}`);
   blocks.push(`## How to use tools\n${TOOL_ACTION_CONTRACT}`);
