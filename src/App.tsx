@@ -31,6 +31,8 @@ import { useConnectionPolicy } from './store/useConnectionPolicy';
 import type { SearchAction } from './lib/search';
 import { LiveGate } from './components/LiveGate';
 import { DreamReports } from './components/DreamReports';
+import { LiveStatsBar } from './components/LiveStatsBar';
+import { buildLiveStats } from './lib/liveStats';
 import { BUILD_ROOM_ID } from './lib/liveWorkspace';
 
 export default function App() {
@@ -132,6 +134,14 @@ export default function App() {
     [ops.runner, localAutonomy, clock],
   );
 
+  /* The fleet's real numbers, counted from the runner snapshot. Recomputed on
+     every poll (ops.runner identity changes) and once a minute with `clock`,
+     so "active 24h" and "in flight" stay true as time passes. */
+  const liveStats = useMemo(
+    () => buildLiveStats(ops.runner, ops.usageDay, clock),
+    [ops.runner, ops.usageDay, clock],
+  );
+
   const homeAgent = homeAgentId ? ws.agentsById.get(homeAgentId) ?? null : null;
   const homeModel = useMemo(
     () =>
@@ -208,6 +218,13 @@ export default function App() {
   return (
     <div className="site-frame">
     <SiteNav hasRunner={ops.runner !== null} stale={ops.stale} status={ws.live.status} />
+    <LiveStatsBar
+      stats={liveStats}
+      stale={ops.stale}
+      status={ws.live.status}
+      onOpenJobs={() => setShowJobs(true)}
+      onOpenUsage={() => setShowMetering(true)}
+    />
     <div className={`app-shell${sidebarOpen ? ' sidebar-open' : ''}`}>
       <button
         type="button"
