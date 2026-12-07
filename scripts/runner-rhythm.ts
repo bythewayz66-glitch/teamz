@@ -12,7 +12,16 @@ import type { ApprovalRequest } from '../src/lib/governance';
 
 /** A rhythm rule changed state, or noticed something worth recording. */
 export interface RhythmEvent {
-  type: 'run_reaped' | 'approval_expired' | 'job_parked_stale' | 'run_timed_out' | 'stuck_to_dreamz';
+  type:
+    | 'run_reaped'
+    | 'approval_expired'
+    | 'job_parked_stale'
+    | 'run_timed_out'
+    | 'stuck_to_dreamz'
+    | 'approval_reask_capped'
+    | 'job_intake_duplicate'
+    | 'reviewer_quota'
+    | 'failure_classified';
   /** Plain-words line for the tick log. */
   line: string;
   /** Structured fields for the telemetry log. */

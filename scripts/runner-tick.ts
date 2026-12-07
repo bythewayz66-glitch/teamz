@@ -29,6 +29,10 @@ import { currentStage, parkForApproval, pauseJob, resumeJob } from '../src/lib/j
 import { decideApprovalByMechanicalGate, requestApproval } from '../src/lib/governance';
 import { checkStagedPatch, type PatchTestEvidence } from '../src/lib/patchGate';
 import { expireDispatchedRuns } from './job-lifecycle';
+import { canReask } from '../src/lib/approvalReaskCap';
+import { classifyFailure, type FailureVerdict } from '../src/lib/failureTaxonomy';
+import { quotaState, type JudgmentRecord } from '../src/lib/reviewerQuota';
+import { checkIntake } from '../src/lib/jobIntake';
 import {
   assertNotCreditRefusal,
   creditExhaustedProviders,
@@ -53,6 +57,13 @@ export type TickDeps = RunnerDeps & {
   patchDir?: string;
   /** Where `run-patch-tests.py` writes evidence. Defaults to `PATCH_TEST_EVIDENCE_DIR`. */
   patchEvidenceDir?: string;
+  /**
+   * Budget gate (Batch 5 `budgetGate`), consulted before every dispatch.
+   * Returns null when no approved budget applies to the agent. The live
+   * runner supplies it from the metering ledger; every other caller omits
+   * it, so an absent gate never blocks anything.
+   */
+  budgetGate?: (agentId: string, nowMs: number) => { allowed: boolean; reason: string } | null;
 };
 
 /** Parked-job reports already made by this process (see reportStaleParkedJobs). */
@@ -201,6 +212,64 @@ export async function processDueWithRhythm(
   const state: RunnerState = structuredClone(input);
   const events: RhythmEvent[] = [];
 
+  /**
+   * Batch 5 gates, run before the tick so they change what the tick can do
+   * rather than describing it afterwards.
+   *
+   * `jobIntake` — one job per real need: a job whose normalised name,
+   * channel and stage chain match an earlier job created inside the window
+   * is reported here, so a duplicate is visible in the log and the
+   * telemetry instead of silently doubling Reviewer load, slots and burn.
+   * It reports; it does not pause, because pausing work a human created is
+   * not a decision this wrapper gets to make.
+   *
+   * `reviewerQuota` — the 5/hour meter: when the Reviewer's quota is spent,
+   * the tick is told the exact moment a slot frees instead of asking again
+   * and burning the dispatch on a refusal.
+   */
+  const intakeSeen: string[] = [];
+  for (const job of state.jobs) {
+    const intake = checkIntake(
+      {
+        name: job.name,
+        channelId: job.channelId,
+        stages: job.stages.map((s) => ({ stage: s.stage, agentId: s.agentId })),
+      },
+      state.jobs
+        .filter((j) => j.id !== job.id && j.createdAt < job.createdAt)
+        .map((j) => ({
+          id: j.id,
+          name: j.name,
+          channelId: j.channelId,
+          stages: j.stages.map((s) => ({ stage: s.stage, agentId: s.agentId })),
+          createdAt: j.createdAt,
+        })),
+      nowMs,
+    );
+    if (intake.duplicate) intakeSeen.push(`job ${job.name} (${job.id}) — ${intake.reason}`);
+  }
+  if (intakeSeen.length > 0) {
+    events.push({
+      type: 'job_intake_duplicate',
+      line: `intake: ${intakeSeen.length} job(s) duplicate an earlier job inside the window — ${intakeSeen[0]}`,
+      fields: { count: intakeSeen.length, duplicates: intakeSeen.slice(0, 10) },
+    });
+  }
+  const reviewerRecords: JudgmentRecord[] = [];
+  for (const [reviewerId, stamps] of Object.entries(state.judgmentCalls)) {
+    for (const at of stamps) reviewerRecords.push({ reviewerId, at });
+  }
+  for (const reviewerId of Object.keys(state.judgmentCalls)) {
+    const q = quotaState(reviewerRecords, reviewerId, nowMs);
+    if (!q.allowed) {
+      events.push({
+        type: 'reviewer_quota',
+        line: `reviewer ${reviewerId}: ${q.reason} — next slot ${new Date(q.nextSlotAt ?? nowMs).toISOString()}`,
+        fields: { reviewerId, used: q.used, cap: q.cap, nextSlotAt: q.nextSlotAt },
+      });
+    }
+  }
+
   const reaped = reapOrphanedRuns(state, nowMs);
   events.push(...reaped);
   // The dispatch-timeout rule (job-lifecycle-timeout primitive): a run whose
@@ -240,13 +309,29 @@ export async function processDueWithRhythm(
   // for its stage) but counts an expired request as still pending. Apply the
   // same rule here with expired requests ignored, so a job parked behind a
   // request that expired, now or on an earlier tick, asks the Reviewer again.
+  //
+  // Approval re-ask cap (Batch 5 `approvalReaskCap`): that re-ask is a
+  // livelock for a stage nobody answers — expire → re-ask → expire, each
+  // cycle spending a Reviewer judgment out of the 5/hour quota. Past the cap
+  // the job is NOT resumed; it stays parked and the reason names the moment a
+  // slot frees, so the caller escalates instead of retrying blind.
   for (const job of state.jobs) {
     const plan = currentStage(job);
     if (!plan || job.status !== 'awaiting_approval') continue;
     const blocked = state.approvals.some(
       (a) => a.jobId === job.id && a.stage === plan.stage && !a.expiredAt && (a.status === 'pending' || a.status === 'denied'),
     );
-    if (!blocked) state.jobs = state.jobs.map((j) => (j.id === job.id ? resumeJob(j, nowMs) : j));
+    if (blocked) continue;
+    const reask = canReask(state.approvals, job.id, plan.stage, nowMs);
+    if (!reask.allowed) {
+      events.push({
+        type: 'approval_reask_capped',
+        line: `job ${job.name} / ${plan.stage}: ${reask.reason}`,
+        fields: { jobId: job.id, stage: plan.stage, reasks: reask.reasks, nextEligibleAt: reask.nextEligibleAt },
+      });
+      continue;
+    }
+    state.jobs = state.jobs.map((j) => (j.id === job.id ? resumeJob(j, nowMs) : j));
   }
   events.push(...reportStaleParkedJobs(state, nowMs, parkedNoted));
   // The mechanical patch gate (Teamily.md §6): deny a malformed or
@@ -305,6 +390,15 @@ export async function processDueWithRhythm(
       if (agent.id === 'agent-provider-researcher' && prompt.startsWith('RATE-LIMIT RESCUE')) {
         sent = markOutOfCredits(prompt, creditExhaustedProviders(seenEvents, nowMs));
       }
+      // Budget gate (Batch 5 `budgetGate`): a limit that actually blocks.
+      // Consulted before the dispatch reaches the endpoint, so an agent over
+      // an approved budget is refused here instead of showing up as an
+      // overage in the health view afterwards. The refusal throws, which the
+      // tick records as a failed run — the same path as any dispatch error.
+      const budget = deps.budgetGate?.(agent.id, Date.now()) ?? null;
+      if (budget && !budget.allowed) {
+        throw new Error(`budget gate refused dispatch to ${agent.name}: ${budget.reason}`);
+      }
       const reply = await deps.dispatchPrompt(agent, sent, channelId);
       assertNotCreditRefusal(agent.name, reply);
       return reply;
@@ -316,5 +410,48 @@ export async function processDueWithRhythm(
   const restored = originalOrder.map((id) => byId.get(id)).filter((j): j is NonNullable<typeof j> => Boolean(j));
   for (const j of out.state.jobs) if (!originalOrder.includes(j.id)) restored.push(j);
   out.state.jobs = restored;
+
+  /**
+   * Failure taxonomy (Batch 5 `failureTaxonomy`) — after the tick, every run
+   * this tick failed gets a stable code and a route, emitted as telemetry.
+   * "Retry it, or send it to Dreamz?" stops being a question answered by
+   * reading English in the log: `route: 'dreamz'` is a row an operator can
+   * count, and a `retryable: false` failure is one that must not loop.
+   */
+  const before = new Map<string, string>();
+  for (const j of input.jobs) for (const r of j.runs) before.set(r.id, r.status);
+  const classified: Array<{ jobId: string; stage: string } & FailureVerdict> = [];
+  for (const j of out.state.jobs) {
+    for (const r of j.runs) {
+      if (r.status !== 'failed') continue;
+      if (before.get(r.id) === 'failed') continue;
+      const verdict = classifyFailure({
+        stage: r.stage,
+        failureReason: r.failureReason,
+        output: r.output,
+      });
+      classified.push({ jobId: j.id, stage: r.stage, ...verdict });
+      try {
+        deps.onRhythmEvent?.('failure_classified', {
+          jobId: j.id,
+          stage: r.stage,
+          code: verdict.code,
+          retryable: verdict.retryable,
+          route: verdict.route,
+        });
+      } catch {
+        // Telemetry never breaks the tick.
+      }
+    }
+  }
+  if (classified.length > 0) {
+    events.push({
+      type: 'failure_classified',
+      line:
+        `failure taxonomy: ${classified.length} new failure(s) — ` +
+        classified.map((c) => `${c.stage}:${c.code}→${c.route}`).join(', '),
+      fields: { count: classified.length, verdicts: classified.slice(0, 10) },
+    });
+  }
   return { ...out, fired: [...events.map((e) => e.line), ...out.fired] };
 }
