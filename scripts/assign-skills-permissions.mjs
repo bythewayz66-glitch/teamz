@@ -20,7 +20,7 @@ const DRY_RUN = process.argv.includes('--dry-run');
 const CATALOG = JSON.parse(readFileSync(new URL('../skills-catalog.json', import.meta.url), 'utf-8'));
 const KNOWN_SKILLS = new Map(CATALOG.skills.map((s) => [s.key, s.label]));
 
-const READ = ['wikipedia', 'weather', 'calculator', 'web_search', 'fetch_url', 'repo_read', 'room_read', 'toolchest_search'];
+const READ = ['wikipedia', 'weather', 'calculator', 'web_search', 'fetch_url', 'repo_read', 'room_read', 'room_write', 'toolchest_search'];
 const STANDARD = [...READ, 'toolchest_call'];
 const MAKER = [...STANDARD, 'stage_patch'];
 const BUILDER = [...MAKER, 'shell'];

@@ -15,6 +15,11 @@
  *   --once             run a single tick and exit (smoke tests, cron use)
  *   --emit-gone        probe mode: record `runner_gone` if the runner is down
  *   --service-state    systemd ActiveState for --emit-gone
+ *   --product-only     run JUST the product loop once (Loop B: due
+ *                      product jobs, up to the slot limit) and exit —
+ *                      no coordination loop, no 30s timers. The manual
+ *                      way to force a product-loop tick (Jesse, Dec 4
+ *                      2026: "if not then build one").
  *
  * The loop reloads the state file before every tick and saves it after,
  * so approvals and jobs added to the file (by a future status page) take
@@ -32,9 +37,10 @@ import {
   dispatchPromptToAgent,
   executeAllowedCommand,
   loadRunnerState,
-  saveRunnerState,
+  mergeRunnerState,
   type RateLimitEvent,
   type RunnerState,
+  type TickHalf,
 } from './runner-lib';
 import { postJobUpdate } from './slack-poster';
 import { processDueWithRhythm, reapOrphansOnDisk } from './runner-tick';
@@ -69,6 +75,7 @@ interface CliOptions {
   emitGone: boolean;
   /** systemd ActiveState for --emit-gone, when the caller already read it. */
   serviceState: string | null;
+  productOnly: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -79,6 +86,7 @@ function parseArgs(argv: string[]): CliOptions {
     once: false,
     emitGone: false,
     serviceState: null,
+    productOnly: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -103,9 +111,11 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === '--service-state' && next) {
       opts.serviceState = next;
       i++;
+    } else if (arg === '--product-only') {
+      opts.productOnly = true;
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/runner.ts [--state <path>] [--log <path>] [--interval <sec>] [--once]\n' +
+        'Usage: node scripts/runner.ts [--state <path>] [--log <path>] [--interval <sec>] [--once] [--product-only]\n' +
           '       node scripts/runner.ts --emit-gone [--service-state <ActiveState>] [--log <path>]',
       );
       process.exit(0);
@@ -136,9 +146,6 @@ function makeLogger(logPath: string): (message: string) => void {
 /** Live tick/dispatch bookkeeping the telemetry events and the stall watchdog share. */
 interface TickContext {
   telemetry: Telemetry;
-  tick: number;
-  tickOpened: boolean;
-  tickStartedAtMs: number | null;
   dispatchSeq: number;
   inFlight: Map<number, { agent: string; startedAtMs: number }>;
   lastCompletionMs: number | null;
@@ -146,20 +153,38 @@ interface TickContext {
   lastBacklogKey: string;
 }
 
+/**
+ * Per-loop bookkeeping (Jesse, Dec 4 2026: two loops — one for supervisors
+ * and crons, one for jobs — each on its own 30s interval, never blocking
+ * the other). Each loop has its own tick counter and open-tick flag, so a
+ * long product dispatch in one loop never confuses the other loop's
+ * tick_start/tick_end telemetry or the stall watchdog. The dispatch slot
+ * pool and the in-flight map stay shared (TickContext) — the 6-slot limit
+ * and the 30s gap are enforced across both loops.
+ */
+interface LoopState {
+  half: TickHalf;
+  tick: number;
+  tickOpened: boolean;
+  tickStartedAtMs: number | null;
+}
+
 async function runOneTick(
   statePath: string,
   log: (message: string) => void,
   ctx: TickContext,
-): Promise<RunnerState | null> {
-  ctx.tick += 1;
-  ctx.tickOpened = false;
-  ctx.tickStartedAtMs = null;
+  loop: LoopState,
+): Promise<{ state: RunnerState; fired: string[] } | null> {
+  loop.tick += 1;
+  loop.tickOpened = false;
+  loop.tickStartedAtMs = null;
   const openTick = (state: { agents: unknown[]; jobs: unknown[]; cronJobs: unknown[] }): void => {
-    if (ctx.tickOpened) return;
-    ctx.tickOpened = true;
-    ctx.tickStartedAtMs = Date.now();
+    if (loop.tickOpened) return;
+    loop.tickOpened = true;
+    loop.tickStartedAtMs = Date.now();
     ctx.telemetry.emit('tick_start', {
-      tick: ctx.tick,
+      tick: loop.tick,
+      loop: loop.half,
       agents: state.agents.length,
       jobs: state.jobs.length,
       cronJobs: state.cronJobs.length,
@@ -178,6 +203,13 @@ async function runOneTick(
     ctx.lastWarningsKey = warningsKey;
     ctx.telemetry.emit('state_warnings', { count: loaded.warnings.length, warnings: loaded.warnings.slice(0, 20) });
   }
+  // Baseline for overlapping-tick merge saves (Jesse, Dec 4 2026): ticks
+  // start every 30s whether the previous tick finished or not, so every
+  // save in this tick merges only what THIS tick changed against the
+  // state as loaded here — a later tick's work is never clobbered.
+  // Snapshot as a deep copy: processDue clones the state, so this stays
+  // pristine while the tick mutates its own copy.
+  const baseline: RunnerState = JSON.parse(JSON.stringify(loaded.state));
   const { state, fired } = await processDueWithRhythm(loaded.state, new Date(), {
     // Provider ids from the agent endpoint's registry, for the
     // stranded-agent sweep (an agent whose provider is not in the
@@ -185,24 +217,30 @@ async function runOneTick(
     // or unreadable registry: the sweep still catches agents with no
     // provider at all.
     providerIds: loadProviderIds(),
+    // Needs inbox for the need router (LLM-to-runtime rewrite, Dec 3
+    // 2026): routeNeeds writes at most one need file per tick here;
+    // the loop driver seeds its dream (step 3f). Patch dir / repo root
+    // stay at the mechanical gate's defaults (PATCH_DIR env or
+    // /var/lib/teamz-runner/patches, /opt/mem20).
+    needsDir: '/opt/mem20/store/loop/needs',
     dispatchPrompt: async (agent, prompt, channelId) => {
       openTick(loaded.state);
       const id = (ctx.dispatchSeq += 1);
       const startedAtMs = Date.now();
       ctx.inFlight.set(id, { agent: agent.id, startedAtMs });
-      ctx.telemetry.emit('dispatch_start', { tick: ctx.tick, dispatch: id, agent: agent.id, channel: channelId });
+      ctx.telemetry.emit('dispatch_start', { tick: loop.tick, dispatch: id, agent: agent.id, channel: channelId });
       try {
         const reply = await dispatchPromptToAgent(agent, prompt, channelId);
         assertNotCreditRefusal(agent.name, reply);
         ctx.lastCompletionMs = Date.now();
         ctx.telemetry.emit('dispatch_end', {
-          tick: ctx.tick, dispatch: id, agent: agent.id, ok: true,
+          tick: loop.tick, dispatch: id, agent: agent.id, ok: true,
           ms: ctx.lastCompletionMs - startedAtMs, replyChars: reply.length,
         });
         return reply;
       } catch (err) {
         ctx.telemetry.emit('dispatch_end', {
-          tick: ctx.tick, dispatch: id, agent: agent.id, ok: false,
+          tick: loop.tick, dispatch: id, agent: agent.id, ok: false,
           ms: Date.now() - startedAtMs, error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
         });
         throw err;
@@ -223,9 +261,10 @@ async function runOneTick(
     acknowledgePlaytoSuggestions: async (keys) => acknowledgePlaytoSuggestions(keys),
     // Before a gated command stage runs, persist the state (with the live
     // approval) so the governed push script can verify the approval on
-    // disk. The tick's normal save-after still happens.
+    // disk. The tick's normal save-after still happens. Merge, not
+    // overwrite: another tick may have written since this tick loaded.
     onBeforeCommand: async (s) => {
-      saveRunnerState(statePath, s);
+      mergeRunnerState(statePath, s, baseline);
       log('  state persisted before gated command stage (approval on disk for the push script)');
     },
     // Checkpoint save after each dispatch (Nov 28, 2026 — the lost-tick
@@ -233,12 +272,14 @@ async function runOneTick(
     // killed mid-way loses at most the single dispatch in flight.
     // Best-effort: a failed checkpoint is logged + reported, never
     // fatal — the tick-end save below is still the final backstop.
+    // Merge, not overwrite (Jesse, Dec 4 2026): ticks overlap now, so a
+    // checkpoint must not clobber what a later tick already wrote.
     onCheckpoint: async (s) => {
       try {
-        saveRunnerState(statePath, s);
+        mergeRunnerState(statePath, s, baseline);
       } catch (err) {
         log(`  checkpoint save FAILED: ${err instanceof Error ? err.message : String(err)}`);
-        ctx.telemetry.emit('state_save_failed', { tick: ctx.tick });
+        ctx.telemetry.emit('state_save_failed', { tick: loop.tick });
       }
     },
     reloadAgents: async () => {
@@ -248,23 +289,22 @@ async function runOneTick(
         return loaded.state.agents;
       }
     },
-    // 15 minutes between dispatches on the same slot (see
-    // RunnerDeps.minDispatchGapMs): the fleet slowdown Jesse ordered
-    // Nov 27, 2026 — "slow them down a lot, don't stop them." The gap
-    // is the master throttle and applies PER SLOT across ticks; the
-    // fleet runs 1 slot normally (~1 dispatch per 16 minutes, ~770
-    // model calls/day at ~10 calls per dispatch), and a second slot
-    // opens only while a backlog of 2+ product jobs is due (Nov 28,
-    // 2026 — Jesse: "go back to 1, with a second during heavy hours";
-    // 3 slots were rejected the same day — they would have tripled
-    // call volume toward ~2,400/day). Every agent and job — Reviewer,
+    // 30 seconds between dispatches on the same slot (see
+    // RunnerDeps.minDispatchGapMs): Jesse changed the gap Dec 3, 2026
+    // from 15 min to 3 min ("change the 15 minute delay to 3 mins") to
+    // unstick the fleet, then from 3 min to 30s ("Change 3 minutes to 30
+    // seconds") because the runner was up but not moving product work —
+    // the 73 dreamwork jobs sat with 0 runs. The gap is the master
+    // throttle and applies PER SLOT across ticks. The 429 watch (cron
+    // dispatch-gap-429-watch, every 15 min) backs off to 7 min if real
+    // DeepInfra 429s hit 10/hour. Every agent and job — Reviewer,
     // triage, rescue included — flows through the same dispatch and
     // slows at the same pace; nothing is exempt, nothing is stopped.
     // (The gap's original job still holds: waiting BETWEEN dispatches
-    // keeps every dispatch's model call inside its 330s budget.) The
-    // tick gets longer; the service skips ticks while one is still
-    // running (tick guard in main()).
-    minDispatchGapMs: 900_000,
+    // keeps every dispatch's model call inside its 330s budget.) Ticks
+    // overlap now (Jesse, Dec 4 2026), so a long tick no longer delays
+    // the next one — the slot pool arbitrates across ticks instead.
+    minDispatchGapMs: 30_000,
     // Rhythm-rule events (orphan reaped, approval expired, backlog drain
     // estimate) go to the telemetry log; the backlog line only when it changes.
     onRhythmEvent: (type, fields) => {
@@ -273,7 +313,7 @@ async function runOneTick(
         if (key === ctx.lastBacklogKey) return;
         ctx.lastBacklogKey = key;
       }
-      ctx.telemetry.emit(type, { tick: ctx.tick, ...fields });
+      ctx.telemetry.emit(type, { tick: loop.tick, ...fields });
     },
     // Post each completed unit of agent work to #mem20updates as it
     // finishes (see scripts/slack-poster.ts). Fire-and-forget: the
@@ -281,29 +321,31 @@ async function runOneTick(
     // posting per completion (not batched at end of tick) means a tick
     // killed mid-flight by a restart still reports the work it did.
     onJobUpdate: (line) => {
-      ctx.telemetry.emit('job_update', { tick: ctx.tick, line: line.slice(0, 300) });
+      ctx.telemetry.emit('job_update', { tick: loop.tick, line: line.slice(0, 300) });
       void postJobUpdate(line, log);
     },
-  });
+  }, { only: loop.half });
   if (fired.length > 0) {
     try {
-      saveRunnerState(statePath, state);
+      // Merge, not overwrite (Jesse, Dec 4 2026): ticks overlap now.
+      mergeRunnerState(statePath, state, baseline);
     } catch (err) {
       log(`ERROR saving state file ${statePath}: ${err instanceof Error ? err.message : String(err)}`);
-      ctx.telemetry.emit('state_save_failed', { tick: ctx.tick });
-      return state;
+      ctx.telemetry.emit('state_save_failed', { tick: loop.tick });
+      return { state, fired };
     }
   }
-  if (ctx.tickOpened) {
+  if (loop.tickOpened) {
     ctx.telemetry.emit('tick_end', {
-      tick: ctx.tick,
-      ms: Date.now() - (ctx.tickStartedAtMs ?? Date.now()),
+      tick: loop.tick,
+      loop: loop.half,
+      ms: Date.now() - (loop.tickStartedAtMs ?? Date.now()),
       fired: fired.length,
       saved: fired.length > 0,
     });
-    ctx.tickStartedAtMs = null;
+    loop.tickStartedAtMs = null;
   }
-  return state;
+  return { state, fired };
 }
 
 /* ---------------------------------------------------------------------------
@@ -572,15 +614,19 @@ async function main(): Promise<number> {
   const bootMs = Date.now();
   const ctx: TickContext = {
     telemetry,
-    tick: 0,
-    tickOpened: false,
-    tickStartedAtMs: null,
     dispatchSeq: 0,
     inFlight: new Map(),
     lastCompletionMs: null,
     lastWarningsKey: '',
     lastBacklogKey: '',
   };
+  // Two loops (Jesse, Dec 4 2026: "Make 2 ticks one for supervisors and
+  // crons and 1 for jobs"). Each has its own 30s interval and its own
+  // tick counter; neither ever waits behind the other. They share the
+  // dispatch slot pool (ctx) and merge every state save, so the 6-slot
+  // limit, the 30s gap and the no-clobber rule hold across both loops.
+  const coordLoop: LoopState = { half: 'coordination', tick: 0, tickOpened: false, tickStartedAtMs: null };
+  const productLoop: LoopState = { half: 'product', tick: 0, tickOpened: false, tickStartedAtMs: null };
   if (lost) {
     log(
       `WARN previous tick #${lost.tick} (started ${lost.startedAt}) never finished: ` +
@@ -612,23 +658,44 @@ async function main(): Promise<number> {
     `teamz-runner starting (state=${opts.statePath}, interval=${opts.intervalMs / 1000}s, once=${opts.once})`,
   );
 
-  const first = await runOneTick(opts.statePath, log, ctx);
-  if (first === null) {
-    log('first tick could not load state; will retry on the next tick');
-    if (opts.once) return 1;
-  } else {
-    log(
-      `state loaded: ${first.agents.length} agents, ${first.jobs.length} jobs, ${first.cronJobs.length} cron jobs, ${first.triggers.length} triggers, ${first.approvals.filter((a) => a.status === 'pending').length} pending approvals`,
-    );
+  // --product-only (Jesse, Dec 4 2026): the manual product-loop trigger.
+  // Runs JUST the product loop once (Loop B) and exits — no coordination
+  // loop, no 30s timers. Works standalone with the service stopped: it
+  // loads state, dispatches due product jobs (up to the slot limit,
+  // same 'dispatched' guard as the loop itself), saves, and exits 0.
+  if (opts.productOnly) {
+    log('product-only: running the product loop once (no coordination loop, no timers)');
+    const product = await runOneTick(opts.statePath, log, ctx, productLoop);
+    if (product === null) {
+      log('product-only: could not load state; nothing dispatched');
+      return 1;
+    }
+    const dispatched = product.fired.filter((line) => line.startsWith('job '));
+    log(`product-only: product loop done — ${dispatched.length} job line(s), state saved`);
+    for (const line of dispatched) log(`product-only: ${line}`);
+    return 0;
   }
-  if (opts.once) return 0;
 
+  // Timers start FIRST (Jesse, Dec 4 2026 — overlapping must work from
+  // boot, not after the startup ticks). The startup ticks below are long
+  // (supervisors/crons take minutes), and if the timers only started
+  // after them, the product loop would wait behind the coordination tick
+  // at every boot — exactly the stall this split exists to kill. So the
+  // 30s timers are armed now: each loop fires on its own schedule
+  // whether the other loop (or its own previous iteration) finished.
+  // Overlapping is safe: (a) the dispatch slot pool is process-global,
+  // so the 6-slot limit and the 30s gap hold across both loops, (b) a
+  // run is checkpointed as 'dispatched' before its stage runs, so a
+  // later iteration never re-dispatches it, and (c) every state save
+  // merges against the iteration's baseline, so no iteration clobbers
+  // another's work. Cron dedupe (lastRunAt per minute) is the backstop
+  // for cron jobs, not the mechanism. --once skips the timers entirely.
   let stopping = false;
   const stop = () => {
     if (stopping) return;
     stopping = true;
     log('teamz-runner stopping (signal received)');
-    telemetry.emit('shutdown', { inFlightDispatches: ctx.inFlight.size, tickOpen: ctx.tickOpened });
+    telemetry.emit('shutdown', { inFlightDispatches: ctx.inFlight.size, tickOpen: coordLoop.tickOpened || productLoop.tickOpened });
     // A graceful stop is still a stop: record it so the next boot reports the
     // downtime instead of the fleet looking merely quiet. Best-effort — a
     // failed write must not keep the process from exiting.
@@ -642,38 +709,44 @@ async function main(): Promise<number> {
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
+  const runLoop = (loop: LoopState) => {
+    void runOneTick(opts.statePath, log, ctx, loop).catch((err) => {
+      log(`ERROR in ${loop.half} tick: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  };
+  const coordTimer = opts.once ? null : setInterval(() => runLoop(coordLoop), opts.intervalMs);
+  const productTimer = opts.once ? null : setInterval(() => runLoop(productLoop), opts.intervalMs);
+  void coordTimer;
+  void productTimer;
 
-  // A tick can now run long: with the 15-minute inter-dispatch gap
-  // (Nov 27, 2026 fleet slowdown), the hourly batch drains over
-  // hours, not minutes. Ticks must never overlap —
-  // a second tick loading the same state file while the first is still
-  // dispatching could fire the same jobs twice — so a tick that finds
-  // one already running just skips and logs it. Cron dedupe (lastRunAt
-  // per minute) is the backstop, not the mechanism.
-  let tickInFlight = false;
-  const timer = setInterval(() => {
-    if (tickInFlight) {
-      log('tick still running, skipping this interval');
-      return;
-    }
-    tickInFlight = true;
-    void runOneTick(opts.statePath, log, ctx)
-      .catch((err) => {
-        log(`ERROR in tick: ${err instanceof Error ? err.message : String(err)}`);
-      })
-      .finally(() => {
-        tickInFlight = false;
-      });
-  }, opts.intervalMs);
+  const first = await runOneTick(opts.statePath, log, ctx, coordLoop);
+  if (first === null) {
+    log('first tick could not load state; will retry on the next tick');
+    if (opts.once) return 1;
+  } else {
+    log(
+      `state loaded: ${first.state.agents.length} agents, ${first.state.jobs.length} jobs, ${first.state.cronJobs.length} cron jobs, ${first.state.triggers.length} triggers, ${first.state.approvals.filter((a) => a.status === 'pending').length} pending approvals`,
+    );
+    // The product loop also runs once at startup, so --once still does
+    // the full work (coordination first, then product, each on its own
+    // state load so the product loop sees the coordination loop's saves).
+    await runOneTick(opts.statePath, log, ctx, productLoop);
+  }
+  if (opts.once) return 0;
   // Stall watchdog: report a stall once when it starts and once when it
   // clears, so the log shows how long the rhythm was actually stuck.
   let activeStalls = new Set<string>();
   const watchdog = setInterval(() => {
+    // A stall is whichever loop has the oldest still-open tick — either
+    // loop stalling is a stall, so watch the earliest of the two.
+    const openTicks = [coordLoop.tickStartedAtMs, productLoop.tickStartedAtMs].filter(
+      (t): t is number => t !== null,
+    );
     const now = stallReasons({
       nowMs: Date.now(),
       bootMs,
       inFlight: [...ctx.inFlight.values()],
-      tickStartedAtMs: ctx.tickStartedAtMs,
+      tickStartedAtMs: openTicks.length > 0 ? Math.min(...openTicks) : null,
       lastCompletionMs: ctx.lastCompletionMs,
     });
     const next = new Set(now);
@@ -694,7 +767,8 @@ async function main(): Promise<number> {
     process.on('SIGINT', resolve);
     process.on('SIGTERM', resolve);
   });
-  clearInterval(timer);
+  if (coordTimer) clearInterval(coordTimer);
+  if (productTimer) clearInterval(productTimer);
   clearInterval(watchdog);
   log('teamz-runner stopped');
   return 0;

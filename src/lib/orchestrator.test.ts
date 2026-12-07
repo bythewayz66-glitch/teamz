@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assignmentReviewPrompt,
   createAutomationFromProposal,
-  parseOptimizedPrompt,
+  parseFixByAgentId,
   parseReviewerReply,
-  parseTriageReply,
   resolveMentionedAgents,
+  sanitizeBrief,
+  stageReviewPrompt,
   validateAutomationProposal,
   type RunnerAgent,
 } from '../../scripts/runner-lib';
@@ -61,57 +63,32 @@ describe('resolveMentionedAgents — the Orchestrator mention flow', () => {
   });
 });
 
-describe('parseOptimizedPrompt — the Prompt Engineer returns the assignment', () => {
-  const draft = 'Assignment from @Orchestrator: @QA Tester write the test plan.';
-
-  it('returns a plain optimized reply as-is', () => {
-    expect(parseOptimizedPrompt('Assignment: @QA Tester write the test plan, with exact steps.', draft)).toBe(
+describe('sanitizeBrief — the brief compiler cleans a draft the way the old optimizer-parse did', () => {
+  it('returns a plain draft as-is', () => {
+    expect(sanitizeBrief('Assignment: @QA Tester write the test plan, with exact steps.')).toBe(
       'Assignment: @QA Tester write the test plan, with exact steps.',
     );
   });
 
   it('strips a trailing NOTE: line', () => {
     expect(
-      parseOptimizedPrompt(
+      sanitizeBrief(
         'Assignment: @QA Tester write the test plan.\nNOTE: tightened the expected output.',
-        draft,
       ),
     ).toBe('Assignment: @QA Tester write the test plan.');
   });
 
-  it('takes the first fenced code block when the reply wraps the assignment in one', () => {
+  it('takes the first fenced code block when the draft wraps the assignment in one', () => {
     expect(
-      parseOptimizedPrompt(
+      sanitizeBrief(
         'Here is the optimized assignment:\n```\nAssignment: @QA Tester write the test plan.\n```\nNOTE: one variable changed.',
-        draft,
       ),
     ).toBe('Assignment: @QA Tester write the test plan.');
   });
 
-  it('falls back to the draft when the reply is empty or only a note', () => {
-    expect(parseOptimizedPrompt('', draft)).toBe(draft);
-    expect(parseOptimizedPrompt('NOTE: nothing to change.', draft)).toBe(draft);
-  });
-});
-
-describe('parseTriageReply — the Triage Agent returns a reassignment', () => {
-  it('parses REASSIGN plus the corrected assignment', () => {
-    expect(
-      parseTriageReply(
-        'REASSIGN: @agent-code-reviewer\n@Code Reviewer write the test plan, with exact steps.',
-      ),
-    ).toEqual({
-      agentId: 'agent-code-reviewer',
-      prompt: '@Code Reviewer write the test plan, with exact steps.',
-    });
-  });
-
-  it('returns null with no REASSIGN line', () => {
-    expect(parseTriageReply('This looks fine, just send it.')).toBeNull();
-  });
-
-  it('returns null when the corrected prompt is empty', () => {
-    expect(parseTriageReply('REASSIGN: @agent-qa-tester')).toBeNull();
+  it('returns empty when the draft is empty or only a note — there is no fallback draft anymore', () => {
+    expect(sanitizeBrief('')).toBe('');
+    expect(sanitizeBrief('NOTE: nothing to change.')).toBe('');
   });
 });
 
@@ -134,6 +111,74 @@ describe('parseReviewerReply — one-line verdicts only', () => {
     expect(parseReviewerReply('Looks fine to me, go ahead I suppose.')).toBeNull();
     expect(parseReviewerReply('')).toBeNull();
   });
+
+  it('a DENY that names its fixer carries the fix assignment (Jesse, Dec 3 2026)', () => {
+    expect(
+      parseReviewerReply('DENY: no patch staged. — FIX BY: @agent-minimal-change-engineer'),
+    ).toEqual({
+      decision: 'deny',
+      reason: 'no patch staged. — FIX BY: @agent-minimal-change-engineer',
+      fixByAgentId: 'agent-minimal-change-engineer',
+    });
+  });
+
+  it('a DENY without FIX BY has no fix assignment', () => {
+    expect(parseReviewerReply('DENY: too risky, needs rework.')).toEqual({
+      decision: 'deny',
+      reason: 'too risky, needs rework.',
+    });
+  });
+
+  it('FIX BY without an @agent is not a fix assignment', () => {
+    expect(parseReviewerReply('DENY: no patch staged. FIX BY: minimal-change-engineer')).toEqual({
+      decision: 'deny',
+      reason: 'no patch staged. FIX BY: minimal-change-engineer',
+    });
+  });
+});
+
+describe('parseFixByAgentId — the Reviewer-named fixer survives in the recorded reason', () => {
+  it('extracts the named agent from a verdict reason', () => {
+    expect(parseFixByAgentId('no patch staged. — FIX BY: @agent-minimal-change-engineer')).toBe(
+      'agent-minimal-change-engineer',
+    );
+  });
+
+  it('returns undefined when the reason names no fixer', () => {
+    expect(parseFixByAgentId('too risky, needs rework.')).toBeUndefined();
+    expect(parseFixByAgentId('')).toBeUndefined();
+  });
+});
+
+describe('stageReviewPrompt and assignmentReviewPrompt — a denial must name its fixer', () => {
+  it('the stage review tells the Reviewer to name the fixing agent on DENY', () => {
+    const prompt = stageReviewPrompt(
+      {
+        id: 'job-1',
+        name: 'Job',
+        channelId: 'conv-build-room',
+        stages: [{ stage: 'build', agentId: 'agent-atlas', prompt: 'Build it.', expectedOutput: 'Built.' }],
+        currentStageIndex: 0,
+        status: 'active',
+        runs: [],
+        schedule: { kind: 'manual' },
+      } as never,
+      { stage: 'build', agentId: 'agent-atlas', prompt: 'Build it.', expectedOutput: 'Built.' } as never,
+      false,
+    );
+    expect(prompt).toContain('FIX BY: @<agent-id>');
+    expect(prompt).toContain('just denying does no good');
+  });
+
+  it('the assignment review tells the Reviewer to name the fixing agent on DENY', () => {
+    const prompt = assignmentReviewPrompt(
+      '@QA Tester write the test plan.',
+      { id: 'agent-qa-tester', name: 'QA Tester', endpointUrl: '', model: '' } as never,
+    );
+    expect(prompt).toContain('FIX BY: @<agent-id>');
+    expect(prompt).toContain('just denying does no good');
+  });
+
 });
 
 describe('validateAutomationProposal — the governed job-creation rules', () => {

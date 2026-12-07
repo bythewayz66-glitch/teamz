@@ -170,7 +170,7 @@
  * request — the failed request is never silently dropped.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -239,6 +239,25 @@ export const DISPATCH_DEADLINE_MS = 320_000;
 const UPSTREAM_TIMEOUT_MS = 45_000;
 /** How many tool iterations a single reply may take before the loop stops. */
 const MAX_TOOL_ITERATIONS = 25;
+
+/**
+ * Iteration budgets for one dispatch (Jesse, Dec 4, 2026): `enforced` is
+ * what the loop actually allows; `stated` is what the system prompt
+ * tells the agent it has. They are the same by default — but an agent
+ * can carry a larger enforced limit than it is told about, so it has
+ * headroom to finish without dying at the limit while still feeling
+ * pressure to be economical. The implement agent runs 500 enforced /
+ * 100 stated: it kept hitting the 25-call limit exploring before it
+ * ever staged a patch.
+ */
+export function resolveIterationBudgets(agent) {
+  const enforced = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
+  // The stated budget can never exceed what the loop allows — telling
+  // an agent it has 100 calls and cutting it off at 25 is the same
+  // silent-limit lie this split exists to avoid, in the other direction.
+  const stated = Math.min(agent?.statedMaxIterations ?? enforced, enforced);
+  return { enforced, stated };
+}
 
 /* ===========================================================================
  * Provider registry — validated providers, keyless or keyed, added only
@@ -554,6 +573,256 @@ function countOccurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
+/* ===========================================================================
+ * Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak).
+ *
+ * The leak: implement agents burn their ~6 iterations (the 320s dispatch
+ * deadline binds first) exploring the whole repo via repo_read and shell
+ * reads instead of implementing and staging a patch, so the stage fails
+ * with "no patch staged". Jesse's order: scope exactly which files they
+ * are allowed to read.
+ *
+ * How it works:
+ *  - The /chat handler derives ONE scope per dispatch and threads it
+ *    through toolCtx (readScope). repo_read and shell enforce it at
+ *    runtime; the scope is also written into the system prompt so the
+ *    agent knows up front (prompt-level as well as runtime).
+ *  - The scope is derived per job from the job's own brief text — the
+ *    implement brief quotes the design/build outputs, which name the
+ *    files to change. It is never a hardcoded global list: a job that
+ *    names no files gets no scope.
+ *  - A scope is a set of top-level directories (the first path segment
+ *    of each file the brief names) plus the exact named files. A read
+ *    is allowed when the path is a named file or sits under a named
+ *    top-level directory. Directory scoping (not exact-file) is
+ *    deliberate: implementing a file needs its siblings — the test next
+ *    to it, the module __init__, the tools it wires — and the goal is
+ *    to stop whole-repo exploration, not to achieve least-privilege
+ *    perfection. The scope is still proportional to the job: a job
+ *    naming one subsystem may read one subsystem, not 140.
+ *  - Enforced on the IMPLEMENT stage only (the stage where the leak
+ *    kills jobs). Design needs to explore to find what to change, and
+ *    build needs the design's files plus test scaffolding; scoping
+ *    those stages would block legitimate work. The stage comes from
+ *    the job record in runner state (the same source stage_patch
+ *    uses), so a dispatch for any other stage — or a dispatch whose
+ *    job cannot be found — is unscoped.
+ *  - Graceful degradation at every step: no job id in the brief, job
+ *    not in runner state, state unreadable, not the implement stage,
+ *    or a brief that names no files — all yield NO scope, and reads
+ *    proceed exactly as before. A scope never blocks a job that has
+ *    no derivable file list.
+ *  - Lines: NOT scoped. The brief names files, not reliable line
+ *    numbers — the design output does not carry line ranges for the
+ *    files to change, and parsing line numbers out of prose would be
+ *    a guess, not a scope. File/directory scoping is what is built;
+ *    line ranges would need the design stage to emit them as data,
+ *    which is a design-stage change, not an endpoint one.
+ *  - Shell scoping is best-effort, not a sandbox: it catches explicit
+ *    path references in the command (absolute repo paths, and
+ *    relative paths that resolve to a repo file). It does not model
+ *    `cd`, variables, or command substitution, so a command that
+ *    changes directory and then reads relatively can slip through.
+ *    The primary enforcement is repo_read, the tool the agent uses
+ *    for reads; shell is a second net, not a guarantee.
+ * ========================================================================= */
+
+// Repo-style file paths a brief names (mirrors runner-lib's
+// briefFileMentions pattern, kept in sync). A match must carry a known
+// extension so version strings and bare words do not count as files.
+const READ_SCOPE_FILE_RE = /[\w./-]+\.(?:ts|tsx|js|mjs|py|md|json|html|css|yml|yaml|toml|txt|sh)\b/g;
+// Repo-style directory paths a brief names (a path ending in '/').
+const READ_SCOPE_DIR_RE = /(?:^|[\s"'(`])([\w.-]+\/[\w./-]*\/)/g;
+// A job id as it appears in a brief ("job-dreamwork-..." / "job-...").
+const READ_SCOPE_JOB_RE = /\bjob-[a-z0-9][a-z0-9-]*/;
+
+/** The file and directory paths a text names, deduplicated. */
+export function extractReadScopeMentions(text) {
+  const src = typeof text === 'string' ? text : '';
+  const files = new Set();
+  const dirs = new Set();
+  for (const m of src.matchAll(READ_SCOPE_FILE_RE)) {
+    const p = m[0].replace(/^\.\//, '');
+    if (!p || p.startsWith('/') || p.includes('://')) continue;
+    // A first segment with a dot is a URL host (github.com/...), not a
+    // repo path — repo top-level dirs never contain a dot.
+    if (p.split('/')[0].includes('.')) continue;
+    files.add(p);
+  }
+  for (const m of src.matchAll(READ_SCOPE_DIR_RE)) {
+    const p = m[1].replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!p || p.startsWith('/') || p.includes('://')) continue;
+    if (p.split('/')[0].includes('.')) continue;
+    dirs.add(p);
+  }
+  return { files: [...files].sort(), dirs: [...dirs].sort() };
+}
+
+/** True when `top` is a real top-level directory of the repo. */
+function isRealTopDir(top) {
+  if (!top || top.includes('.') || top.includes('/')) return false;
+  try {
+    return statSync(resolve(MEM20_ROOT, top)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The read scope for a brief: the top-level directories of the files
+ * the brief names, plus the exact named files. Returns null when the
+ * brief names no usable directory — a root-file-only brief, or one
+ * naming nothing at all, yields no scope (graceful degradation: the
+ * job reads as before instead of being blocked on a scope that cannot
+ * describe what it needs).
+ *
+ * Only mentions that name something real in the repo count. The brief
+ * is prose: it also mentions GitHub paths (bythewayz66-glitch/mem20),
+ * version numbers (12/), TODOs, and other path-shaped tokens that
+ * are not repo directories. Without this filter those junk tokens
+ * become the scope and the agent is refused its own legitimate
+ * reads — seen live Dec 4, 2026: a job scoped to just "12" had its
+ * grep refused. A mention that names a file that does not exist yet
+ * (a brand-new subsystem, or a new file in an existing directory)
+ * still scopes its directory when that directory is real — the
+ * agent cannot read a file that does not exist, and the files it
+ * wires into do exist.
+ */
+export function deriveReadScope(text) {
+  const { files, dirs } = extractReadScopeMentions(text);
+  const scopeDirs = new Set();
+  const scopeFiles = [];
+  for (const f of files) {
+    const top = f.split('/')[0];
+    if (top && isRealTopDir(top)) {
+      scopeDirs.add(top);
+      if (existsSync(resolve(MEM20_ROOT, f))) scopeFiles.push(f);
+    }
+  }
+  for (const d of dirs) {
+    const top = d.split('/')[0];
+    if (top && isRealTopDir(top)) scopeDirs.add(top);
+  }
+  if (scopeDirs.size === 0) return null;
+  return { files: scopeFiles, dirs: [...scopeDirs].sort() };
+}
+
+/** True when repo-relative `rel` is inside `scope` (a scope of null means unscoped — allowed). */
+export function isPathInReadScope(rel, scope) {
+  if (!scope) return true;
+  if (scope.files.includes(rel)) return true;
+  const top = rel.split('/')[0];
+  return scope.dirs.includes(top);
+}
+
+/** The refusal an out-of-scope read gets — it names what the job MAY read, so the agent redirects instead of burning iterations. */
+export function readScopeRefusal(rel, scope) {
+  const allowed = [...scope.dirs.map((d) => `${d}/`), ...scope.files.filter((f) => !f.includes('/'))].join(', ');
+  return (
+    `read refused: ${rel} is outside this job's read scope. ` +
+    `This implement job may read only the subsystems its design names: ${allowed}. ` +
+    `Read those files instead — do not explore the rest of the repo. ` +
+    `If a file outside this scope is genuinely needed to implement, say so plainly in your reply instead of reading it.`
+  );
+}
+
+/** The system-prompt block that tells the agent its read scope up front (prompt-level as well as runtime). */
+export function readScopePromptBlock(scope) {
+  if (!scope) return '';
+  const allowed = [...scope.dirs.map((d) => `${d}/`), ...scope.files.filter((f) => !f.includes('/'))].join(', ');
+  return (
+    `## Files you may read\n` +
+    `This implement job is scoped to the files its design names. You may read only: ${allowed}. ` +
+    `Do not read other parts of the repo — a read outside this scope is refused, and the refusal names what you may read instead. ` +
+    `Read the files you need, stage your patch, and answer. If a file outside this scope is genuinely needed to implement, say so plainly in your reply instead of reading it.`
+  );
+}
+
+/**
+ * The read scope for one dispatch, stage-gated: only an implement-stage
+ * job gets a scope, and only from its own brief text. Every failure
+ * mode (no job id, unknown job, not implement, brief names no files)
+ * yields null — unscoped, reads as before. `state` is the parsed runner
+ * state (or null when it could not be read).
+ */
+export function readScopeForJob(text, jobId, state) {
+  if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId)) return null;
+  const job = Array.isArray(state?.jobs) ? state.jobs.find((j) => j.id === jobId) : null;
+  if (!job) return null;
+  const stage = job.stages?.[job.currentStageIndex]?.stage;
+  if (stage !== 'implement') return null;
+  return deriveReadScope(text);
+}
+
+/** The job id a dispatch brief names (first match), or null. */
+export function jobIdFromDispatchText(text) {
+  const m = typeof text === 'string' ? text.match(READ_SCOPE_JOB_RE) : null;
+  return m ? m[0] : null;
+}
+
+/**
+ * The shell counterpart of the read scope: refuse a command that
+ * references a repo path outside the scope. Best-effort — explicit
+ * paths only (see the header comment). Returns the refusal message,
+ * or null when the command is allowed. `cwd` is the command's working
+ * directory (SHELL_HOME when the caller passes none).
+ */
+export function shellScopeRefusal(command, cwd, scope) {
+  if (!scope) return null;
+  const refusal = (tok) => readScopeRefusal(tok, scope).replace(/^read refused:/, 'shell refused:');
+  // A working directory inside the repo is itself a directory read:
+  // refuse when it sits outside the scope (the repo root itself is
+  // fine — the command's own path tokens are checked below).
+  const cwdRel = repoRelPath(cwd);
+  if (cwdRel && cwdRel !== '' && !isPathInReadScope(cwdRel, scope)) {
+    return refusal(cwd);
+  }
+  const tokens = String(command ?? '').split(/[\s|;&<>()$`'"]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (tok.startsWith('-')) continue; // flag
+    if (tok.includes('://')) continue; // URL
+    if (tok === '.git' || tok.startsWith('.git/')) continue; // .git is version-control metadata, not repo content — a grep exclusion like `grep -v .git/` is not a read
+    if (tok === '.' || tok === './' || tok.startsWith('./')) {
+      // A bare '.' is the working directory itself: from the repo root
+      // that is the whole repo, which no scope covers.
+      if (cwdRel === '') return refusal(tok);
+      if (cwdRel && !isPathInReadScope(cwdRel, scope)) return refusal(tok);
+      continue;
+    }
+    let rel = null;
+    if (tok.startsWith(`${MEM20_ROOT}/`)) {
+      rel = tok.slice(MEM20_ROOT.length + 1);
+    } else if (tok.startsWith('/')) {
+      continue; // absolute path outside the repo — not a repo read
+    } else if (tok.includes('/')) {
+      // Relative path: it is a repo read only when it resolves to a
+      // repo file — under the repo root, or under a repo cwd.
+      if (existsSync(resolve(MEM20_ROOT, tok))) rel = tok;
+      else if (cwdRel && existsSync(resolve(cwd, tok))) rel = `${cwdRel}/${tok}`;
+      else continue;
+    } else if (/\.(?:ts|tsx|js|mjs|py|md|json|html|css|yml|yaml|toml|txt|sh)$/.test(tok)) {
+      // Bare filename: a repo-root file, or a file under a repo cwd.
+      if (existsSync(resolve(MEM20_ROOT, tok))) rel = tok;
+      else if (cwdRel && existsSync(resolve(cwd, tok))) rel = `${cwdRel}/${tok}`;
+      else continue;
+    } else {
+      continue; // command name, bare word — not a path
+    }
+    rel = (rel ?? '').replace(/\/+$/, '');
+    if (rel && !isPathInReadScope(rel, scope)) return refusal(tok);
+  }
+  return null;
+}
+
+/** Repo-relative path for an absolute path under MEM20_ROOT ('' for the root itself, null when outside the repo). */
+function repoRelPath(abs) {
+  if (typeof abs !== 'string' || !abs) return null;
+  const norm = resolve(abs);
+  if (norm === MEM20_ROOT) return '';
+  if (norm.startsWith(`${MEM20_ROOT}/`)) return norm.slice(MEM20_ROOT.length + 1);
+  return null;
+}
+
 /**
  * Read a file (or the excerpt around a search string) under MEM20_ROOT.
  * Args JSON: {"file", "find"?}. Returns at most ~1000 chars — the tool
@@ -561,7 +830,7 @@ function countOccurrences(text, needle) {
  * mid-sentence. `find` is how the agent reaches a sentence deep in a
  * file: the excerpt is centred on the first match.
  */
-export function runRepoRead(args) {
+export function runRepoRead(args, ctx) {
   let input;
   try {
     input = JSON.parse(args);
@@ -581,6 +850,15 @@ export function runRepoRead(args) {
     })
   ) {
     throw new Error(`repo_read refused: ${resolved.rel} is not readable through this tool`);
+  }
+  // Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak):
+  // an implement dispatch may read only the subsystems its design
+  // names. The refusal names what the job MAY read, so the agent
+  // redirects instead of burning iterations exploring. No scope in
+  // the context means unscoped — reads proceed as before.
+  const scope = ctx?.readScope ?? null;
+  if (scope && !isPathInReadScope(resolved.rel, scope)) {
+    throw new Error(readScopeRefusal(resolved.rel, scope));
   }
   let text;
   try {
@@ -689,6 +967,112 @@ export function runRoomRead(args) {
   }
   if (lines.length === 0) return 'No unassigned work in the Build Room right now — nothing to assign.';
   return lines.join('\n');
+}
+
+/**
+ * Post a message to the Build Room (conv-build-room) in the runner state.
+ * This is the write half of room_read, which did not exist until Dec 4,
+ * 2026 (Jesse: "If they dont exist create them and give them to
+ * everyone") — the Orchestrator's prompt orders it to assign work "by
+ * @mentioning that agent in the Build Room", and the supervisors assign
+ * the same way, but no agent had any tool that could write to the room,
+ * so assignments "did NOT reach the room" (gate items) and the room only
+ * ever showed the runner's own gate noise. The message lands in the same
+ * channelMessages record room_read reads, with the same id format, the
+ * same 4000-char cap, and the same trim (newest 50 triage/gate, newest
+ * 200 others) as the runner's recordChannelMessage, so the room never
+ * grows unboundedly. The runner's merge-save is append-only for
+ * channelMessages by id, so a message written here survives the next
+ * tick's save. Same load-mutate-save pattern as reassign_agent and the
+ * /automations route — the whole write is synchronous, so the window is
+ * sub-millisecond.
+ *
+ * Args JSON: {"text": "<message, may @mention an agent by name or
+ * @agent-id>", "kind" (optional: one of the room kinds)}.
+ * - kind defaults to "mention" when the text @mentions an agent in the
+ *   runner state, else the caller's role kind ("orchestrator" for the
+ *   Orchestrator, "supervisor" for a supervisor, "cron" for anyone else).
+ * - The caller is identified from the tool context the /chat handler
+ *   threads through (ctx.agentId / ctx.agentName); without one the
+ *   message is recorded as an unknown agent. The @mention fan-out still
+ *   runs off the agent's reply text, as before — room_write is the
+ *   assignment reaching the room, not a new dispatch path.
+ * Returns a confirmation naming the message id and any @mentioned agents.
+ */
+const ROOM_KINDS = new Set([
+  'cron',
+  'orchestrator',
+  'supervisor',
+  'mention',
+  'researcher',
+  'resend',
+  'gate',
+  'triage',
+]);
+
+export function runRoomWrite(args, ctx) {
+  let input = {};
+  if (typeof args === 'string' && args.trim()) {
+    try {
+      input = JSON.parse(args);
+    } catch {
+      throw new Error('room_write needs a JSON object like {"text": "@agent-qa-tester — ..."}');
+    }
+  }
+  const text = typeof input.text === 'string' ? input.text.trim() : '';
+  if (!text) {
+    throw new Error('room_write needs {"text": "<message to post to the Build Room>"} — text was missing or empty');
+  }
+  let state;
+  try {
+    state = loadRunnerStateJson();
+  } catch (err) {
+    throw new Error(`room_write: cannot read runner state — ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const agents = Array.isArray(state.agents) ? state.agents : [];
+  const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // @mentions that resolve to a real agent, by name or @agent-id
+  // (case-insensitive; longest name wins is the UI parser's rule, but a
+  // post that names two agents genuinely mentions both).
+  const mentioned = [];
+  for (const a of agents) {
+    const name = String(a.name ?? '').trim();
+    const id = String(a.id ?? '').trim();
+    if (name && new RegExp(`@${escapeRegExp(name)}(?![A-Za-z0-9_-])`, 'i').test(text)) mentioned.push(a);
+    else if (id && new RegExp(`@${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'i').test(text)) mentioned.push(a);
+  }
+  const callerId = String(ctx?.agentId ?? input.agentId ?? '').trim();
+  const callerName = String(ctx?.agentName ?? input.agentName ?? '').trim() || 'Unknown agent';
+  let kind = typeof input.kind === 'string' ? input.kind.trim() : '';
+  if (kind && !ROOM_KINDS.has(kind)) {
+    throw new Error(`room_write: unknown kind ${JSON.stringify(kind)} — use one of ${[...ROOM_KINDS].join(', ')}`);
+  }
+  if (!kind) {
+    if (mentioned.length) kind = 'mention';
+    else if (callerId === 'agent-orchestrator') kind = 'orchestrator';
+    else if (callerId.startsWith('agent-supervisor-')) kind = 'supervisor';
+    else kind = 'cron';
+  }
+  const full = {
+    id: `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    ts: Date.now(),
+    channelId: 'conv-build-room',
+    agentId: callerId || 'unknown',
+    agentName: callerName,
+    kind,
+    text: text.slice(0, 4000),
+  };
+  const next = [...(Array.isArray(state.channelMessages) ? state.channelMessages : []), full];
+  // Same trim as the runner's recordChannelMessage: newest 50
+  // triage/gate, newest 200 others, back in chronological order.
+  const indexed = next.map((m, i) => ({ m, i }));
+  const pinned = indexed.filter(({ m }) => m.kind === 'triage' || m.kind === 'gate').slice(-50);
+  const others = indexed.filter(({ m }) => m.kind !== 'triage' && m.kind !== 'gate').slice(-200);
+  state.channelMessages = [...pinned, ...others]
+    .sort((a, b) => a.m.ts - b.m.ts || a.i - b.i)
+    .map(({ m }) => m);
+  saveRunnerStateJson(state);
+  return `posted to the Build Room as ${full.id} (kind ${kind}${mentioned.length ? `, @mentioned ${mentioned.map((a) => a.name).join(', ')}` : ''})`;
 }
 
 /* --- mem20 toolchest gateway (Jesse, Nov 28, 2026) ---------------------- */
@@ -1260,6 +1644,15 @@ export function runShell(args, opts = {}) {
   const command = typeof input?.command === 'string' ? input.command.trim() : '';
   if (!command) throw new Error('shell needs a "command" string');
   const cwd = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : SHELL_HOME;
+  // Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak):
+  // a command that references a repo path outside this implement
+  // job's scope is refused before it runs, with the scope named.
+  // No scope in opts means unscoped — the command runs as before.
+  const shellScope = opts.readScope ?? null;
+  if (shellScope) {
+    const refusal = shellScopeRefusal(command, cwd, shellScope);
+    if (refusal) throw new Error(refusal);
+  }
   const timeoutMs = opts.timeoutMs ?? SHELL_TIMEOUT_MS;
   return new Promise((resolve) => {
     let stdout = '';
@@ -4707,9 +5100,10 @@ const TOOL_DEFS = [
     description:
       'Read a file in the mem20 repo (/opt/mem20) — or the excerpt around a search string in it. ' +
       'Args must be a JSON object: {"file" (repo-relative path), "find" (optional sentence to centre the excerpt on)}. ' +
-      'Returns at most ~1000 chars. Never reads secrets or git internals.',
+      'Returns at most ~1000 chars. Never reads secrets or git internals. ' +
+      'On an implement job, reads are scoped to the subsystems the job design names — a read outside that scope is refused, and the refusal names what you may read instead.',
     usage: 'a JSON object, e.g. {"file": "docs/series/cartoon/index.html", "find": "no episode has been produced yet"}',
-    run: async (args) => runRepoRead(args),
+    run: async (args, ctx) => runRepoRead(args, ctx),
   },
   {
     name: 'stage_patch',
@@ -4741,6 +5135,17 @@ const TOOL_DEFS = [
     run: async (args) => runRoomRead(args),
   },
   {
+    name: 'room_write',
+    description:
+      'Post a message to the Build Room (conv-build-room) — the write half of room_read. ' +
+      'Use it to assign work by @mentioning an agent by name or @agent-id with a clear brief, or to report a delivery. ' +
+      'The message lands in the room record room_read reads, so the next triage run can see it. ' +
+      'Args must be a JSON object: {"text": "<message, may @mention an agent>", "kind" (optional: one of cron, orchestrator, supervisor, mention, researcher, resend, gate, triage — defaults to "mention" when the text @mentions an agent, else your role kind)}. ' +
+      'Text is capped at 4000 chars.',
+    usage: 'a JSON object, e.g. {"text": "@agent-qa-tester — test the new login page and report back"}',
+    run: async (args, ctx) => runRoomWrite(args, ctx),
+  },
+  {
     name: 'toolchest_search',
     description:
       'Search the mem20 tool catalog (527 tools) by keyword and/or domain — the gateway that gives Teamz agents the mem20 toolchest. ' +
@@ -4764,9 +5169,10 @@ const TOOL_DEFS = [
       'Run a shell command as the teamz user (gh, file reads/writes, git, tests) — the basic tool for routing around blockers instead of stopping. ' +
       '30s timeout (killed, partial output kept) and ~4000 chars of output. A non-zero exit is an observation, not an error: the exit code and stderr come back so you can fix the command and retry. ' +
       'Clean environment: no secrets are passed to the shell, but gh is authenticated for the teamz repos. ' +
+      'On an implement job, a command that reads a repo file outside the subsystems the job design names is refused. ' +
       'Args must be a JSON object: {"command" (the shell command), "cwd" (optional working directory, default /var/lib/teamz-runner)}.',
     usage: 'a JSON object, e.g. {"command": "gh repo view bythewayz66-glitch/teamz --json nameWithOwner"} or {"command": "echo hello > /tmp/note.txt && cat /tmp/note.txt"}',
-    run: async (args) => runShell(args),
+    run: async (args, ctx) => runShell(args, { readScope: ctx?.readScope ?? null }),
   },
   ...PORT_TOOL_DEFS_REFERENCE,
   ...PORT_TOOL_DEFS_TEXT,
@@ -4806,6 +5212,8 @@ const TOOL_ALIASES = {
   stagepatch: 'stage_patch',
   roomread: 'room_read',
   readroom: 'room_read',
+  roomwrite: 'room_write',
+  writeroom: 'room_write',
   fetchurl: 'fetch_url',
   fetch: 'fetch_url',
   toolchestsearch: 'toolchest_search',
@@ -4857,9 +5265,13 @@ export function isToolAllowed(name, permissions) {
 /**
  * Run one tool. Never throws: an unknown tool, a network failure, or a
  * tool-side error all come back as { ok: false, output } so the loop can
- * feed the failure to the model as an observation.
+ * feed the failure to the model as an observation. `ctx` (optional) is
+ * the calling agent ({ agentId, agentName }) plus the per-job read scope
+ * ({ readScope }) — room_write uses it to record who posted to the
+ * room; repo_read and shell use readScope to enforce the job's read
+ * scope (Jesse, Dec 4, 2026 — the tool-call leak).
  */
-export async function executeTool(name, args) {
+export async function executeTool(name, args, ctx) {
   const def = resolveToolName(name);
   if (!def) {
     return {
@@ -4872,7 +5284,7 @@ export async function executeTool(name, args) {
     log(`tool alias: "${name}" resolved to "${def.name}"`);
   }
   try {
-    const output = await def.run(args);
+    const output = await def.run(args, ctx);
     return { ok: true, output, tool: def.name };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -5639,7 +6051,7 @@ export async function runToolLoop(propose, opts = {}) {
       log(`tool loop: iteration ${i} tool=${action.tool} PERMISSION DENIED`);
       continue;
     }
-    const result = await executeTool(action.tool, action.args);
+    const result = await executeTool(action.tool, action.args, opts.toolCtx);
     const observation = `[tool ${action.tool}] ${result.output.slice(0, 1200)}`;
     observations.push(observation);
     if (result.ok) lastToolObservation = observation;
@@ -5808,6 +6220,7 @@ const OBJECT_ARG_TOOLS = new Set([
   'repo_read',
   'stage_patch',
   'room_read',
+  'room_write',
   'create_automation',
   'add_provider',
   'reassign_agent',
@@ -6156,7 +6569,7 @@ export const OPENAI_TOOLS = [
     function: {
       name: 'repo_read',
       description:
-        'Read a file in the mem20 repo (/opt/mem20) — or the excerpt around a search string in it. Returns at most ~1000 chars. Never reads secrets or git internals. Args is a JSON object with file (repo-relative path) and optional find (sentence to centre the excerpt on).',
+        'Read a file in the mem20 repo (/opt/mem20) — or the excerpt around a search string in it. Returns at most ~1000 chars. Never reads secrets or git internals. Args is a JSON object with file (repo-relative path) and optional find (sentence to centre the excerpt on). On an implement job, reads are scoped to the subsystems the job design names — a read outside that scope is refused.',
       parameters: {
         type: 'object',
         properties: {
@@ -6214,6 +6627,21 @@ export const OPENAI_TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'room_write',
+      description:
+        'Post a message to the Build Room (conv-build-room) — the write half of room_read. Assign work by @mentioning an agent by name or @agent-id with a clear brief, or report a delivery. The message lands in the room record room_read reads. Args is a JSON object with text (the message, may @mention an agent) and optional kind (one of cron, orchestrator, supervisor, mention, researcher, resend, gate, triage — defaults to "mention" when the text @mentions an agent, else your role kind). Text is capped at 4000 chars.',
+      parameters: {
+        type: 'object',
+        properties: {
+          args: { type: 'string', description: 'The JSON object for the room write' },
+        },
+        required: ['args'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'toolchest_search',
       description:
         'Search the mem20 tool catalog (527 tools) by keyword and/or domain. Returns up to 10 matching tools with name, domain, description, and argument names. Args is a JSON object with query (keyword) and optional domain.',
@@ -6246,7 +6674,7 @@ export const OPENAI_TOOLS = [
     function: {
       name: 'shell',
       description:
-        'Run a shell command as the teamz user (gh, file reads/writes, git, tests). 30s timeout and ~4000 chars of output. A non-zero exit comes back with its exit code and stderr so you can fix the command and retry. Args is a JSON object with command (the shell command) and optional cwd.',
+        'Run a shell command as the teamz user (gh, file reads/writes, git, tests). 30s timeout and ~4000 chars of output. A non-zero exit comes back with its exit code and stderr so you can fix the command and retry. Args is a JSON object with command (the shell command) and optional cwd. On an implement job, a command that reads a repo file outside the subsystems the job design names is refused.',
       parameters: {
         type: 'object',
         properties: {
@@ -7651,7 +8079,7 @@ export const OPENAI_TOOLS = [
 /**
  * The function-calling declarations the model actually receives for one
  * dispatch (Dec 1, 2026 — the 100-tool build): only the tools that agent
- * is allowed to call. The full OPENAI_TOOLS registry is 113 declarations
+ * is allowed to call. The full OPENAI_TOOLS registry is 114 declarations
  * (~31k chars) — sending all of them on every call would blow the 14k
  * free-API prompt cap before a single message is counted, and would tell
  * the model about tools it is not allowed to use. Absent or empty
@@ -8271,23 +8699,46 @@ const server = createServer(async (req, res) => {
     }
     // Per-agent iteration budget (Jesse, Nov 28, 2026): the Orchestrator
     // runs at 50 because the 25 default kept cutting its triage runs off
-    // mid-room-read. Every other agent keeps the 25 default. The budget
-    // is passed into the system prompt so the agent knows it and can
-    // conserve calls (Jesse, Nov 28, 2026).
-    const effectiveMaxIterations = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
+    // mid-room-read. Every other agent keeps the 25 default. The
+    // *stated* budget goes into the system prompt so the agent knows it
+    // and can conserve calls (Jesse, Nov 28, 2026); the *enforced*
+    // budget is what the loop actually allows, and may be larger than
+    // the stated one (Jesse, Dec 4, 2026 — implement runs 500
+    // enforced / 100 stated).
+    const { enforced: effectiveMaxIterations, stated: statedMaxIterations } = resolveIterationBudgets(agent);
     // Team brain (teamz #26): load the agent's self-model + memories
     // before the loop, so the run starts warm. Best-effort — a failed
     // load leaves the prompt unchanged.
     const teamMemory = await loadTeamMemory(agent, retainedPrompt);
-    const toolSystemPrompt = buildToolSystemPrompt(
-      agent,
-      effectiveMaxIterations,
-      teamMemory.text
-        ? [
-            `## Team memory\nThese are facts the team already verified and stored in mem20. Use them directly instead of searching again — if they answer the question, answer from them and say so. Do not contradict them without new evidence.\n\n${teamMemory.text}`,
-          ]
-        : [],
-    );
+    // Per-job read scoping (Jesse, Dec 4, 2026 — the tool-call leak):
+    // derive ONE scope for this dispatch from the brief text (which
+    // quotes the design/build outputs naming the files to change),
+    // stage-gated to implement via the job record in runner state.
+    // Best-effort throughout: any failure yields NO scope and the
+    // dispatch proceeds unscoped, exactly as before.
+    let readScope = null;
+    try {
+      const dispatchText = (body?.messages ?? []).map((m) => m?.content ?? '').join('\n');
+      const dispatchJobId = jobIdFromDispatchText(dispatchText);
+      if (dispatchJobId) {
+        const dispatchState = loadRunnerStateJson();
+        readScope = readScopeForJob(dispatchText, dispatchJobId, dispatchState);
+      }
+    } catch {
+      readScope = null;
+    }
+    if (readScope) {
+      log(`read scope: agent=${agent?.name ?? '?'} job scoped to ${readScope.dirs.join(', ')}`);
+    }
+    const extraPromptBlocks = [];
+    if (teamMemory.text) {
+      extraPromptBlocks.push(
+        `## Team memory\nThese are facts the team already verified and stored in mem20. Use them directly instead of searching again — if they answer the question, answer from them and say so. Do not contradict them without new evidence.\n\n${teamMemory.text}`,
+      );
+    }
+    const scopeBlock = readScopePromptBlock(readScope);
+    if (scopeBlock) extraPromptBlocks.push(scopeBlock);
+    const toolSystemPrompt = buildToolSystemPrompt(agent, statedMaxIterations, extraPromptBlocks);
     // Context accounting (teamz #30): what this dispatch sends, by
     // section — the measurement the drop is judged against. The sizes
     // ride along in the usage fact stored in mem20.
@@ -8344,7 +8795,7 @@ const server = createServer(async (req, res) => {
         }
       }
       // Only the tools this agent may call are declared to the model
-      // (Dec 1, 2026 — the 100-tool build): declaring all 113 would
+      // (Dec 1, 2026 — the 100-tool build): declaring all 114 would
       // blow the 14k free-API prompt cap and tell the model about
       // tools it is not allowed to use.
       const tools = openaiToolsFor(agent?.permissions);
@@ -8362,6 +8813,10 @@ const server = createServer(async (req, res) => {
       maxIterations: effectiveMaxIterations,
       deadline,
       permissions: agent?.permissions,
+      // Caller identity for the tools that record who acted (room_write),
+      // and the per-job read scope for repo_read / shell (Jesse, Dec 4,
+      // 2026 — the tool-call leak; null when this dispatch is unscoped).
+      toolCtx: { agentId: agent?.id, agentName: agent?.name, readScope },
     });
     // Team brain (teamz #26): write the run back after the reply is
     // sent — fire and forget, never delaying the response. Usage stats

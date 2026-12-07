@@ -167,6 +167,30 @@ describe('restart mid-tick — checkpoint plus orphan reaping', () => {
     // longer what frees this job.
     expect(ORPHAN_RUN_MAX_AGE_MS).toBeGreaterThan(30 * MIN);
   });
+  it('an orphan that reaches the 2 h backstop in one jump is reaped — then the stuck job goes to Dreamz and is parked, not retried (Jesse, Dec 4 2026)', async () => {
+    // One jump past the 2 h backstop: the reaper runs before the timeout
+    // rule gets a tick, so the orphan is reaped (not timed out) and the
+    // stuck-job rule parks it instead of retrying it.
+    const prompts: string[] = [];
+    const deps = {
+      dispatchPrompt: async (_a: RunnerAgent, p: string) => {
+        prompts.push(p);
+        return 'ok';
+      },
+      executeCommand: async () => {
+        throw new Error('no commands');
+      },
+      log: () => {},
+      maxJobsPerTick: 1,
+    };
+    const state = await killedMidStage();
+    const out = await processDueWithRhythm(state, new Date(T0 + ORPHAN_RUN_MAX_AGE_MS + 10 * MIN), deps);
+    // No stage ran: a stage dispatch's prompt carries the "[runner context:"
+    // line buildStagePrompt appends.
+    expect(prompts.filter((p) => p.includes('[runner context:'))).toHaveLength(0);
+    expect(out.state.jobs[0].status).toBe('paused');
+    expect(out.fired.some((l) => l.includes('STUCK') && l.includes('orphaned run'))).toBe(true);
+  });
 
   it('boot sweep fails the orphan, keeps the stage, and the job runs on the first tick', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'teamz-rhythm-'));

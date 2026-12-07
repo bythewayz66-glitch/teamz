@@ -35,6 +35,7 @@
       "fetch_url",
       "repo_read",
       "room_read",
+      "room_write",
       "toolchest_search",
       "toolchest_call"
     ],

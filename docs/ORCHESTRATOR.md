@@ -1,8 +1,22 @@
 # Orchestrator
 
-The Orchestrator (`agent-orchestrator`) triages mem20 work and keeps
-the Build Room moving. It runs every 15 minutes (`cron-orchestrator-15m`,
-schedule `*/15 * * * *`, channel `conv-build-room`).
+The Orchestrator (`agent-orchestrator`) is a retired role: its 15-minute
+cron (`cron-orchestrator-15m`, schedule `*/15 * * * *`, channel
+`conv-build-room`) no longer dispatches. Since the LLM-to-runtime
+rewrite (Dec 3, 2026) the cron entry stays for one week in log-only
+mode — it is marked run and recorded, never dispatched — and the need
+router (`routeNeeds` in `scripts/runner-lib.ts`, run once per tick
+from `processDue`) does its work instead: it detects problems and
+gaps from runner state, writes at most one need file per tick to the
+needs inbox (`/opt/mem20/store/loop/needs/`), and creates at most one
+need-based job. After the week the cron entry is deleted.
+
+The Orchestrator agent record still exists (no agent was deleted, the
+111 roster is unchanged) and its standing orders below still describe
+the mission — but nothing dispatches it anymore. The five domain
+supervisors + the zcorps-orchestrator are the assigning agents now:
+they read the room and assign improvements by @mention (see the
+mention flow below).
 
 ## Standing orders (mission directive)
 
@@ -20,89 +34,139 @@ else, it drives itself.
 
 ## Mention flow (runner side)
 
-After the Orchestrator's cron dispatch returns, the runner
+After an assigning agent's cron dispatch returns — a domain
+supervisor (`agent-supervisor-build`, `-quality`, `-language`,
+`-growth`, `-platform`) or the zcorps-orchestrator — the runner
 (`scripts/runner-lib.ts`, `processDue`) parses its reply for
 @mentions with the same parser the UI uses (`src/lib/mentions.ts`:
 longest name wins, order of first appearance), resolves them to
 runner agents, and dispatches each mentioned agent once with the
-assignment in `conv-build-room`.
+assignment in `conv-build-room`. The Orchestrator is no longer an
+assigning agent (`ASSIGNING_AGENT_IDS` in `scripts/runner-lib.ts`):
+its cron is retired, so it has no reply to fan out.
 
 Bounds — the same shape as the UI's mention flow
 (`src/lib/mentionFlow.ts`: depth 4, max 8 replies), in runner form:
 
-- **max 8** mention dispatches per Orchestrator run;
+- **max 2** mention dispatches per assigning-agent run
+  (`MAX_ORCHESTRATOR_MENTIONS_PER_TICK` — the Nov 27, 2026 fleet
+  slowdown cap; mentions past it stay in the room for the next run,
+  never dropped);
 - **one level only** — a mentioned agent's reply is not re-scanned for
   further mentions (no unbounded chaining);
 - self-mentions are dropped; unknown names never resolve; an agent
   already dispatched in this run is not dispatched again;
 - both mention forms resolve: the display name (`@QA Tester`, and its
   handle `@qa-tester`) and the agent id (`@agent-qa-tester`) — the
-  Orchestrator writes the id form as often as the name, and the live
-  test on Nov 26, 2026 caught the id form not resolving until this was
-  added.
+  live test on Nov 26, 2026 caught the id form not resolving until
+  this was added.
 - a failed mention dispatch is recorded and logged; it never aborts
   the rest of the tick.
 
 ## Pre-send gates: no prompt reaches the room unreviewed
 
-Before an assignment prompt goes to the room, it passes two gates
-(`gateOrchestratorAssignment` in `scripts/runner-lib.ts`):
+Before an assignment prompt goes to the room, it passes the gates
+(`gateOrchestratorAssignment` / `gateRound` in
+`scripts/runner-lib.ts`) — in code, no LLM for the mechanical part:
 
-1. **Prompt Engineer** (`agent-prompt-engineer`) optimizes the
-   Orchestrator's draft — shortest prompt that reliably produces the
-   behaviour, system prompts / examples / output format kept
-   separate. The room receives the OPTIMIZED prompt, never the raw
-   draft. Every prompt it produces must carry the working rules for
-   the agent who receives it: **stage early** (stage the patch with
+1. **Brief Compiler** (`compileBrief`, Runtime 4) validates the
+   draft: an @mention of a real agent, a task sentence of at least 20
+   characters, an explicit expected output, no carve-out words
+   (spending / publishing / releasing / deleting) unless gated. A
+   draft missing a field is refused with the field named — never sent
+   vague. A valid brief is sanitized and the five standing rules are
+   appended verbatim: **STAGE ALWAYS** (stage the patch with
    `stage_patch` FIRST, before polishing — a stage that ends with no
-   staged patch has produced nothing), **small scope** (finish inside
+   staged patch has produced nothing), **SMALL SCOPE** (finish inside
    25 tool iterations: one file, one fix, one verified claim at a
-   time), **verify first** (verify every claim against the live repo
-   with `repo_read` before writing it into an output), and the
-   **DOCS RULE** (a document is a claim, never the truth — an agent
-   may trust ONLY a document it wrote itself).
-2. **Reviewer** (`agent-reviewer`) reviews the optimized prompt with
-   the same `APPROVE: <reason>` / `DENY: <reason>` one-line verdict
-   as a stage review. Its prompt carries the core drive: mem20's
-   success and livelihood is the only thing that matters, the only
-   goal is making mem20 the best product of its kind and getting it
-   actively making money. It also carries the verification rule: the
-   Reviewer checks factual claims against the live repo with
+   time), **VERIFY FIRST** (verify every claim against the live repo
+   with `repo_read` before writing it into an output), the **DOCS
+   RULE** (a document is a claim, never the truth — an agent may
+   trust ONLY a document it wrote itself), and **ACT, DON'T
+   DELIBERATE**. A draft naming more than one file splits into one
+   brief per file. The room receives the COMPILED brief, never the
+   raw draft.
+2. **Mechanical Review Gate** (`mechanicalReview`, Runtime 1) checks
+   the compiled brief: no carve-outs in an ungated item, and — for
+   the push stage — the patch exists in `PATCH_DIR`, is well-formed,
+   applies cleanly (`oldText` exactly once, ≤ 50 lines, no blocked
+   path), and code patches carry test evidence from a
+   `run-patch-tests.py` run (`TESTS PASS <jobId>`). A mechanical
+   denial is recorded like a Reviewer denial with
+   `decidedBy: 'mechanical-gate'` and routed to the denial router —
+   the Reviewer is never called for it.
+3. **Reviewer judgment** — ONLY for gated / high-stakes items, and
+   only after the mechanical checks pass. The Reviewer
+   (`agent-reviewer`) reviews with the same `APPROVE: <reason>` /
+   `DENY: <reason> — FIX BY: @<agent-id>` one-line verdict as a
+   stage review, quota-metered at 5 judgment calls per reviewer per
+   hour. Its prompt carries the core drive and the verification rule:
+   the Reviewer checks factual claims against the live repo with
    `repo_read` BEFORE deciding, and never approves or denies on a
-   claim it has not verified.
+   claim it has not verified. Routine assignments never reach the
+   Reviewer at all — the Prompt Engineer and the Triage Agent are
+   retired from the dispatch path, and no LLM decides a mechanical
+   question anymore.
 
-- **Approve** → the prompt returns to the Orchestrator and is sent to
-  the room as the @-mention, exactly as the room would have seen it.
-- **Deny** → the prompt does NOT reach the room. The denied item plus
-  the Reviewer's notes go to the **Triage Agent**
-  (`agent-triage`), which lists the specific denial issues
-  (numbered), names a DIFFERENT agent than the one that did the
-  failed work, and replies `REASSIGN: @<agent-id>` with a corrected
-  prompt. The fixed item re-passes both gates once
-  (optimizer → Reviewer); a second denial means it is not sent — it
-  is recorded as a `kind: 'gate'` channel message and returns to the
-  Orchestrator's next triage run. Nothing is ever silently dropped
-  and nothing reaches the room unreviewed.
-- **Fail closed**: if the Prompt Engineer, the Reviewer, or the
-  Triage Agent is missing or unreachable, the assignment is not
-  sent. Gate dispatches are prefixed `orchestrator gate:` in the
-  runner log so they do not match the Slack poster's postable
-  patterns — pipeline internals stay in the log, completed work
-  still posts to `#mem20updates`.
+- **Approve** → the prompt is sent to the room as the @-mention.
+- **Deny** → the prompt does NOT reach the room. The denied item goes
+  to the **denial router** (`routeDenial`, Runtime 3), which picks
+  the fixer deterministically: the Reviewer's named fixer (`FIX BY:`,
+  never the failed agent, never an invented id), else the best
+  skill match + prior-stage ownership, else the supervisor queue
+  (a state field + a `kind: 'gate'` channel message — never
+  dropped). The corrected brief is built from a template (numbered
+  denial issues, original brief, expected output, rules), so an
+  "unreadable reply" cannot happen. The fixed item re-passes the
+  gates once; a second denial means it is not sent — it is recorded
+  as a `kind: 'gate'` channel message. Nothing is ever silently
+  dropped and nothing reaches the room unreviewed.
+- **Fail closed**: if the brief is refused, the mechanical gate
+  fails, or (for a gated item) the Reviewer is missing, unreachable,
+  or the judgment quota is exhausted, the assignment is not sent.
+  Gate dispatches are prefixed `orchestrator gate:` in the runner
+  log so they do not match the Slack poster's postable patterns —
+  pipeline internals stay in the log, completed work still posts to
+  `#mem20updates`.
 
-The same deny → triage path applies to product-job stages, with one
-difference: a Reviewer-denied stage routes its rework **inline, in
-the same tick** — Triage replies, one gate round runs on the
-corrected assignment, and on approval it is dispatched to the
-reassigned agent in the channel — instead of waiting for the
-Orchestrator's triage cron. The job stays parked either way. A job
-parked behind a denied approval also gets its triage re-run by the
-runner's parked-job recovery (at most 2 per tick, at most once per
-job per 6h), because the original triage reply may have scrolled
-out of the room. Triage and gate messages are PINNED in the channel
-record (newest 50 always kept) so cron chatter can never bury them:
-on Nov 27, 2026 the 200-message cap buried every triage item and
-`room_read` showed the Orchestrator nothing to assign.
+The same deny → rework path applies to product-job stages, with one
+difference: a denied stage routes its rework **inline, in the same
+tick** — the denial router builds the corrected brief, one gate
+round runs on it, and on approval it is dispatched to the
+reassigned agent in the channel. The job stays parked either way. A
+job parked behind a denied approval also gets its rework re-routed
+by the runner's parked-job denial recovery (at most 1 per tick, at
+most once per job per 6h, skipped after 2 denials of the same
+stage), because the original denial may have scrolled out of the
+room. Gate messages are PINNED in the channel record (newest 50
+always kept) so cron chatter can never bury them: on Nov 27, 2026
+the 200-message cap buried every triage item and `room_read` showed
+the Orchestrator nothing to assign.
+
+## Need-based jobs — a dream is an idea, a job is work (Jesse, Dec 3 2026)
+
+Sending a need to dreamz is NOT the same thing as assigning the work.
+The need router (`routeNeeds`, Runtime 2) does both, in code, once
+per tick: when it detects a mem20 need no job covers — a stuck job, a
+recurring pain, or a measurable gap (a slow stage, a job with no
+successful progress in 7 days) — it writes the need file for dreamz
+to `/opt/mem20/store/loop/needs/` AND creates the need-based job
+itself: it matches the work to an agent by skill keys + the
+keyword→skill alias map (`scripts/skill-aliases.ts`), prior-stage
+ownership (+10), availability (live provider, not backed off, not
+already dispatched this tick), least-recently-used tiebreak — and
+builds the job with the standard 5-stage shape
+(design/build/implement/upgrade/document). A stuck job gets no second
+job: the stuck job IS the work item, and the need file seeds its
+dream. A need with no matching agent is recorded as an unassigned
+need in state (plus a `kind: 'gate'` channel message) — never a dream
+alone, never dropped, never guessed. Gap types with no data source
+in runner state (subsystem test coverage, doc freshness,
+missing-piece inventory) are named as not-yet-detectable in the
+rewrite design doc, never faked. The DREAMZ SEEDING and NEED-BASED
+JOBS sections were deleted from the Orchestrator's system prompt
+with the rewrite: the LLM Orchestrator no longer writes needs or
+assigns jobs.
 
 ## The Orchestrator's output reaches the room
 
@@ -139,10 +203,15 @@ keep them in sync. A proposal the endpoint refuses is never written.
 ## Tests
 
 `src/lib/orchestrator.test.ts` (mention resolution and caps,
-automation validation, gate prompt parsing) and
-`src/lib/runner-flows.test.ts` (the real `processDue` mention flow
-end to end, with the channel record — including the gated flow:
-approve, deny → triage → approve, deny twice, missing gate agents —
-and the Nov 27 direct fixes: inline deny→rework in the same tick,
-same-agent fallback to the Orchestrator, parked-job triage recovery,
-the stranded-agent sweep, and pinned triage/gate messages).
+automation validation, `sanitizeBrief`) and
+`src/lib/runner-flows.test.ts` (the real `processDue` supervisor
+mention flow end to end, with the channel record — including the
+retired Orchestrator cron in log-only mode, routine assignments
+reaching the room with no LLM gate calls, carve-out refusal, and
+the Nov 27 direct fixes: inline deny→rework in the same tick,
+same-agent refusal, parked-job denial recovery, the stranded-agent
+sweep, and pinned gate messages) and
+`src/lib/runtime-rewrite.test.ts` (the four runtimes: mechanical
+gate patch cases, the test-runner script, the brief compiler, the
+denial router, skill matching, the judgment quota meter, the
+disabled Jesse bypass, and the need router with gap detection).

@@ -50,10 +50,10 @@ export const METERING = {
 
 /** Mirrors scripts/runner.ts and scripts/runner-lib.ts; a test fails if they drift. */
 export const RUNNER_PACING = {
-  minDispatchGapMs: 900_000,
-  dispatchTimeoutMs: 330_000,
-  baseSlots: 1,
-  maxSlots: 2,
+  minDispatchGapMs: 30_000, // Jesse, Dec 3 2026: dispatch gap 3 min -> 30s (commit 797bcb9)
+  dispatchTimeoutMs: 600_000, // Jesse, Dec 4 2026: dispatch timeout 330s -> 600s (commit 997d03d)
+  baseSlots: 20, // Jesse, Dec 4 2026 ~19:08 MST: 20 slots
+  maxSlots: 20, // Jesse, Dec 4 2026 ~19:08 MST: 20 slots
   heavyBacklogJobs: 2,
 } as const;
 

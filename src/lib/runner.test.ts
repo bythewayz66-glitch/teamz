@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
@@ -11,10 +11,12 @@ import {
   emptyRunnerState,
   executeAllowedCommand,
   loadRunnerState,
+  mergeRunnerState,
   parseAgentReply,
   processDue,
   roomContextBlock,
   saveRunnerState,
+  sendStuckJobToDreamz,
   withRoomContext,
   type CommandResult,
   type RunnerAgent,
@@ -111,8 +113,8 @@ describe('executeAllowedCommand — the real executor', () => {
 });
 
 describe('dispatchPromptToAgent — the HTTP transport', () => {
-  it('defaults the dispatch timeout to 330s (the agent loop runs 320s)', () => {
-    expect(DISPATCH_TIMEOUT_MS).toBe(330_000);
+  it('defaults the dispatch timeout to 600s (Jesse, Dec 4 2026 — the runner aborts, not fetch’s 300s headers timeout)', () => {
+    expect(DISPATCH_TIMEOUT_MS).toBe(600_000);
   });
 
   it('parses every reply shape the browser accepts', () => {
@@ -234,6 +236,114 @@ describe('processDue — one headless tick', () => {
     expect(job.currentStageIndex).toBe(1);
   });
 
+  it('a dreamwork job dispatches before a mundane job, whatever their file order', async () => {
+    const mundane = intervalJob();
+    const dreamwork = createJob({
+      name: 'dreamwork test thing',
+      channelId: 'conv-build-room',
+      stages: [
+        { stage: 'design', agentId: 'agent-atlas', prompt: 'Dreamwork design.', expectedOutput: 'A dreamwork design.' },
+      ],
+      schedule: { kind: 'interval', everyMs: 60_000 },
+    });
+    dreamwork.id = 'job-dreamwork-test-thing';
+    const state = baseState(mundane);
+    state.jobs = [mundane, dreamwork];
+    const calls: string[] = [];
+    const { state: out } = await processDue(state, new Date(T0), {
+      // One slot on purpose: with two open, both jobs would start and
+      // the test could not tell which went first.
+      maxJobsPerTick: 1,
+      dispatchPrompt: async (agent, prompt) => {
+        calls.push(`${agent.id}|${prompt}`);
+        return 'The dreamwork design: one module.';
+      },
+      executeCommand: async () => {
+        throw new Error('should not execute for a prompt stage');
+      },
+      log: () => {},
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('Dreamwork design.');
+    // A one-stage recurring job auto-resets on completion, so its run
+    // history is cleared — the completed run survives in
+    // lastCompletedRun and the cycle counter advances. The mundane job
+    // never started.
+    const started = out.jobs.find((j) => j.id === 'job-dreamwork-test-thing');
+    expect(started?.cyclesCompleted).toBe(1);
+    expect(started?.lastCompletedRun).toBeTruthy();
+    expect(started?.runs).toHaveLength(0);
+    const waiting = out.jobs.find((j) => j.id === mundane.id);
+    expect(waiting?.runs).toHaveLength(0);
+    expect(waiting?.cyclesCompleted).toBe(0);
+  });
+
+  it('further along first (Jesse, Dec 4 2026): a stage-1 dreamwork job is picked before stage-0 dreamwork jobs', async () => {
+    // The queue backlog: all 87 dreamwork jobs due at once, 6 slots per
+    // tick, so a job at build sat buried behind dozens of design-stage
+    // jobs and never got a slot. Within dreamwork, higher
+    // currentStageIndex goes first (closer to live); dreamwork still
+    // beats mundane at any stage.
+    function twoStage(id: string, atStage: 0 | 1): ProductJob {
+      const job = createJob({
+        name: id,
+        channelId: 'conv-build-room',
+        stages: [
+          { stage: 'design', agentId: 'agent-atlas', prompt: `${id} design.`, expectedOutput: 'A design.' },
+          { stage: 'build', agentId: 'agent-atlas', prompt: `${id} build.`, expectedOutput: 'A build.', contextStages: ['design'] },
+        ],
+        schedule: { kind: 'interval', everyMs: 60_000 },
+      });
+      job.id = id;
+      if (atStage === 1) {
+        job.currentStageIndex = 1;
+        job.runs = [{
+          id: 'run-design', jobId: id, stage: 'design', agentId: 'agent-atlas',
+          prompt: `${id} design.`, status: 'ok', output: 'The design.',
+          conversationId: 'conv-build-room', messageId: null,
+          startedAt: T0 - 60_000, finishedAt: T0 - 30_000,
+          blockedReason: null, approvalId: null, kind: 'prompt',
+        }];
+      }
+      return job;
+    }
+    // File order deliberately puts the mundane stage-1 job first and
+    // the dreamwork stage-1 job last — the sort, not the file, decides.
+    const state = baseState(twoStage('job-mundane-late', 1));
+    state.jobs = [
+      twoStage('job-mundane-late', 1),
+      twoStage('job-dreamwork-early', 0),
+      twoStage('job-dreamwork-late', 1),
+    ];
+    const calls: string[] = [];
+    const { state: out } = await processDue(state, new Date(T0), {
+      // One slot on purpose: only the first job in the sorted order starts.
+      maxJobsPerTick: 1,
+      dispatchPrompt: async (_agent, prompt) => {
+        calls.push(prompt);
+        return 'done.';
+      },
+      executeCommand: async () => {
+        throw new Error('should not execute for a prompt stage');
+      },
+      log: () => {},
+    });
+    // The stage-1 dreamwork job won the only slot: dreamwork beats
+    // mundane (even a stage-1 mundane job listed first), and within
+    // dreamwork stage 1 beats stage 0. The winner completed its cycle
+    // (a 2-stage job finishing build auto-resets, clearing runs into
+    // lastCompletedRun); the losers never started.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('job-dreamwork-late build.');
+    const late = out.jobs.find((j) => j.id === 'job-dreamwork-late');
+    expect(late?.cyclesCompleted).toBe(1);
+    expect(late?.lastCompletedRun).toBeTruthy();
+    expect(out.jobs.find((j) => j.id === 'job-dreamwork-early')?.cyclesCompleted).toBe(0);
+    expect(out.jobs.find((j) => j.id === 'job-dreamwork-early')?.runs).toHaveLength(0);
+    expect(out.jobs.find((j) => j.id === 'job-mundane-late')?.cyclesCompleted).toBe(0);
+    expect(out.jobs.find((j) => j.id === 'job-mundane-late')?.runs).toHaveLength(1);
+  });
+
   it('a gated stage asks the Reviewer and dispatches nothing to the worker until it is approved', async () => {
     const job = createJob({
       name: 'gated job',
@@ -350,7 +460,7 @@ describe('processDue — one headless tick', () => {
     expect(out.state.jobs[0].cyclesCompleted).toBe(1);
   });
 
-  it('a failed prompt dispatch is recorded as a failed run and retried next tick', async () => {
+  it('a failed prompt dispatch is recorded as a failed run, sent to Dreamz, and parked — not retried next tick (Jesse, Dec 4 2026)', async () => {
     let attempts = 0;
     const deps = {
       dispatchPrompt: async () => {
@@ -366,9 +476,15 @@ describe('processDue — one headless tick', () => {
     let out = await processDue(baseState(intervalJob()), new Date(T0), deps);
     expect(out.state.jobs[0].runs[0].status).toBe('failed');
     expect(out.state.jobs[0].currentStageIndex).toBe(0);
+    // Stuck-job rule: the failed dispatch parks the job (never
+    // auto-resumed) so it cannot tight-loop; the machine moves on.
+    expect(out.state.jobs[0].status).toBe('paused');
+    expect(out.fired.some((l) => l.includes('STUCK') && l.includes('parked'))).toBe(true);
     out = await processDue(out.state, new Date(T0 + 61_000), deps);
-    expect(out.state.jobs[0].runs[1].status).toBe('ok');
-    expect(out.state.jobs[0].currentStageIndex).toBe(1);
+    expect(attempts).toBe(1);
+    expect(out.state.jobs[0].runs).toHaveLength(1);
+    expect(out.state.jobs[0].status).toBe('paused');
+    expect(out.state.jobs[0].currentStageIndex).toBe(0);
   });
 
   it('checkpoints state after each dispatch, so a mid-tick interruption loses at most the dispatch in flight', async () => {
@@ -592,6 +708,30 @@ describe('skills and permissions (teamz #24)', () => {
     expect(req.agent.skills).toEqual([]);
     expect(req.agent.permissions).toEqual([]);
   });
+
+  it('buildAgentRequest passes the stated iteration budget through (Jesse, Dec 4, 2026)', () => {
+    const agent: RunnerAgent = {
+      id: 'agent-minimal-change-engineer',
+      name: 'Minimal Change Engineer',
+      endpointUrl: 'http://127.0.0.1:8897/chat',
+      maxIterations: 500,
+      statedMaxIterations: 100,
+    };
+    const req = buildAgentRequest(agent, 'hi', 'conv-build-room') as {
+      agent: { maxIterations: unknown; statedMaxIterations: unknown };
+    };
+    expect(req.agent.maxIterations).toBe(500);
+    expect(req.agent.statedMaxIterations).toBe(100);
+  });
+
+  it('buildAgentRequest sends null iteration budgets when the agent has none', () => {
+    const agent: RunnerAgent = { id: 'a', name: 'Atlas', endpointUrl: 'http://127.0.0.1:8001/chat' };
+    const req = buildAgentRequest(agent, 'hi', 'conv-build-room') as {
+      agent: { maxIterations: unknown; statedMaxIterations: unknown };
+    };
+    expect(req.agent.maxIterations).toBeNull();
+    expect(req.agent.statedMaxIterations).toBeNull();
+  });
 });
 
 describe('room context in the dispatch prompt (teamz #30)', () => {
@@ -663,5 +803,296 @@ describe('room context in the dispatch prompt (teamz #30)', () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain('Recent Build Room messages (as of this dispatch');
     expect(prompts[0]).toContain('[assignment] Orchestrator: Build the shop page.');
+  });
+});
+
+describe('mergeRunnerState — overlapping ticks (Jesse, Dec 4 2026)', () => {
+  function testJob(id: string, name: string): ProductJob {
+    const job = createJob({
+      name,
+      channelId: 'conv-build-room',
+      stages: [
+        { stage: 'design', agentId: 'agent-backend-architect', prompt: 'Design it.', expectedOutput: 'A design.' },
+      ],
+    });
+    job.id = id;
+    return job;
+  }
+
+  it('merges only this tick’s changes and never clobbers another tick’s work', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-merge-'));
+    try {
+      const path = join(dir, 'state.json');
+      const baseline = emptyRunnerState();
+      baseline.jobs = [testJob('job-a', 'A'), testJob('job-d', 'D')];
+      baseline.channelMessages = [
+        { id: 'm1', channelId: 'conv-build-room', agentId: 'a', agentName: 'A', kind: 'gate', text: 'first', ts: 1 },
+      ];
+      saveRunnerState(path, baseline);
+
+      // Tick 1's in-memory state: changes job A, leaves job D alone,
+      // adds job B and a channel message, touches strandedSweeps.
+      const incoming: RunnerState = JSON.parse(JSON.stringify(baseline));
+      const jobA = incoming.jobs.find((j) => j.id === 'job-a')!;
+      jobA.name = 'A-tick1';
+      jobA.status = 'paused';
+      incoming.jobs.push(testJob('job-b', 'B'));
+      incoming.channelMessages.push({
+        id: 'm3',
+        channelId: 'conv-build-room',
+        agentId: 'a',
+        agentName: 'A',
+        kind: 'gate',
+        text: 'tick1 msg',
+        ts: 3,
+      });
+      incoming.strandedSweeps = { 'agent-x': 123 };
+
+      // Tick 2 already wrote to disk: changed job D, changed job A
+      // differently, added job C and a channel message, touched
+      // triageRecovery (which tick 1 never touched).
+      const disk = loadRunnerState(path).state;
+      disk.jobs.find((j) => j.id === 'job-a')!.name = 'A-tick2';
+      disk.jobs.find((j) => j.id === 'job-d')!.name = 'D-tick2';
+      disk.jobs.push(testJob('job-c', 'C'));
+      disk.channelMessages.push({
+        id: 'm2',
+        channelId: 'conv-build-room',
+        agentId: 'a',
+        agentName: 'A',
+        kind: 'gate',
+        text: 'tick2 msg',
+        ts: 2,
+      });
+      disk.triageRecovery = { 'job-y': 456 };
+      saveRunnerState(path, disk);
+
+      mergeRunnerState(path, incoming, baseline);
+      const merged = loadRunnerState(path).state;
+
+      // Tick 1's change to A wins (it changed A vs baseline).
+      expect(merged.jobs.find((j) => j.id === 'job-a')!.name).toBe('A-tick1');
+      expect(merged.jobs.find((j) => j.id === 'job-a')!.status).toBe('paused');
+      // Tick 2's change to D survives (tick 1 never touched D).
+      expect(merged.jobs.find((j) => j.id === 'job-d')!.name).toBe('D-tick2');
+      // Both ticks' new jobs survive.
+      expect(merged.jobs.map((j) => j.id).sort()).toEqual(['job-a', 'job-b', 'job-c', 'job-d']);
+      // Channel messages are append-only and deduped by id.
+      expect(merged.channelMessages.map((m) => m.id).sort()).toEqual(['m1', 'm2', 'm3']);
+      // Touched top-level key comes from incoming; untouched stays disk's.
+      expect(merged.strandedSweeps).toEqual({ 'agent-x': 123 });
+      expect(merged.triageRecovery).toEqual({ 'job-y': 456 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never deletes a job another tick added that this tick never saw', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-merge-'));
+    try {
+      const path = join(dir, 'state.json');
+      const baseline = emptyRunnerState();
+      baseline.jobs = [testJob('job-e', 'E')];
+      saveRunnerState(path, baseline);
+      // This tick's incoming state dropped job E (it never saw it).
+      const incoming: RunnerState = JSON.parse(JSON.stringify(baseline));
+      incoming.jobs = [];
+      mergeRunnerState(path, incoming, baseline);
+      expect(loadRunnerState(path).state.jobs.map((j) => j.id)).toEqual(['job-e']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('with no other tick writing, the merge is exactly a plain save', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-merge-'));
+    try {
+      const path = join(dir, 'state.json');
+      const baseline = emptyRunnerState();
+      baseline.jobs = [testJob('job-a', 'A')];
+      saveRunnerState(path, baseline);
+      const incoming: RunnerState = JSON.parse(JSON.stringify(baseline));
+      incoming.jobs[0].name = 'A-changed';
+      mergeRunnerState(path, incoming, baseline);
+      const merged = loadRunnerState(path).state;
+      expect(merged.jobs).toHaveLength(1);
+      expect(merged.jobs[0].name).toBe('A-changed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to a plain save when the disk state is corrupt', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-merge-'));
+    try {
+      const path = join(dir, 'state.json');
+      writeFileSync(path, '{not json');
+      const baseline = emptyRunnerState();
+      const incoming = emptyRunnerState();
+      incoming.jobs = [testJob('job-a', 'A')];
+      expect(() => mergeRunnerState(path, incoming, baseline)).not.toThrow();
+      expect(loadRunnerState(path).state.jobs.map((j) => j.id)).toEqual(['job-a']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('sendStuckJobToDreamz — stuck jobs go to Dreamz (Jesse, Dec 4 2026)', () => {
+  function stuckJob(): ProductJob {
+    const job = createJob({
+      name: 'Build widget',
+      channelId: 'conv-build-room',
+      stages: [
+        { stage: 'design', agentId: 'agent-backend-architect', prompt: 'Design it.', expectedOutput: 'A design.' },
+      ],
+    });
+    job.id = 'job-x';
+    return job;
+  }
+
+  it('writes a need file naming the job, stage and reason', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-stuck-'));
+    try {
+      const needs = join(dir, 'needs');
+      const file = sendStuckJobToDreamz(needs, stuckJob(), 'design', 'dispatch failed: fetch failed', T0, () => {});
+      expect(file).toMatch(/\.json$/);
+      const parsed = JSON.parse(readFileSync(join(needs, file!), 'utf-8')) as Record<string, unknown>;
+      expect(parsed.need as string).toContain('job-x');
+      expect(parsed.need as string).toContain('design');
+      expect(parsed.need as string).toContain('fetch failed');
+      expect(parsed.source).toBe('need-router');
+      expect(parsed.job_id).toBe('job-x');
+      expect(typeof parsed.at).toBe('string');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('dedupes the same stuck job within 24h — one need file, not one per tick', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-stuck-'));
+    try {
+      const needs = join(dir, 'needs');
+      const job = stuckJob();
+      const first = sendStuckJobToDreamz(needs, job, 'design', 'dispatch failed: fetch failed', T0, () => {});
+      expect(first).not.toBeNull();
+      const second = sendStuckJobToDreamz(needs, job, 'design', 'dispatch failed: fetch failed', T0 + 60_000, () => {});
+      expect(second).toBeNull();
+      expect(readdirSync(needs)).toHaveLength(1);
+      // A different blocker is a different need.
+      const third = sendStuckJobToDreamz(needs, job, 'design', 'dispatch failed: timeout', T0 + 120_000, () => {});
+      expect(third).not.toBeNull();
+      expect(readdirSync(needs)).toHaveLength(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null with no needs dir, and never throws on an unwritable one', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teamz-stuck-'));
+    try {
+      expect(sendStuckJobToDreamz(undefined, stuckJob(), 'design', 'x', T0, () => {})).toBeNull();
+      const notADir = join(dir, 'afile');
+      writeFileSync(notADir, 'x');
+      expect(() => sendStuckJobToDreamz(notADir, stuckJob(), 'design', 'x', T0, () => {})).not.toThrow();
+      expect(sendStuckJobToDreamz(notADir, stuckJob(), 'design', 'x', T0, () => {})).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('processDue — two loops (Jesse, Dec 4 2026: "Make 2 ticks one for supervisors and crons and 1 for jobs")', () => {
+  function twoLoopState(): RunnerState {
+    const state = emptyRunnerState();
+    state.agents = [
+      { id: 'agent-atlas', name: 'Atlas', endpointUrl: 'http://127.0.0.1:9/chat', model: 'test', systemPrompt: '' },
+    ];
+    state.jobs = [
+      createJob({
+        name: 'interval job',
+        channelId: 'conv-build-room',
+        stages: [
+          { stage: 'design', agentId: 'agent-atlas', prompt: 'Design it.', expectedOutput: 'A design.' },
+          { stage: 'build', agentId: 'agent-atlas', prompt: 'Build it.', expectedOutput: 'A build.', contextStages: ['design'] },
+        ],
+        schedule: { kind: 'interval', everyMs: 60_000 },
+      }),
+    ];
+    state.cronJobs = [
+      {
+        id: 'cron-1',
+        name: 'first',
+        schedule: '*/15 * * * *',
+        type: 'prompt',
+        target: 'First prompt.',
+        agentId: 'agent-atlas',
+        channelId: 'conv-build-room',
+        enabled: true,
+        lastRunAt: null,
+        runs: [],
+      },
+    ];
+    return state;
+  }
+
+  const T = new Date(2026, 10, 25, 7, 0);
+
+  it("only: 'coordination' fires the due cron but never touches a due product job", async () => {
+    const calls: string[] = [];
+    const out = await processDue(twoLoopState(), T, {
+      dispatchPrompt: async (_agent, prompt) => {
+        calls.push(prompt);
+        return 'cron reply';
+      },
+      executeCommand: async () => {
+        throw new Error('should not execute');
+      },
+      log: () => {},
+    }, { only: 'coordination' });
+    // The cron fired (its prompt went out); the product job did not.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('First prompt.');
+    expect(out.state.cronJobs[0].runs).toHaveLength(1);
+    expect(out.state.jobs[0].runs).toHaveLength(0);
+    expect(out.state.jobs[0].currentStageIndex).toBe(0);
+  });
+
+  it("only: 'product' dispatches the due product job but never fires a due cron", async () => {
+    const calls: string[] = [];
+    const out = await processDue(twoLoopState(), T, {
+      dispatchPrompt: async (_agent, prompt) => {
+        calls.push(prompt);
+        return 'The design: three modules.';
+      },
+      executeCommand: async () => {
+        throw new Error('should not execute');
+      },
+      log: () => {},
+    }, { only: 'product' });
+    // The product job dispatched (its stage prompt went out); the cron did not.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('Design it.');
+    expect(out.state.jobs[0].runs).toHaveLength(1);
+    expect(out.state.jobs[0].runs[0].status).toBe('ok');
+    expect(out.state.cronJobs[0].runs).toHaveLength(0);
+    expect(out.state.cronJobs[0].lastRunAt).toBeNull();
+  });
+
+  it('no only runs both halves in order (the old single-tick behaviour)', async () => {
+    const calls: string[] = [];
+    const out = await processDue(twoLoopState(), T, {
+      dispatchPrompt: async (_agent, prompt) => {
+        calls.push(prompt);
+        return 'reply';
+      },
+      executeCommand: async () => {
+        throw new Error('should not execute');
+      },
+      log: () => {},
+    });
+    expect(calls).toHaveLength(2);
+    expect(out.state.cronJobs[0].runs).toHaveLength(1);
+    expect(out.state.jobs[0].runs).toHaveLength(1);
   });
 });

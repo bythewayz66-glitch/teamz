@@ -169,6 +169,15 @@ export interface ProductJob {
   /** Epoch ms of the last auto-reset to a fresh cycle, or null if never reset. */
   lastResetAt: number | null;
   /**
+   * The just-finished run of the last completed cycle, kept across the
+   * auto-reset so external readers (the election tally) can still see
+   * what the job did. Never used for prompt context — `lastGoodRun`
+   * reads `runs` only — so a new cycle never inherits a previous
+   * cycle's output. Null when no cycle has completed yet; absent on
+   * jobs written before this field existed.
+   */
+  lastCompletedRun?: StageRun | null;
+  /**
    * Working directory command stages run in — a checked-out repo on the
    * server runner. Prompt stages ignore it. Empty means "the runner's own
    * working directory".
@@ -188,6 +197,15 @@ export interface ProductJob {
    * Absent means the 30-minute default.
    */
   dispatchTimeoutMs?: number;
+  /**
+   * Who initiated this job: 'jesse' for work Jesse himself created
+   * (manual / Jesse-seeded creation path only — never set by an agent's
+   * @mention or a job file), 'fleet' for everything the fleet created.
+   * Absent means 'fleet'. The Jesse bypass (Reviewer judgment skipped)
+   * reads this flag; it ships DISABLED until the authenticated creation
+   * path exists, so an absent flag never bypasses anything by accident.
+   */
+  initiatedBy?: 'jesse' | 'fleet';
 }
 
 /** Exact-match allowlist check: the argv must equal one entry, element for element. */
@@ -222,6 +240,8 @@ export interface CreateJobInput {
   allowedCommands?: string[][];
   /** Per-job dispatch timeout in ms (see `ProductJob.dispatchTimeoutMs`). */
   dispatchTimeoutMs?: number;
+  /** Who initiated the job — 'jesse' only from the Jesse-authenticated creation path. Absent means 'fleet'. */
+  initiatedBy?: 'jesse' | 'fleet';
 }
 
 /**
@@ -315,7 +335,9 @@ export function createJob(input: CreateJobInput, nowMs: number = Date.now()): Pr
     updatedAt: nowMs,
     cyclesCompleted: 0,
     lastResetAt: null,
+    lastCompletedRun: null,
     workdir: input.workdir,
+    ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}),
     allowedCommands: allowlist.length > 0 ? allowlist.map((a) => [...a]) : undefined,
     dispatchTimeoutMs: input.dispatchTimeoutMs,
   };
@@ -331,6 +353,15 @@ export function lastGoodRun(job: ProductJob, stage: JobStage): StageRun | undefi
   for (let i = job.runs.length - 1; i >= 0; i--) {
     const r = job.runs[i];
     if (r.stage === stage && r.status === 'ok') return r;
+  }
+  return undefined;
+}
+
+/** The most recent failed run of one stage, if any (retry feedback). */
+export function lastFailedRun(job: ProductJob, stage: JobStage): StageRun | undefined {
+  for (let i = job.runs.length - 1; i >= 0; i--) {
+    const r = job.runs[i];
+    if (r.stage === stage && r.status === 'failed') return r;
   }
   return undefined;
 }
@@ -355,6 +386,17 @@ export function buildStagePrompt(job: ProductJob, plan: StagePlan): string {
   }
   if (contextBlocks.length > 0) {
     parts.push('Context from earlier stages of this job — build on it, do not redo it:\n' + contextBlocks.join('\n\n'));
+  }
+  // A retry after a failed attempt sees why the last attempt failed, so
+  // the agent can fix that instead of repeating it (Jesse, Dec 4 2026:
+  // the failure reason is the feedback that breaks the loop — a retry
+  // with the same prompt just fails the same way). Quoted and capped so
+  // the prompt stays bounded.
+  const lastFailed = lastFailedRun(job, plan.stage);
+  if (lastFailed?.output) {
+    parts.push(
+      `Your previous attempt at this stage failed: ${lastFailed.output.slice(0, 1000)} Fix that before anything else — do not repeat the same approach.`,
+    );
   }
   parts.push(`Expected output for this stage: ${plan.expectedOutput.trim()}`);
   // Jesse's rule (Dec 1, 2026): every request implies a staged patch, not a
@@ -455,7 +497,11 @@ export function isRecurringJob(job: ProductJob): boolean {
  * and a failed stage in the new cycle must not fall back to stale output
  * from the old one — so the runs are cleared, not carried over. The
  * cycle counter and reset time are kept so the reset is visible in state.
- * Callers must only reset a job that just completed its last stage.
+ * The just-finished run is kept separately in `lastCompletedRun` so
+ * external readers (the election tally) can still see what the job did;
+ * `lastGoodRun` never reads that field, so the new cycle still starts
+ * with no context. Callers must only reset a job that just completed
+ * its last stage.
  */
 export function resetJobCycle(job: ProductJob, nowMs: number = Date.now()): ProductJob {
   return {
@@ -463,6 +509,8 @@ export function resetJobCycle(job: ProductJob, nowMs: number = Date.now()): Prod
     currentStageIndex: 0,
     status: 'active',
     runs: [],
+    lastCompletedRun:
+      job.runs.length > 0 ? job.runs[job.runs.length - 1] : (job.lastCompletedRun ?? null),
     cyclesCompleted: (job.cyclesCompleted ?? 0) + 1,
     lastResetAt: nowMs,
     updatedAt: nowMs,
@@ -769,6 +817,8 @@ export function deserializeJob(raw: unknown): ProductJob {
     updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : job.createdAt,
     cyclesCompleted: typeof d.cyclesCompleted === 'number' ? Math.max(0, d.cyclesCompleted) : 0,
     lastResetAt: typeof d.lastResetAt === 'number' ? d.lastResetAt : null,
+    lastCompletedRun: isStageRun(d.lastCompletedRun) ? (d.lastCompletedRun as StageRun) : null,
+    ...(d.initiatedBy === 'jesse' || d.initiatedBy === 'fleet' ? { initiatedBy: d.initiatedBy } : {}),
   };
 }
 
@@ -784,6 +834,19 @@ function isJobSchedule(v: unknown): v is JobSchedule {
 function isJobStatus(v: unknown): v is JobStatus {
   return (
     v === 'active' || v === 'paused' || v === 'awaiting_approval' || v === 'done' || v === 'failed'
+  );
+}
+
+/** Minimal shape check for a persisted stage run (e.g. `lastCompletedRun`). */
+function isStageRun(v: unknown): v is StageRun {
+  if (!v || typeof v !== 'object') return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.stage === 'string' &&
+    (PRODUCT_STAGES as readonly string[]).includes(r.stage) &&
+    typeof r.status === 'string' &&
+    ['dispatched', 'ok', 'failed', 'blocked'].includes(r.status)
   );
 }
 
