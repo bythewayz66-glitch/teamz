@@ -50,6 +50,7 @@ class Settings:
     default_token_budget: int
     require_api_key: bool
     rate_limit_rpm: int
+    bootstrap_api_key: str
     log_level: str
 
 
@@ -69,5 +70,6 @@ def get_settings() -> Settings:
         default_token_budget=_env_int("TEAMZ_TOKEN_BUDGET", 12000),
         require_api_key=_env_bool("TEAMZ_REQUIRE_API_KEY", False),
         rate_limit_rpm=_env_int("TEAMZ_RATE_LIMIT_RPM", 120),
+        bootstrap_api_key=_env("TEAMZ_BOOTSTRAP_API_KEY"),
         log_level=_env("TEAMZ_LOG_LEVEL", "INFO"),
     )
