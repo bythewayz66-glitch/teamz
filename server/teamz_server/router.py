@@ -236,6 +236,13 @@ class Router:
     ) -> list[tuple[float, Provider, list[str]]]:
         if only_provider:
             pinned = self.registry.get(only_provider)
+            # A pinned provider must still honour the request's routing
+            # constraints — pinning a remote or billed provider must not
+            # silently override local_only / keyless_only.
+            if pinned is not None and local_only and not pinned.is_local:
+                pinned = None
+            if pinned is not None and keyless_only and pinned.cost_tier != 0:
+                pinned = None
             pool = [pinned] if pinned else []
         else:
             pool = self.registry.candidates(
