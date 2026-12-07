@@ -23,18 +23,28 @@ What it does, in order:
      patch's SHA-256 and the run time. The gate binds evidence to the exact
      patch by that hash, so a passing run for an earlier patch can never
      vouch for a later, broken one.
+  6. Prints a one-line verdict marker to stdout — `TESTS PASS <jobId>
+     <command>` when the tests passed, `TESTS FAIL <jobId> <reason>` when
+     they failed, were refused, or had no test command. The marker is
+     what the in-run mechanical gate reads: `findTestEvidence` scans a
+     job's recorded run outputs for it, so a run-patch-tests command
+     stage's output IS the test evidence the upgrade gate consumes.
+     The evidence file (for the pre-tick patch gate) and the marker (for
+     the in-run gate) are both outputs; neither alone is enough.
 
-The evidence file is the ONLY output the gate trusts. It is written even when
-the tests fail (`passed: false`), so a denial can say why rather than "no
-evidence recorded".
+The evidence file is written even when the tests fail (`passed: false`),
+so a denial can say why rather than "no evidence recorded".
 
 Exit code: 0 when the tests passed, 1 when they failed or the patch was
-refused. The evidence file is written in both cases.
+refused. The evidence file is written in both cases (except
+--validate-only, which writes nothing).
 
 Usage:
-    python3 scripts/run-patch-tests.py --patch /var/lib/teamz-runner/patches/job-x.json \
+    python3 scripts/run-patch-tests.py /var/lib/teamz-runner/patches/job-x.json \
         --repo /opt/mem20 [--evidence-dir /var/lib/teamz-runner/patch-tests] \
         [--test-cmd "npx vitest run src/lib/jobs.test.ts"] [--timeout 600]
+    python3 scripts/run-patch-tests.py --patch <patch.json> --repo <repo>  # --patch also works
+    python3 scripts/run-patch-tests.py <patch.json> --repo <repo> --validate-only  # check only, no test run
 
 This script never touches the network, never runs a shell (every command is an
 argv list), and never prints a secret. It is safe to run as the `teamz` user.
@@ -136,6 +146,8 @@ def validate(patch, repo_root):
         return None, None, f"newText must be 1-{MAX_NEW_TEXT_CHARS} chars"
     if not isinstance(msg, str) or not msg.strip() or len(msg.strip()) > MAX_MESSAGE_CHARS or "\n" in msg:
         return None, None, f"message must be one line, 1-{MAX_MESSAGE_CHARS} chars"
+    if old == new:
+        return None, None, "patch changes nothing (oldText === newText)"
     if old.split("\n").__len__() + new.split("\n").__len__() > MAX_DIFF_LINES:
         return None, None, f"patch changes more than {MAX_DIFF_LINES} lines"
 
@@ -201,14 +213,20 @@ def write_evidence(evidence_dir, job_id, passed, summary, patch_sha, ran_at, ext
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Run the tests a staged patch needs, and record the evidence.")
-    ap.add_argument("--patch", required=True, help="path to the staged patch JSON")
+    ap.add_argument("patch_pos", nargs="?", default=None, help="path to the staged patch JSON (positional)")
+    ap.add_argument("--patch", default=None, help="path to the staged patch JSON (same as the positional)")
     ap.add_argument("--repo", required=True, help="repo root the patch applies to")
     ap.add_argument("--evidence-dir", default=str(DEFAULT_EVIDENCE_DIR))
     ap.add_argument("--test-cmd", default=None, help="override the test command (argv string)")
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S)
+    ap.add_argument("--validate-only", action="store_true",
+                    help="only validate the patch against the gate's rules: print TESTS PASS/FAIL and exit, without running tests or writing evidence")
     args = ap.parse_args(argv)
 
-    patch_path = Path(args.patch)
+    patch_arg = args.patch or args.patch_pos
+    if not patch_arg:
+        ap.error("the following arguments are required: patch (positional) or --patch")
+    patch_path = Path(patch_arg)
     repo_root = Path(args.repo)
     evidence_dir = Path(args.evidence_dir)
 
@@ -226,26 +244,38 @@ def main(argv=None):
 
     job_id = patch.get("jobId") if isinstance(patch, dict) else None
     rel, target, error = validate(patch, repo_root)
+    if args.validate_only:
+        # Check only: same verdict as validatePatchFile, no test run,
+        # no evidence written. The marker is the verdict.
+        if error:
+            out(f"TESTS FAIL {job_id} {error}" if isinstance(job_id, str) and job_id else f"TESTS FAIL {error}")
+            return 1
+        out(f"TESTS PASS {job_id} patch valid")
+        return 0
     if error:
         # Record the refusal too, so the gate's denial can quote a real reason.
         if isinstance(job_id, str) and JOB_ID_RE.match(job_id):
             write_evidence(evidence_dir, job_id, False, f"refused: {error}", patch_sha, int(time.time() * 1000))
+        if isinstance(job_id, str) and job_id:
+            out(f"TESTS FAIL {job_id} {error}")
         return refuse(error)
 
     if not is_code_file(rel):
         # A docs/data patch needs no test run; the gate does not ask for one.
         write_evidence(evidence_dir, job_id, True, f"{rel} is not code — no test run needed", patch_sha, int(time.time() * 1000))
         out(f"{rel} is not code; evidence recorded as passing (no tests required)")
+        out(f"TESTS PASS {job_id} docs-only, no code to test")
         return 0
 
     cmd = pick_test_command(repo_root, rel, args.test_cmd)
     if not cmd:
         write_evidence(
             evidence_dir, job_id, False,
-            f"no test file found for {rel} — add one or pass --test-cmd",
+            f"no test command configured for {rel} — add a test file or pass --test-cmd",
             patch_sha, int(time.time() * 1000),
         )
-        return refuse(f"no test file found for {rel}; pass --test-cmd to name the command")
+        out(f"TESTS FAIL {job_id} no test command configured for {rel}")
+        return refuse(f"no test command configured for {rel}; pass --test-cmd to name the command")
 
     original = target.read_bytes()
     backup = None
@@ -294,6 +324,13 @@ def main(argv=None):
     )
     out(tail)
     out(f"{'PASS' if passed else 'FAIL'}: {summary}")
+    # The verdict marker: this is the line the in-run gate reads
+    # (findTestEvidence scans the command stage's recorded output for
+    # `TESTS PASS <jobId>` / `TESTS FAIL <jobId>`).
+    if passed:
+        out(f"TESTS PASS {job_id} {' '.join(cmd)}")
+    else:
+        out(f"TESTS FAIL {job_id} {summary}")
     return 0 if passed else 1
 
 

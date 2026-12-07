@@ -812,13 +812,13 @@ describe('processDue — inter-dispatch spacing', () => {
     return { ...job, lastRunAt: new Date(2026, 10, 25, 10, 0).getTime() };
   };
 
-  it('six slots dispatch under backlog; dispatches start immediately on fresh slots (Dec 4, 2026: 6 slots)', async () => {
-    // Dec 4, 2026 (Jesse: 6 slots, "1 job shouldnt stop the train"):
-    // the gap is PER SLOT, not global, and the pool is always 6 slots
-    // (BASE = MAX = 6). The every-minute cron fires on slot 0 and both
+  it('twenty slots dispatch under backlog; dispatches start immediately on fresh slots (Dec 4, 2026: 20 slots)', async () => {
+    // Dec 4, 2026 (Jesse: 20 slots, "1 job shouldnt stop the train"):
+    // the gap is PER SLOT, not global, and the pool is always 20 slots
+    // (BASE = MAX = 20). The every-minute cron fires on slot 0 and both
     // product jobs start immediately on fresh slots 1 and 2 — no
     // dispatch waits for a gap while a fresh slot is open. 3 dispatches,
-    // 6 slots open.
+    // 20 slots open.
     resetDispatchThrottle();
     try {
       const state: RunnerState = {
@@ -855,9 +855,9 @@ describe('processDue — inter-dispatch spacing', () => {
       const sortedStarts = [...starts].sort((a, b) => a - b);
       expect(sortedStarts[1] - sortedStarts[0]).toBeLessThan(100);
       expect(sortedStarts[2] - sortedStarts[0]).toBeLessThan(100);
-      // Both product jobs completed their cycle; six slots are open.
+      // Both product jobs completed their cycle; twenty slots are open.
       expect(out.jobs.every((j) => j.cyclesCompleted === 1)).toBe(true);
-      expect(getActiveDispatchSlots()).toBe(6);
+      expect(getActiveDispatchSlots()).toBe(20);
     } finally {
       resetDispatchThrottle();
     }
@@ -887,7 +887,7 @@ describe('processDue — inter-dispatch spacing', () => {
     expect(Date.now() - t0).toBeLessThan(5000);
   });
 
-  it('the per-slot gap persists across ticks — it binds once all 6 slots are used (Dec 4, 2026: 6 slots)', async () => {
+  it('the per-slot gap persists across ticks — it binds once all 20 slots are used (Dec 4, 2026: 20 slots)', async () => {
     resetDispatchThrottle();
     const state: RunnerState = {
       ...emptyRunnerState(),
@@ -914,25 +914,27 @@ describe('processDue — inter-dispatch spacing', () => {
       },
       executeCommand: commandStub(),
       log: silentLog(),
-      minDispatchGapMs: 150,
+      // 500ms: 20 ticks take ~200ms, so the gap must exceed that for
+      // the 21st tick to observably wait for the earliest slot.
+      minDispatchGapMs: 500,
     };
-    // With 6 slots (Dec 4, 2026), the first 6 ticks each take a fresh
-    // slot and start immediately — no gap wait. The 7th tick has no
+    // With 20 slots (Dec 4, 2026), the first 20 ticks each take a fresh
+    // slot and start immediately — no gap wait. The 21st tick has no
     // fresh slot left, so it must wait for the earliest slot's gap to
     // expire after the first dispatch ended. The per-slot gap persists
     // across ticks; it is not reset by a new tick.
     let current = state;
-    for (let tick = 0; tick < 7; tick++) {
+    for (let tick = 0; tick < 21; tick++) {
       const out = await processDue(current, new Date(T0.getTime() + tick * 60_000), deps);
       current = out.state;
     }
-    expect(starts).toHaveLength(7);
-    // Ticks 2–6 started on fresh slots — no gap wait after the previous end.
-    for (let i = 1; i <= 5; i++) {
+    expect(starts).toHaveLength(21);
+    // Ticks 2–20 started on fresh slots — no gap wait after the previous end.
+    for (let i = 1; i <= 19; i++) {
       expect(starts[i] - ends[i - 1]).toBeLessThan(100);
     }
-    // Tick 7 reused the earliest slot — it waited for that slot's gap.
-    expect(starts[6] - ends[0]).toBeGreaterThanOrEqual(120);
+    // Tick 21 reused the earliest slot — it waited for that slot's gap.
+    expect(starts[20] - ends[0]).toBeGreaterThanOrEqual(400);
     resetDispatchThrottle();
   });
 });
@@ -1264,7 +1266,7 @@ describe('processDue — per-tick product-job cap', () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [agent('agent-atlas', 'Atlas')],
-      jobs: Array.from({ length: 10 }, (_, i) => cronJobAt10(`job-${i}`)),
+      jobs: Array.from({ length: 25 }, (_, i) => cronJobAt10(`job-${i}`)),
     };
     const calls: string[] = [];
     const { state: out } = await processDue(state, T0, {
@@ -1275,18 +1277,18 @@ describe('processDue — per-tick product-job cap', () => {
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    // Default cap is the open slots (Dec 4, 2026: 6 slots, BASE = MAX
-    // = 6): 6 of 10 start, one per open slot; the other 4 stay due.
-    expect(calls).toHaveLength(6);
-    expect(out.jobs.filter((j) => j.cyclesCompleted === 1)).toHaveLength(6);
-    expect(out.jobs.filter((j) => j.cyclesCompleted === 0)).toHaveLength(4);
+    // Default cap is the open slots (Dec 4, 2026: 20 slots, BASE = MAX
+    // = 20): 20 of 25 start, one per open slot; the other 5 stay due.
+    expect(calls).toHaveLength(20);
+    expect(out.jobs.filter((j) => j.cyclesCompleted === 1)).toHaveLength(20);
+    expect(out.jobs.filter((j) => j.cyclesCompleted === 0)).toHaveLength(5);
   });
 
-  it('six due product jobs run concurrently — the seventh stays due (Dec 4, 2026: 6 slots)', async () => {
+  it('twenty due product jobs run concurrently — the twenty-first stays due (Dec 4, 2026: 20 slots)', async () => {
     const state: RunnerState = {
       ...emptyRunnerState(),
       agents: [agent('agent-atlas', 'Atlas')],
-      jobs: Array.from({ length: 7 }, (_, i) => cronJobAt10(`job-${i}`)),
+      jobs: Array.from({ length: 21 }, (_, i) => cronJobAt10(`job-${i}`)),
     };
     let inFlight = 0;
     let maxInFlight = 0;
@@ -1301,11 +1303,11 @@ describe('processDue — per-tick product-job cap', () => {
       executeCommand: commandStub(),
       log: silentLog(),
     });
-    // Six of seven dispatched, and all six were in flight at once — the
-    // jobs are not serialized one after another. The seventh stays due:
-    // the pool caps at six slots.
-    expect(maxInFlight).toBe(6);
-    expect(out.jobs.filter((j) => j.cyclesCompleted === 1)).toHaveLength(6);
+    // Twenty of twenty-one dispatched, and all twenty were in flight at
+    // once — the jobs are not serialized one after another. The
+    // twenty-first stays due: the pool caps at twenty slots.
+    expect(maxInFlight).toBe(20);
+    expect(out.jobs.filter((j) => j.cyclesCompleted === 1)).toHaveLength(20);
     expect(out.jobs.filter((j) => j.cyclesCompleted === 0)).toHaveLength(1);
   });
 
@@ -1337,18 +1339,18 @@ describe('processDue — per-tick product-job cap', () => {
     expect(out.jobs[2].cyclesCompleted).toBe(1);
   });
 
-  it('the pool is always 6 slots, whatever the backlog (Dec 4, 2026: BASE = MAX = 6)', async () => {
+  it('the pool is always 20 slots, whatever the backlog (Dec 4, 2026: BASE = MAX = 20)', async () => {
     // No threshold any more — the pool no longer opens a second slot
-    // under backlog, because all 6 slots are always open. Pure
-    // assessment, no dispatch: 0, 1, or 2+ due product jobs → 6 slots.
+    // under backlog, because all 20 slots are always open. Pure
+    // assessment, no dispatch: 0, 1, or 2+ due product jobs → 20 slots.
     const atlas = agent('agent-atlas', 'Atlas');
-    expect(assessDispatchSlots({ ...emptyRunnerState(), agents: [atlas], jobs: [] }, T0)).toBe(6);
+    expect(assessDispatchSlots({ ...emptyRunnerState(), agents: [atlas], jobs: [] }, T0)).toBe(20);
     expect(
       assessDispatchSlots(
         { ...emptyRunnerState(), agents: [atlas], jobs: [cronJobAt10('job-one')] },
         T0,
       ),
-    ).toBe(6);
+    ).toBe(20);
     expect(
       assessDispatchSlots(
         {
@@ -1358,10 +1360,10 @@ describe('processDue — per-tick product-job cap', () => {
         },
         T0,
       ),
-    ).toBe(6);
+    ).toBe(20);
   });
 
-  it('the pool stays at 6 slots when the backlog drains (Dec 4, 2026: BASE = MAX = 6)', async () => {
+  it('the pool stays at 20 slots when the backlog drains (Dec 4, 2026: BASE = MAX = 20)', async () => {
     resetDispatchThrottle();
     try {
       const state: RunnerState = {
@@ -1382,13 +1384,13 @@ describe('processDue — per-tick product-job cap', () => {
         executeCommand: commandStub(),
         log: silentLog(),
       };
-      // Tick 1: two jobs due — both run at once on two of the 6 slots.
+      // Tick 1: two jobs due — both run at once on two of the 20 slots.
       const first = await processDue(state, T0, deps);
       expect(maxInFlight).toBe(2);
-      expect(getActiveDispatchSlots()).toBe(6);
+      expect(getActiveDispatchSlots()).toBe(20);
       expect(first.state.jobs.every((j) => j.cyclesCompleted === 1)).toBe(true);
       // Tick 2: a fresh state with one job due — the backlog has
-      // drained, but the pool stays at 6 slots (it never closes).
+      // drained, but the pool stays at 20 slots (it never closes).
       const drained: RunnerState = {
         ...emptyRunnerState(),
         agents: [agent('agent-atlas', 'Atlas')],
@@ -1396,7 +1398,7 @@ describe('processDue — per-tick product-job cap', () => {
       };
       maxInFlight = 0;
       const second = await processDue(drained, new Date(T0.getTime() + 60_000), deps);
-      expect(getActiveDispatchSlots()).toBe(6);
+      expect(getActiveDispatchSlots()).toBe(20);
       expect(maxInFlight).toBe(1);
       expect(second.state.jobs[0].cyclesCompleted).toBe(1);
     } finally {

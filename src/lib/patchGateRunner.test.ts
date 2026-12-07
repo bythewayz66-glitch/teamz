@@ -184,6 +184,33 @@ describe('the Reviewer is never dispatched for a mechanically denied patch', () 
     const job = upgradeJob();
     const { sha } = stagePatch(job.id);
     writeEvidence(job.id, sha);
+    // The evidence file alone only satisfies the PRE-TICK gate
+    // (applyPatchGate reads it). The IN-RUN gate (mechanicalReview)
+    // reads its evidence from the job's recorded runs instead
+    // (findTestEvidence scans for the marker a run-patch-tests
+    // command stage prints). The live flow has both — the test-runner
+    // stage writes the file AND its stdout carries the marker — so
+    // the fixture records the run the live flow would have recorded.
+    // A job with only the file is denied in-run with
+    // "no test evidence", and never reaches the Reviewer.
+    job.runs = [
+      {
+        id: 'run-test-evidence',
+        jobId: job.id,
+        stage: 'implement',
+        agentId: 'agent-atlas',
+        prompt: 'Run the tests for the staged patch.',
+        status: 'ok',
+        output: `TESTS PASS ${job.id} npx vitest run src/lib/jobs.test.ts`,
+        conversationId: 'conv-build-room',
+        messageId: null,
+        startedAt: T0,
+        finishedAt: T0 + 1000,
+        blockedReason: null,
+        approvalId: null,
+        kind: 'command',
+      },
+    ];
     const state = stateWith(job);
 
     const prompts: string[] = [];

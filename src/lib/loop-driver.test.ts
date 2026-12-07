@@ -784,7 +784,11 @@ describe('loop driver — never reset a working runner', () => {
     expect(writeState).not.toHaveBeenCalled();
   });
 
-  it('proceeds with the stop/edit/restart once nothing is in flight', async () => {
+  it('applies the edit without restarting the runner once nothing is in flight (Dec 4, 2026: no restarts)', async () => {
+    // NO RESTART (Jesse, Dec 4, 2026 — "remove the restarts"): the
+    // runner reloads state from disk on its next tick, so edits take
+    // effect without stopping it. Even when a caller still supplies
+    // the old stop/start hooks, they are never called.
     const execFn = vi.fn(async () => ({ stdout: '', stderr: '' }));
     let written = '';
     const result = await applyRunnerEdits(
@@ -804,7 +808,7 @@ describe('loop driver — never reset a working runner', () => {
     );
     expect(result.deferred).toBeFalsy();
     expect(result.applied).toHaveLength(1);
-    expect(execFn).toHaveBeenCalledTimes(2); // stop, then start
+    expect(execFn).not.toHaveBeenCalled(); // no stop, no start — the runner is never restarted
     expect(JSON.parse(written).jobs[0].status).toBe('failed');
   });
 

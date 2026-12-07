@@ -472,18 +472,22 @@ describe('run-patch-tests.py — the allowlisted test runner', () => {
   });
 
   it('fails, never silently passes, for a file with no configured test command', () => {
+    // NOTE: scripts/runner-tick.ts is the fixture, not scripts/runner.ts —
+    // runner.ts maps by stem to src/lib/runner.test.ts (which tests
+    // runner-lib, not runner.ts), so it DOES have a configured test
+    // command. runner-tick.ts has no test file anywhere in the repo.
     const patchDir = tmpDir();
     const path = writePatch(patchDir, {
       jobId: 'job-runner-check',
-      file: 'scripts/runner.ts',
-      oldText: "needsDir: '/opt/mem20/store/loop/needs',",
-      newText: "needsDir: '/opt/mem20/store/loop/needs', // check",
+      file: 'scripts/runner-tick.ts',
+      oldText: 'export function reapOrphansOnDisk(path: string, nowMs: number): RhythmEvent[] {',
+      newText: 'export function reapOrphansOnDisk(path: string, nowMs: number): RhythmEvent[] { // check',
       message: 'runner check',
     });
     const { code, out } = runScript(path, process.cwd());
     expect(code).toBe(1);
     expect(out).toContain('TESTS FAIL job-runner-check');
-    expect(out).toContain('no test command configured for scripts/runner.ts');
+    expect(out).toContain('no test command configured for scripts/runner-tick.ts');
   });
 });
 
