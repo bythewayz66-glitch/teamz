@@ -132,6 +132,18 @@ def test_select_honours_only_provider(registry: ProviderRegistry) -> None:
     assert decision.provider == "keyed-c"
 
 
+def test_pinned_provider_must_honour_routing_constraints(registry: ProviderRegistry) -> None:
+    # keyed-c is remote and billed: pinning it must not override the
+    # requester's local_only / keyless_only constraints (Codex, PR #69).
+    with pytest.raises(AllProvidersFailed):
+        Router(registry).select(only_provider="keyed-c", local_only=True)
+    with pytest.raises(AllProvidersFailed):
+        Router(registry).select(only_provider="keyed-c", keyless_only=True)
+    # A provider that satisfies the constraints still pins fine.
+    assert Router(registry).select(only_provider="local-a", local_only=True).provider == "local-a"
+    assert Router(registry).select(only_provider="keyless-b", keyless_only=True).provider == "keyless-b"
+
+
 def test_select_raises_when_nothing_available() -> None:
     with pytest.raises(AllProvidersFailed):
         Router(ProviderRegistry([])).select()

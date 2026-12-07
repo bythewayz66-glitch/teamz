@@ -14,9 +14,9 @@ POST /usage/reset                 clear the ledger
 GET  /conversations               conversation memory index
 GET  /conversations/{id}          stored transcript
 DELETE /conversations/{id}        forget a conversation
-GET  /keys                        list API keys (never the secret)
-POST /keys                        mint a key (secret returned once)
-DELETE /keys/{id}                 revoke a key
+GET  /keys                        list API keys (never the secret; needs a key when auth is on)
+POST /keys                        mint a key (secret returned once; needs a key when auth is on)
+DELETE /keys/{id}                 revoke a key (needs a key when auth is on)
 GET  /tools                       tool-calling capability probe
 POST /tools/validate              validate tool definitions / structured reply
 """
@@ -56,6 +56,11 @@ def create_app(
     router = router or Router(registry)
     ledger = ledger or UsageLedger()
     keys = keys or ApiKeyStore(default_rpm=settings.rate_limit_rpm)
+    # First-key bootstrap: the store is in-memory, so without an env-seeded
+    # key the /keys routes (gated below) could never mint the first key
+    # after a restart. The token is never logged or returned anywhere.
+    if settings.bootstrap_api_key:
+        keys.seed(settings.bootstrap_api_key)
     memory = memory or ConversationStore(token_budget=settings.default_token_budget)
 
     @asynccontextmanager
@@ -345,11 +350,13 @@ def create_app(
 
     # ----------------------------------------------------------------- keys
     @app.get("/keys", tags=["keys"])
-    async def list_keys() -> dict[str, Any]:
+    async def list_keys(key: ApiKey | None = Depends(require_key)) -> dict[str, Any]:
         return {"keys": keys.list()}
 
     @app.post("/keys", tags=["keys"])
-    async def create_key(req: ApiKeyCreate) -> dict[str, Any]:
+    async def create_key(
+        req: ApiKeyCreate, key: ApiKey | None = Depends(require_key)
+    ) -> dict[str, Any]:
         key, token = keys.create(req.name, req.rpm_limit)
         return {
             "key": key.as_dict(),
@@ -358,7 +365,9 @@ def create_app(
         }
 
     @app.delete("/keys/{key_id}", tags=["keys"])
-    async def revoke_key(key_id: str) -> dict[str, Any]:
+    async def revoke_key(
+        key_id: str, key: ApiKey | None = Depends(require_key)
+    ) -> dict[str, Any]:
         if not keys.revoke(key_id):
             raise HTTPException(status_code=404, detail="No such key.")
         return {"ok": True}

@@ -59,6 +59,28 @@ class ApiKeyStore:
         self._keys[key.id] = key
         return key, token
 
+    def seed(self, token: str, name: str = "bootstrap") -> ApiKey | None:
+        """Seed one key from an operator-supplied token (env bootstrap).
+
+        The store is in-memory, so without this the first key could only
+        ever be minted over the public API — which is exactly the hole
+        gating /keys would otherwise leave open after every restart.
+        The token is hashed on entry and never stored or logged in plaintext.
+        Returns None when no token is supplied.
+        """
+        if not token:
+            return None
+        key = ApiKey(
+            id=f"key_{secrets.token_hex(6)}",
+            name=name,
+            prefix=token[:10],
+            hashed=_hash(token),
+            rpm_limit=self.default_rpm,
+            created_at=time.time(),
+        )
+        self._keys[key.id] = key
+        return key
+
     def verify(self, token: str | None) -> ApiKey | None:
         if not token:
             return None

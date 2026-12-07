@@ -269,13 +269,61 @@ def test_api_key_required_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
             assert client.post(
                 "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}
             ).status_code == 401
-            token = client.post("/keys", json={"name": "t"}).json()["token"]
+            # Key management is gated too: no minting, listing or revoking
+            # without a valid key once auth is on.
+            assert client.post("/keys", json={"name": "t"}).status_code == 401
+            assert client.get("/keys").status_code == 401
+            assert client.delete("/keys/nope").status_code == 401
+            # The first key is created out of band (operator bootstrap),
+            # exactly as a deploy seeds it from TEAMZ_BOOTSTRAP_API_KEY.
+            _key, token = state["keys"].create("t")
             res = client.post(
                 "/v1/chat/completions",
                 json={"messages": [{"role": "user", "content": "hi"}]},
                 headers={"Authorization": f"Bearer {token}"},
             )
             assert res.status_code == 200
+            # With a valid key, key management works.
+            created = client.post(
+                "/keys", json={"name": "t2"}, headers={"Authorization": f"Bearer {token}"}
+            )
+            assert created.status_code == 200
+            assert created.json()["token"].startswith("tz_")
+            listed = client.get(
+                "/keys", headers={"Authorization": f"Bearer {token}"}
+            ).json()["keys"]
+            assert {k["name"] for k in listed} == {"t", "t2"}
     finally:
         monkeypatch.delenv("TEAMZ_REQUIRE_API_KEY", raising=False)
+        get_settings.cache_clear()
+
+
+def test_bootstrap_api_key_seeds_first_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEAMZ_REQUIRE_API_KEY", "true")
+    monkeypatch.setenv("TEAMZ_BOOTSTRAP_API_KEY", "tz_bootstrap-test-token")
+    from teamz_server.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        app, _ = build_app({"http://local-a.test/v1": lambda r: json_response(ok_body("ok"))})
+        with TestClient(app) as client:
+            assert client.post(
+                "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}
+            ).status_code == 401
+            res = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}]},
+                headers={"Authorization": "Bearer tz_bootstrap-test-token"},
+            )
+            assert res.status_code == 200
+            # And the seeded key can mint further keys.
+            created = client.post(
+                "/keys",
+                json={"name": "t2"},
+                headers={"Authorization": "Bearer tz_bootstrap-test-token"},
+            )
+            assert created.status_code == 200
+    finally:
+        monkeypatch.delenv("TEAMZ_REQUIRE_API_KEY", raising=False)
+        monkeypatch.delenv("TEAMZ_BOOTSTRAP_API_KEY", raising=False)
         get_settings.cache_clear()
