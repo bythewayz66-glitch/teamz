@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "prefixes": [
+    ".github/",
+    ".git/"
+  ],
+  "files": [
+    "requirements.txt"
+  ],
+  "segments": [
+    "secrets",
+    ".git"
+  ],
+  "suffixes": [
+    ".env"
+  ]
+}
