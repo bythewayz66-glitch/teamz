@@ -1174,6 +1174,50 @@ describe('shell (teamz #29)', () => {
   });
 });
 
+describe('opportunity hound provider fixes (Dec 17, 2026)', () => {
+  it('nvidia spacing stays under the measured ~6 req/min wall', () => {
+    expect(endpoint.providerGapMs('nvidia')).toBe(12_000);
+    expect(endpoint.providerGapMs('deepinfra')).toBe(10_000);
+  });
+
+  it('shell args as a plain command string map onto command', () => {
+    expect(endpoint.extractToolArgs(JSON.stringify({ args: 'ls /opt/mem20/' }), 'shell')).toBe(
+      JSON.stringify({ command: 'ls /opt/mem20/' }),
+    );
+    expect(
+      endpoint.extractToolArgs(JSON.stringify({ args: 'command: ls /opt/mem20/' }), 'shell'),
+    ).toBe(JSON.stringify({ command: 'ls /opt/mem20/' }));
+    // The JSON-string form still unwraps exactly as before.
+    expect(
+      endpoint.extractToolArgs(JSON.stringify({ args: '{"command":"echo hi"}' }), 'shell'),
+    ).toBe('{"command":"echo hi"}');
+    expect(endpoint.extractToolArgs('{"command":"echo hi"}', 'shell')).toBe(
+      '{"command":"echo hi"}',
+    );
+  });
+
+  it('pollinations balance 402 is recognised for the circuit breaker', () => {
+    expect(
+      endpoint.isPollinationsBalanceError(
+        'Pollinations 402: This request needs about $0.0159 available. That is more than your balance.',
+      ),
+    ).toBe(true);
+    expect(endpoint.isPollinationsBalanceError('nvidia 429 at https://integrate.api.nvidia.com')).toBe(false);
+    expect(endpoint.pollinationsFallbackBlocked()).toBe(false);
+  });
+
+  it('rate-limit events dedupe per agent+prompt for 30 minutes', () => {
+    const event = { agentId: 'agent-hound-test', prompt: 'Opportunity hunt (test)' };
+    const t0 = 1_800_000_000_000;
+    expect(endpoint.shouldRecordRateLimitEvent(event, t0)).toBe(true);
+    expect(endpoint.shouldRecordRateLimitEvent(event, t0 + 60_000)).toBe(false);
+    expect(
+      endpoint.shouldRecordRateLimitEvent({ ...event, prompt: 'different' }, t0 + 60_000),
+    ).toBe(true);
+    expect(endpoint.shouldRecordRateLimitEvent(event, t0 + 31 * 60_000)).toBe(true);
+  });
+});
+
 describe('skills and permissions (teamz #24)', () => {
   it('the system prompt lists the agent skills, best first', () => {
     const prompt = endpoint.buildToolSystemPrompt(

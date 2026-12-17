@@ -506,11 +506,30 @@ function reassignAgentLlm(agentId, providerId, model, reason) {
   return { ok: true, reason: `reassigned ${agent.name} from ${from.provider}/${from.model} to ${providerId}/${provider.model}`, entry };
 }
 
+const rateLimitEventSeen = new Map();
+export function shouldRecordRateLimitEvent(event, now = Date.now()) {
+  // Dec 17, 2026 rescue storm: every failed hunt recorded a fresh
+  // event, the runner resent it, that failed and recorded another —
+  // 77 dispatches in one hour against a 6/min provider. One event per
+  // agent+prompt per 30 min is enough for rescue+backoff to work.
+  const key = `${event.agentId ?? ''}\0${String(event.prompt ?? '').slice(0, 200)}`;
+  const last = rateLimitEventSeen.get(key) ?? 0;
+  if (now - last < 30 * 60 * 1000) return false;
+  rateLimitEventSeen.set(key, now);
+  return true;
+}
+
 /** Append a rate-limit event (failed request retained) for the runner tick.
  * Returns true when the event was actually written — the caller must not
  * claim it was recorded when the append failed (EACCES on a root-owned
  * events file hid a real 402 event on Nov 26, 2026). */
 function recordRateLimitEvent(event) {
+  if (!shouldRecordRateLimitEvent(event)) {
+    log(
+      `rate-limit event deduped for agent=${event.agentName ?? '?'} provider=${event.provider} (same prompt within 30m)`,
+    );
+    return false;
+  }
   try {
     mkdirSync(dirname(RATE_LIMIT_EVENTS_PATH), { recursive: true });
     appendFileSync(RATE_LIMIT_EVENTS_PATH, JSON.stringify(event) + '\n', 'utf-8');
@@ -6097,7 +6116,7 @@ export async function runToolLoop(propose, opts = {}) {
 const upstreamStarts = new Map();
 const upstreamQueues = new Map();
 
-function providerGapMs(providerId) {
+export function providerGapMs(providerId) {
   if (providerId === 'pollinations') return MIN_GAP_MS;
   if (providerId === 'ovh') return 30_000; // OVH anonymous lane: 2 req/min per IP.
   // DeepInfra (Jesse, Nov 30, 2026): slight throttle — the fleet was
@@ -6107,6 +6126,14 @@ function providerGapMs(providerId) {
   // killed). 10s halves the max rate (~12/min to ~6/min); most
   // requests still go through, just spaced out.
   if (providerId === 'deepinfra') return 10_000;
+  // NVIDIA NIM (Jesse Dec 17, 2026 layout: Teamz primary, Pollinations
+  // fallback, DeepInfra fleetz-only): measured live Dec 17 — hunt-sized
+  // calls 429 on the 4th call at a 2s gap, the 3rd at 6s, the 7th at
+  // 10s, the 4th at 12.5s. The wall is bursty and shared by all 16
+  // Teamz agents through this serial queue; no fixed gap alone stays
+  // under it. 12s pacing plus the 429 backoff retry in
+  // callGenericProvider is the combination that gets hunts through.
+  if (providerId === 'nvidia') return 12_000;
   return 5000; // Other providers: a small courtesy gap, not a limit we know.
 }
 
@@ -6275,6 +6302,22 @@ export function extractToolArgs(argsRaw, toolName) {
             JSON.parse(inner);
             return inner;
           } catch {
+            // Non-JSON args string (Dec 17, 2026 hound hunts): nemotron
+            // follows the declared schema and puts the plain command in
+            // `args` — {"args": "ls /opt/mem20/"} — which used to pass
+            // through raw and fail with 'shell needs a "command" string',
+            // burning 1-2 of 25 iterations per hunt. Map it onto the
+            // tool's primary key instead.
+            const primaryKey = {
+              shell: 'command',
+              fetch_url: 'url',
+              room_read: 'what',
+              repo_read: 'file',
+            }[toolName];
+            if (primaryKey && inner.trim()) {
+              const value = inner.trim().replace(new RegExp(`^${primaryKey}:\\s*`), '');
+              return JSON.stringify({ [primaryKey]: value });
+            }
             return argsRaw.trim();
           }
         }
@@ -8281,13 +8324,18 @@ async function callGenericProvider(provider, openAiMessages, deadline, tools = O
     if (!key) throw new Error(`provider "${provider.id}" needs API key in env var "${provider.keyEnv}" — not set`);
     headers.Authorization = `Bearer ${key}`;
   }
-  // DeepInfra 429 retry (Jesse, Nov 30, 2026): "Model busy, retry later"
-  // (engine_overloaded) is transient, but the first 429 kills the whole
-  // dispatch under kill-on-limit — so one retry after a short wait saves
-  // dispatches that would otherwise die. DeepInfra only, once only, and
-  // only when the dispatch deadline still has room for the wait plus a
-  // reply. Other providers keep the old throw-at-once behaviour.
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // 429 retry (DeepInfra Nov 30, 2026; NVIDIA Dec 17, 2026): a 429 is
+  // transient — DeepInfra "Model busy", NVIDIA NIM ~6 req/min for the
+  // whole Teamz key (measured Dec 17: 429 on the 7th hunt-sized call
+  // even at a 10s gap) — but the first 429 kills the whole dispatch
+  // under kill-on-limit, and the Pollinations fallback behind NVIDIA
+  // has no balance (402), so failing over instantly is failing, period.
+  // Retry the primary with backoff (15s/30s/60s; Retry-After honoured
+  // up to 60s) while the dispatch deadline has room. The wait happens
+  // inside the per-provider serial queue, so it also paces every other
+  // agent behind this call instead of letting them 429 in turn.
+  const maxAttempts = provider.id === 'nvidia' ? 4 : provider.id === 'deepinfra' ? 3 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const attemptRemaining = deadline - Date.now();
     if (attemptRemaining < 2000) throw new Error('no time left in dispatch budget');
     const timeoutMs = Math.min(UPSTREAM_TIMEOUT_MS, attemptRemaining);
@@ -8326,14 +8374,20 @@ async function callGenericProvider(provider, openAiMessages, deadline, tools = O
         }
         throw new Error(`${provider.id} returned an empty reply`);
       }
-      if (res.status === 429 && provider.id === 'deepinfra' && attempt === 1) {
+      if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
         const header = Number(res.headers.get('retry-after'));
-        const waitMs = Number.isFinite(header) && header > 0 ? Math.min(header * 1000, 30_000) : 15_000;
+        const waitMs =
+          Number.isFinite(header) && header > 0
+            ? Math.min(header * 1000, 60_000)
+            : [15_000, 30_000, 60_000][attempt - 1] ?? 60_000;
         if (Date.now() + waitMs + 10_000 < deadline) {
-          log(`deepinfra 429 (model busy), retrying once in ${Math.ceil(waitMs / 1000)}s`);
+          log(
+            `${provider.id} ${res.status}, retrying (attempt ${attempt + 1}/${maxAttempts}) in ${Math.ceil(waitMs / 1000)}s`,
+          );
           await sleep(waitMs);
           continue;
         }
+        log(`${provider.id} ${res.status} and not enough dispatch budget left to retry`);
       }
       // Include the URL in the error: a 404 here usually means the registry's
       // baseUrl is wrong (DeepInfra was registered as the API root
@@ -8365,6 +8419,22 @@ async function callGenericProvider(provider, openAiMessages, deadline, tools = O
  * model's native tool calls when it made any (teamz #23), and the
  * message's raw content string.
  */
+// Pollinations fallback circuit breaker (Dec 17, 2026): the keyed
+// Pollinations account has no balance — every fallback attempt 402s
+// ("needs about $0.0159 available") and, under kill-on-limit, that 402
+// replaces the real primary error and kills the dispatch. Once a
+// balance 402 is seen, skip the fallback for 6h and surface the
+// PRIMARY error honestly; a top-up (Jesse's call, spending gate) is
+// picked up after the window or on restart. Never silent, never faked.
+let pollinationsBalanceBlockedUntil = 0;
+export function isPollinationsBalanceError(message) {
+  return /pollinations 402/i.test(String(message ?? '')) &&
+    /balance|top up|credits/i.test(String(message ?? ''));
+}
+export function pollinationsFallbackBlocked(now = Date.now()) {
+  return now < pollinationsBalanceBlockedUntil;
+}
+
 async function callUpstream(providerId, openAiMessages, deadline, tools = OPENAI_TOOLS) {
   const registry = loadRegistry();
   const provider = registry.providers.find((p) => p.id === providerId) ??
@@ -8373,7 +8443,44 @@ async function callUpstream(providerId, openAiMessages, deadline, tools = OPENAI
   if (provider.id === 'pollinations') {
     return callWithSpacing('pollinations', () => callPollinations(openAiMessages, deadline, tools));
   }
-  return callWithSpacing(provider.id, () => callGenericProvider(provider, openAiMessages, deadline, tools));
+  try {
+    return await callWithSpacing(provider.id, () =>
+      callGenericProvider(provider, openAiMessages, deadline, tools),
+    );
+  } catch (err) {
+    // Jesse Dec 17 00:01: Pollinations fallback for BOTH Teamz (behind
+    // NVIDIA) and fleetz (behind DeepInfra). The primary error is
+    // logged verbatim — the first version of this failover logged
+    // `undefined` and hid every NVIDIA 429 behind a Pollinations 402.
+    const primaryMessage = err instanceof Error ? err.message : String(err);
+    if (pollinationsFallbackBlocked()) {
+      log(
+        `upstream ${provider.id} failed: ${primaryMessage} — Pollinations fallback skipped (balance circuit breaker open)`,
+      );
+      throw err;
+    }
+    log(`upstream ${provider.id} failed: ${primaryMessage} — failing over to Pollinations`);
+    try {
+      return await callWithSpacing('pollinations', () =>
+        callPollinations(openAiMessages, deadline, tools),
+      );
+    } catch (fallbackErr) {
+      const fallbackMessage =
+        fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+      if (isPollinationsBalanceError(fallbackMessage)) {
+        pollinationsBalanceBlockedUntil = Date.now() + 6 * 60 * 60 * 1000;
+        log(
+          'pollinations fallback 402 balance — circuit breaker open for 6h; primary errors surface directly',
+        );
+        throw new Error(
+          `${primaryMessage} (Pollinations fallback unavailable: 402 balance)`,
+        );
+      }
+      throw new Error(
+        `${primaryMessage} (Pollinations fallback also failed: ${fallbackMessage})`,
+      );
+    }
+  }
 }
 
 function toOpenAiMessages(agent, messages) {
