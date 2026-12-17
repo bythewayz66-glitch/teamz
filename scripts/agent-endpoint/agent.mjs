@@ -6321,7 +6321,11 @@ export function extractToolArgs(argsRaw, toolName) {
               room_read: 'what',
               repo_read: 'file',
             }[toolName];
-            if (primaryKey && inner.trim()) {
+            if (
+              primaryKey &&
+              inner.trim() &&
+              (toolName === 'shell' || /^[A-Za-z0-9_./:@-]+$/.test(inner.trim()))
+            ) {
               const value = inner.trim().replace(new RegExp(`^${primaryKey}:\\s*`), '');
               return JSON.stringify({ [primaryKey]: value });
             }
