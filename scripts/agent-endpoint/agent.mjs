@@ -255,12 +255,19 @@ const MAX_TOOL_ITERATIONS = 25;
  * 100 stated: it kept hitting the 25-call limit exploring before it
  * ever staged a patch.
  */
-export function resolveIterationBudgets(agent) {
-  const enforced = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
-  // The stated budget can never exceed what the loop allows — telling
-  // an agent it has 100 calls and cutting it off at 25 is the same
-  // silent-limit lie this split exists to avoid, in the other direction.
-  const stated = Math.min(agent?.statedMaxIterations ?? enforced, enforced);
+export function resolveIterationBudgets(agent, prompt = '') {
+  let enforced = agent?.maxIterations ?? MAX_TOOL_ITERATIONS;
+  let stated = Math.min(agent?.statedMaxIterations ?? enforced, enforced);
+  // Opportunity hunts (Dec 17, 2026): at the 25-call budget nemotron
+  // ls-explores directory by directory and never files (1 find ever;
+  // every completed hunt hit the tool limit). A hunt is a 10-call job:
+  // dedupe grep, one candidate grep, verify one file, file, report.
+  // State the small budget in the prompt and enforce 14 so a hunt
+  // cannot monopolise the shared NVIDIA queue for 25 calls.
+  if (/^Opportunity hunt\b/.test(String(prompt ?? '').trim())) {
+    enforced = Math.min(enforced, 14);
+    stated = Math.min(stated, 10);
+  }
   return { enforced, stated };
 }
 
@@ -8817,7 +8824,8 @@ const server = createServer(async (req, res) => {
     // budget is what the loop actually allows, and may be larger than
     // the stated one (Jesse, Dec 4, 2026 — implement runs 500
     // enforced / 100 stated).
-    const { enforced: effectiveMaxIterations, stated: statedMaxIterations } = resolveIterationBudgets(agent);
+    const { enforced: effectiveMaxIterations, stated: statedMaxIterations } =
+      resolveIterationBudgets(agent, retainedPrompt);
     // Team brain (teamz #26): load the agent's self-model + memories
     // before the loop, so the run starts warm. Best-effort — a failed
     // load leaves the prompt unchanged.

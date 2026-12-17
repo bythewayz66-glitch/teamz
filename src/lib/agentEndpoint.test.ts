@@ -1206,6 +1206,17 @@ describe('opportunity hound provider fixes (Dec 17, 2026)', () => {
     expect(endpoint.pollinationsFallbackBlocked()).toBe(false);
   });
 
+  it('opportunity hunts get a small stated/enforced iteration budget', () => {
+    expect(endpoint.resolveIterationBudgets({}, 'Opportunity hunt (test gaps): ...')).toEqual({
+      enforced: 14,
+      stated: 10,
+    });
+    expect(endpoint.resolveIterationBudgets({}, 'regular dispatch')).toEqual({
+      enforced: 25,
+      stated: 25,
+    });
+  });
+
   it('rate-limit events dedupe per agent+prompt for 30 minutes', () => {
     const event = { agentId: 'agent-hound-test', prompt: 'Opportunity hunt (test)' };
     const t0 = 1_800_000_000_000;
