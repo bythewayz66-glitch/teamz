@@ -253,6 +253,10 @@ async function runOneTick(
       budgetCap: budget.cap,
     });
     for (const alert of harvest.alerts) {
+      // Throttle repeat alerts to 15 min per kind (overlapping ticks).
+      const throttle = ((globalThis as any).__harvestAlertAt ??= new Map<string, number>());
+      if (Date.now() - (throttle.get(alert.kind) ?? 0) < 15 * 60 * 1000) continue;
+      throttle.set(alert.kind, Date.now());
       log(`ALERT ${alert.line}`);
       ctx.telemetry.emit('harvest_alert', { tick: loop.tick, kind: alert.kind, ...alert.fields });
     }
