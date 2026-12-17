@@ -45,3 +45,18 @@ class RoutePreviewRequest(BaseModel):
 class ApiKeyCreate(BaseModel):
     name: str = "default"
     rpm_limit: int | None = None
+
+
+class RoomCreate(BaseModel):
+    name: str
+    topic: str = ""
+
+
+class RoomJoin(BaseModel):
+    profile: str
+    kind: Literal["human", "agent"] = "agent"
+
+
+class RoomMessage(BaseModel):
+    sender: str
+    text: str

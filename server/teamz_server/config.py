@@ -52,6 +52,7 @@ class Settings:
     rate_limit_rpm: int
     bootstrap_api_key: str
     log_level: str
+    rooms_db: str
 
 
 @lru_cache(maxsize=1)
@@ -72,4 +73,5 @@ def get_settings() -> Settings:
         rate_limit_rpm=_env_int("TEAMZ_RATE_LIMIT_RPM", 120),
         bootstrap_api_key=_env("TEAMZ_BOOTSTRAP_API_KEY"),
         log_level=_env("TEAMZ_LOG_LEVEL", "INFO"),
+        rooms_db=_env("TEAMZ_ROOMS_DB", "~/.teamz/rooms/rooms.sqlite"),
     )

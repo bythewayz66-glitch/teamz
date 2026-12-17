@@ -2,13 +2,14 @@
  * Job lifecycle timeout — the dispatch-timeout primitive.
  *
  * Dreamz invented this as `job-lifecycle-timeout-primitive` (Batch 1, #5) and
- * it was built in the mem20 repo (`mem20teamz/mem20teamz/job_lifecycle.py`)
+ * it was built in the mem20 repo and moved native to Teamz Dec 17 2026
+ * (`server/teamz_server/job_lifecycle.py`, inline merge Item 1)
  * but never wired into Teamz. Teamily.md states the rule Teamz is supposed to
  * follow:
  *
  *   "Dispatched runs have a timeout (default 30 min; per-run/job override via
  *    `dispatch_timeout_seconds` — the job-lifecycle-timeout primitive,
- *    `mem20teamz/job_lifecycle.py`); `expire_dispatched_runs` fails overdue
+ *    `server/teamz_server/job_lifecycle.py`); `expire_dispatched_runs` fails overdue
  *    dispatched runs with `failure_reason: dispatch-timeout`. Runs with no
  *    dispatch timestamp are left alone, never failed on missing evidence."
  *

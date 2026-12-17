@@ -19,6 +19,12 @@ POST /keys                        mint a key (secret returned once; needs a key 
 DELETE /keys/{id}                 revoke a key (needs a key when auth is on)
 GET  /tools                       tool-calling capability probe
 POST /tools/validate              validate tool definitions / structured reply
+GET  /rooms                       group rooms (shared transcript, @mentions)
+POST /rooms                       create a room
+POST /rooms/{room}/join           join a profile (human|agent)
+POST /rooms/{room}/messages       post + route (@mention wakes, else plan)
+GET  /rooms/{room}/history        room transcript
+GET  /rooms/{room}/export         transcript as markdown deliverable
 """
 
 from __future__ import annotations
@@ -33,9 +39,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import get_settings
+from .group_rooms import Store as RoomStore
+from .group_rooms import StoreError as RoomStoreError
+from .group_rooms import export_markdown, route as route_room_message
 from .keys import ApiKey, ApiKeyStore
 from .memory import ConversationStore
-from .models import ApiKeyCreate, ChatCompletionRequest, RoutePreviewRequest
+from .models import (
+    ApiKeyCreate,
+    ChatCompletionRequest,
+    RoomCreate,
+    RoomJoin,
+    RoomMessage,
+    RoutePreviewRequest,
+)
 from .providers import ProviderRegistry
 from .router import AllProvidersFailed, Router, estimate_tokens
 from .tools import ToolError, extract_tool_calls, parse_structured, tool_names, validate_tools
@@ -49,6 +65,7 @@ def create_app(
     ledger: UsageLedger | None = None,
     keys: ApiKeyStore | None = None,
     memory: ConversationStore | None = None,
+    rooms: RoomStore | None = None,
     probe_on_startup: bool = True,
 ) -> FastAPI:
     settings = get_settings()
@@ -91,6 +108,20 @@ def create_app(
     app.state.ledger = ledger
     app.state.keys = keys
     app.state.memory = memory
+    # Group rooms: lazy so importing/creating the app never touches disk;
+    # the sqlite store opens on first rooms request (TEAMZ_ROOMS_DB).
+    _rooms: dict[str, RoomStore] = {}
+    if rooms is not None:
+        _rooms["store"] = rooms
+
+    def room_store() -> RoomStore:
+        if "store" not in _rooms:
+            from pathlib import Path
+
+            _rooms["store"] = RoomStore(Path(settings.rooms_db).expanduser())
+        return _rooms["store"]
+
+    app.state.room_store = room_store
 
     # ------------------------------------------------------------------ auth
     async def require_key(
@@ -391,6 +422,75 @@ def create_app(
             return result
         except ToolError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+
+
+    # ---------------------------------------------------------------- rooms
+    @app.get("/rooms", tags=["rooms"])
+    async def list_rooms() -> dict[str, Any]:
+        return {"ok": True, "rooms": room_store().rooms()}
+
+    @app.post("/rooms", tags=["rooms"])
+    async def create_room(
+        req: RoomCreate, key: ApiKey | None = Depends(require_key)
+    ) -> dict[str, Any]:
+        try:
+            return {"ok": True, "room": room_store().create_room(req.name, req.topic)}
+        except RoomStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/rooms/{room}/join", tags=["rooms"])
+    async def join_room(
+        room: str, req: RoomJoin, key: ApiKey | None = Depends(require_key)
+    ) -> dict[str, Any]:
+        try:
+            return {"ok": True, "member": room_store().join(room, req.profile, req.kind)}
+        except RoomStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/rooms/{room}/messages", tags=["rooms"])
+    async def post_room_message(
+        room: str, req: RoomMessage, key: ApiKey | None = Depends(require_key)
+    ) -> dict[str, Any]:
+        try:
+            record = route_room_message(room_store(), room, req.sender, req.text)
+        except RoomStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "ok": True,
+            "room": room,
+            "kind": record["kind"],
+            "woken": [w["profile"] for w in record["woken"]],
+            "plan": record["plan"],
+            "message": record["message"],
+        }
+
+    @app.get("/rooms/{room}/history", tags=["rooms"])
+    async def room_history(
+        room: str, limit: int = Query(default=50, ge=1, le=500)
+    ) -> dict[str, Any]:
+        store = room_store()
+        if room not in {r["name"] for r in store.rooms()}:
+            raise HTTPException(status_code=404, detail=f"unknown room {room!r}")
+        return {"ok": True, "messages": store.history(room, limit)}
+
+    @app.get("/rooms/{room}/export", tags=["rooms"])
+    async def room_export(room: str) -> dict[str, Any]:
+        store = room_store()
+        rooms_by_name = {r["name"]: r for r in store.rooms()}
+        if room not in rooms_by_name:
+            raise HTTPException(status_code=404, detail=f"unknown room {room!r}")
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory(prefix="teamz-room-export-") as tmp:
+            try:
+                path = export_markdown(
+                    room, rooms_by_name[room]["topic"],
+                    store.history(room, limit=500), Path(tmp) / f"{room}.md",
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            return {"ok": True, "markdown": Path(path).read_text(encoding="utf-8")}
 
     # ------------------------------------------------------------- errors
     @app.exception_handler(AllProvidersFailed)

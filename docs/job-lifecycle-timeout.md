@@ -10,7 +10,7 @@ Teamily.md states the rule Teamz is supposed to follow:
 
 > Dispatched runs have a timeout (default 30 min; per-run/job override via
 > `dispatch_timeout_seconds` — the job-lifecycle-timeout primitive,
-> `mem20teamz/job_lifecycle.py`); `expire_dispatched_runs` fails overdue
+> `server/teamz_server/job_lifecycle.py`); `expire_dispatched_runs` fails overdue
 > dispatched runs with `failure_reason: dispatch-timeout`. Runs with no
 > dispatch timestamp are left alone, never failed on missing evidence.
 
