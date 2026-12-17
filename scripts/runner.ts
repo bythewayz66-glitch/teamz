@@ -31,7 +31,7 @@
  * never runs a command that is not on a job's explicit allowlist.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   dispatchPromptToAgent,
@@ -54,6 +54,7 @@ import {
   rollDispatchBudget,
   type DispatchBudgetState,
 } from '../src/lib/dispatchBudget';
+import { applyHarvestActions, evaluateHarvest } from '../src/lib/harvestWatchdog';
 import {
   appendRunnerGone,
   detectRunnerGone,
@@ -233,6 +234,35 @@ async function runOneTick(
     Date.now(),
     DAILY_DISPATCH_CAP,
   );
+  // Harvest watchdog (Jesse, Dec 17 2026): needz production floor,
+  // paused-job auto-resume, no-fixer escalation. Runs before the budget
+  // gate so a dry harvest alerts instead of silently skipping ticks.
+  let harvestMutated = false;
+  try {
+    let newestNeedzAtMs: number | null = null;
+    try {
+      for (const f of readdirSync('/opt/mem20/store/loop/needs')) {
+        if (!f.startsWith('opp-')) continue;
+        const m = statSync(join('/opt/mem20/store/loop/needs', f)).mtimeMs;
+        if (newestNeedzAtMs === null || m > newestNeedzAtMs) newestNeedzAtMs = m;
+      }
+    } catch { /* needs dir unreadable: watchdog reports never-produced */ }
+    const harvest = evaluateHarvest(loaded.state, Date.now(), {
+      newestNeedzAtMs,
+      budgetUsed: budget.used,
+      budgetCap: budget.cap,
+    });
+    for (const alert of harvest.alerts) {
+      log(`ALERT ${alert.line}`);
+      ctx.telemetry.emit('harvest_alert', { tick: loop.tick, kind: alert.kind, ...alert.fields });
+    }
+    harvestMutated = applyHarvestActions(loaded.state, harvest, Date.now());
+    if (harvestMutated) {
+      try { mergeRunnerState(statePath, loaded.state, baseline); } catch { /* tick-end save backstops */ }
+    }
+  } catch (err) {
+    log(`harvest watchdog failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
+  }
   if (!hasBudget(budget)) {
     log(
       `daily dispatch budget spent (${budget.used}/${budget.cap} on ${budget.day}) — skipping this tick; due work stays due and resumes after the UTC reset`,

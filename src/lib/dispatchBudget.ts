@@ -24,7 +24,8 @@
  */
 
 /** Default cap: 190/day (Jesse, Dec 7, 2026 — was 90, a safety margin under the anonymous tier's 100/day). The fleet runs on keyed DeepInfra, which has no per-IP daily cap, and 90 starved the machine mid-day (Dec 7: 91/90 by 03:36 MST, nothing could dispatch). */
-export const DEFAULT_DAILY_DISPATCH_CAP = 190;
+/** Raised 190 -> 5000 Dec 17, 2026 (Jesse: fix harvest): 190 was sized for Pollinations anonymous; on keyed NVIDIA/DeepInfra it starved harvest by 09:31 MST and needz went dry silently. Harvest watchdog alerts if this ever binds with due work. */
+export const DEFAULT_DAILY_DISPATCH_CAP = 5000;
 
 /** The persisted daily counter. */
 export interface DispatchBudgetState {

@@ -538,3 +538,7 @@ not committed.
 - Stripe secret + publishable keys in `/opt/mem20/secrets/.env` —
   blocks the live shop deploy (4 priced tier SKUs).
 - Teamily server key — only if a Teamily link is ever built (none is).
+
+## Dec 17, 2026 — Harvest dry, watchdog seated
+
+Needz harvest went dry silently: daily dispatch budget 190 (Pollinations-anonymous era) spent 192/190 by 09:31 MST, every tick skipped, newest needz 04:53, 158 jobs paused (stuck-to-Dreamz parks never auto-resume), unassigned needs Dec 4/7 + 6 supervisor items stuck on skill-match score 0. Fix: cap default 190->5000 + systemd env, harvest watchdog (minimum-speed floor 3h alert, budget-exhausted-with-due-work alert, paused >24h auto-resume batch 8/tick, no-fixer escalation to fallback fixer), dry-harvest regression tests. Jesse law: fix must prevent future occurrence.

@@ -265,6 +265,9 @@ export interface UnassignedNeed {
   jobId?: string;
   /** Why no agent matched (e.g. 'no skill match'). */
   reason: string;
+  /** Fallback fixer seated by harvest watchdog when no skill match (Dec 17 2026). */
+  assignedTo?: string;
+  escalatedAt?: number;
 }
 
 /** A denied item queued for a domain supervisor when no fixer agent could be found. */
@@ -275,6 +278,9 @@ export interface SupervisorQueueItem {
   queuedAt: number;
   /** How many times this item has been denied (2 = terminal for the tick, waits for a new need/dream cycle). */
   attempts: number;
+  /** Fallback fixer seated by harvest watchdog when no skill match (Dec 17 2026). */
+  assignedTo?: string;
+  escalatedAt?: number;
 }
 
 export function emptyRunnerState(): RunnerState {
