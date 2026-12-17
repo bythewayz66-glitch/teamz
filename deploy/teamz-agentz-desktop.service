@@ -1,0 +1,22 @@
+[Unit]
+Description=Teamz agentz unified office/3D web frontend (desktop serve, /office + /fleetz)
+After=network-online.target mem20-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/teamz-agentz/mem20agentz
+ExecStart=/root/.venv/bin/python -m mem20agentz desktop serve --both --host 0.0.0.0
+Restart=always
+RestartSec=5
+Environment=HOME=/root
+Environment=SECRETS_ENV=/opt/mem20/secrets/.env
+Environment=TEAMZ_AGENTZ_ROOT=/opt/teamz-agentz/mem20agentz
+Environment=MEM20_ROOT=/opt/mem20
+Environment=MEM20MUSE_ROOT=/opt/mem20muse
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

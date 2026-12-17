@@ -65,6 +65,53 @@ PROXY_ROUTES = {
 DREAMS_PATH = "/teamz/api/dreams"
 LIVENESS_PATH = "/teamz/api/liveness"
 STATS_PATH = "/teamz/api/stats"
+# Agentz merged into Teamz Dec 17 2026 (final phase). Read-only status
+# of the agentz doors (desktop office, web gateway, bigpickle chat
+# door) plus the fleetz-native backend view. GET only, loopback
+# upstreams, short timeouts, fail-loud per door. The chat doors
+# themselves are NEVER proxied (same law as /chat above): this server
+# is public, agentz chat dispatches agents.
+AGENTZ_PATH = "/teamz/api/agentz"
+AGENTZ_DOORS = (
+    ("desktop", os.environ.get("TEAMZ_AGENTZ_DESKTOP",
+                               "http://127.0.0.1:18785"), "/health"),
+    ("web", os.environ.get("TEAMZ_AGENTZ_WEB",
+                           "http://127.0.0.1:18779"), "/status"),
+    ("bigpickle", os.environ.get("TEAMZ_AGENTZ_BIGPICKLE",
+                                 "http://127.0.0.1:4210"), "/status"),
+)
+AGENTZ_TIMEOUT_S = 5
+# /fleetz reads the whole fleetz room state, slow under load; bounded
+# separately and reported ok:false on timeout, never fabricated.
+AGENTZ_FLEETZ_TIMEOUT_S = 20
+
+
+def _agentz_fetch(url, timeout):
+    req = Request(url, headers={"Accept": "application/json"})
+    with urlopen(req, timeout=timeout) as res:
+        return json.loads(res.read().decode("utf-8"))
+
+
+def agentz_status(fetch=None):
+    """Agentz-in-Teamz status: each door proven or named down."""
+    fetch = fetch or _agentz_fetch
+    doors = {}
+    for name, base, path in AGENTZ_DOORS:
+        try:
+            doors[name] = {"ok": True, "base": base,
+                           "status": fetch(base + path, AGENTZ_TIMEOUT_S)}
+        except Exception as e:  # fail-loud per door, never invented
+            doors[name] = {"ok": False, "base": base, "error": str(e)}
+    desktop_base = dict((n, b) for n, b, _ in AGENTZ_DOORS)["desktop"]
+    try:
+        fleetz = fetch(desktop_base + "/fleetz", AGENTZ_FLEETZ_TIMEOUT_S)
+        if not isinstance(fleetz, dict) or fleetz.get("ok") is not True:
+            fleetz = {"ok": False,
+                      "error": (fleetz or {}).get("error", "fleetz view not ok")}
+    except Exception as e:
+        fleetz = {"ok": False, "error": str(e)}
+    return {"ok": all(d["ok"] for d in doors.values()),
+            "home": "teamz", "doors": doors, "fleetz": fleetz}
 DREAM_JOB_PREFIX = "cron-dream-"
 # The runner serialises ~700 KB of state.json and takes 8-11 s under load.
 # A 10 s ceiling made roughly half of every poll fail with 502 (measured
@@ -447,6 +494,14 @@ class Handler(SimpleHTTPRequestHandler):
         ).encode("utf-8")
         self._send_json(200, body)
 
+    def _agentz(self):
+        """GET /teamz/api/agentz - agentz doors + fleetz view, read-only."""
+        if self.command != "GET":
+            self.send_error(405, "Method not allowed")
+            return
+        body = json.dumps(agentz_status()).encode("utf-8")
+        self._send_json(200, body)
+
     def _proxy_error(self, code, detail):
         body = json.dumps({"ok": False, "error": detail}).encode("utf-8")
         self.send_response(code)
@@ -477,6 +532,9 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         if p == STATS_PATH:
             self._stats()
+            return False
+        if p == AGENTZ_PATH:
+            self._agentz()
             return False
         if p.startswith("/teamz/api/"):
             # Deliberately no proxy here: only the two read-only routes

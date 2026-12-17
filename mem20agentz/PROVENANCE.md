@@ -1,0 +1,104 @@
+# Agentz source-move provenance — into Teamz (Jesse Dec 17 2026 11:20 MST)
+
+Final phase of the agentz merge. Slices 1-4 first rebuilt/verified
+agentz functionality on fleetz (kanban preserved+dumped, desktop
+/fleetz fleetz-native, crewz in fleetz, Slack relay live, IRC
+retired). This move: agentz itself into Teamz, same law —
+rebuild/verify in Teamz, move source/identity append-only, old
+location removed, references fixed, counts in = counts out.
+
+- Source: mem20 repo `mem20agentz/` at commit 04425b4f
+  (branch kilnz/v3.0/h17-alembic), via `git archive`. History stays
+  at the source commit in mem20, append-only, no rewrite.
+- Destination: teamz repo `mem20agentz/` (deployed
+  `/opt/teamz-agentz/mem20agentz`), package name/identity unchanged
+  (`mem20agentz`, entry points `mem20agentz` + `mem20`, MEMBERS.md
+  seats, bigpickle profile door).
+- Counts: 70 tracked files in = 70 moved.
+  Box tree had 75 files = 70 tracked + 5 `.pytest_cache` (not source).
+- Backends do not move: fleetz room/crewz/Slack relay stay in
+  mem20muse; mem20 substrate/estate stays in mem20. Home resolution
+  is `mem20agentz/homes.py` (new) + env TEAMZ_AGENTZ_ROOT /
+  MEM20_ROOT / MEM20MUSE_ROOT in the teamz-agentz-* units.
+- Adaptations after the verbatim move (Teamz hosting only):
+  homes.py + tests/test_teamz_home.py (new); _substrate/desktop/
+  ecosystem/security/skill_index resolve roots via homes;
+  tests/test_skill_index_roots.py assertion follows the skill tree
+  staying in mem20. Everything else byte-identical to source below.
+- Teamz surface: deploy/serve_teamz.py GET /teamz/api/agentz
+  (read-only doors + fleetz view; chat never proxied).
+
+## SHA-256 of moved files at source commit 04425b4f
+
+```
+eec852489ceda724faf74f8d9f7b2ad69002e7573640016532499d18ca3d54e9  mem20agentz/MEMBERS.md
+29ccbd9f1a6941218890e92c0912ee428721bfbe26a1c476f77b8df5f964076e  mem20agentz/README.md
+42f552d2286c8901cc1604862526fd010a9f8753e685f74da61754377941b532  mem20agentz/__init__.py
+2fbbbc37422fa646618128d20d901a6fe75d7873b4e245a6963340e0196cbd62  mem20agentz/conftest.py
+7f28b24550903e260bfc724068fd59a91be984513a171c5870dfed4d32ef97b5  mem20agentz/docs/PLAN.md
+1644ac86961ca118f69e07e6f7dc7b8b06a46edd934574ba4a64453b7dd29c2e  mem20agentz/mem20agentz/__init__.py
+e031f9bb3ad33c20f0d451c9a467bd5866bdf9850c4675afe247bf64cf325784  mem20agentz/mem20agentz/__main__.py
+292837ddbf56d2ae52e22826b5056195dee53716ada7e4d5425f5b31ee9878ac  mem20agentz/mem20agentz/_substrate.py
+019fc301ebcceb4f182a83997ea04687a3705e423b111174acda1ec02adcf59c  mem20agentz/mem20agentz/acp.py
+7e640475ca23e4432d50706ec3731bc18f10f27a9d5fc33d703fa8a38a9c3c2d  mem20agentz/mem20agentz/agentz.py
+3c3006c4c8771608d3d6f242113e93f6e86ec228ab3b1cbae0d843c65f250c05  mem20agentz/mem20agentz/auth.py
+61dfaf3af726824fb322aee785fcc687a7edb812b348e771b34aa88214703125  mem20agentz/mem20agentz/backup.py
+b92e5483c0ad8ce37a914cf38ff4debe40db7788db00d0b206f23a2fcb43e84d  mem20agentz/mem20agentz/bridge.py
+e60ce0eb47e359468c9f993154a371837dab5d307b6b63ff8b79838dbe28bafc  mem20agentz/mem20agentz/bridges/loopback.py
+886666ccd7deddf61d72d8a1d9811792dd462dd846747ee420ac438c465ff4bc  mem20agentz/mem20agentz/bridges/telegram.py
+429dc77956df371f4f89efc47a69d1722da71ef7d33b29d77148345ddfba7a08  mem20agentz/mem20agentz/cli.py
+6c1418669f5096e560681e7137158d4ccb57037f704d76e8588ef06da1cc4938  mem20agentz/mem20agentz/computer_use.py
+6b260ff3cb510335321c6b74d174abbf3fc42dbfe9dcb8d6b0b47ecdc5d502b0  mem20agentz/mem20agentz/config.py
+7c6264ffeb28c12d1c446e45eecc56207cfddb78ec29990ca107e6d29ade79e1  mem20agentz/mem20agentz/cron.py
+29e258fa25caa8284926ff77d2ebfa276cd10dedea1b2580c1dbffde5b13cff5  mem20agentz/mem20agentz/decode_desktop.py
+2426cd1150edf15103b390bb96ebd4b6dac4087e84b393b5bda8812aaba29535  mem20agentz/mem20agentz/desktop.py
+caccfeb6c04921f91df2e8d4ea8f745808fa2c1e9c6c71568fb9e73fa798726f  mem20agentz/mem20agentz/ecosystem.py
+01727e54a151a9cdd7380a6997712d919d467a85b56c2bb94072bbb959afc668  mem20agentz/mem20agentz/egress.py
+3801db0cd04cc36cb8baca77f9bc037503e328b495c669378b3c4e0be3833e85  mem20agentz/mem20agentz/fleetz.py
+90f8ac567d8b5ac1ecb119267329cb62426c9257f6c97fe0b2e03af67432e0e1  mem20agentz/mem20agentz/frontend/index.html
+18a4c90bf957183142c9d3c4a7ab1ce9be45cbcec035a19b94492a6ddba9f6d1  mem20agentz/mem20agentz/gateway.py
+a7e2c33ea7367517926c453273dc3211c087ffc0037b202b1be3296bb7638109  mem20agentz/mem20agentz/gateway_web.py
+05caf78dcd027f8d7c0ecdba548d5b0a9e80b3b6166cb0eaefad81a949d58b3a  mem20agentz/mem20agentz/graphstore.py
+936fe081e424213801b79c3729fc87662534140f68404ea9d79f600433d3c44c  mem20agentz/mem20agentz/hooks.py
+4ad8ad53bb0ce994af07cfecae97c485425e3c96e9d65dab460936f73b3a5f57  mem20agentz/mem20agentz/import_agent.py
+d7de30928e6cf836fed5a3d00400107a9799d8d33e2afc4bf8ff13e84aef621a  mem20agentz/mem20agentz/llm.py
+5837308f4100fa76640dae0e2f14f065a702b9d7ad6632f6a34a83b64b0937fb  mem20agentz/mem20agentz/mcp.py
+8c09398f8b46c91f0f690a77c0c91bf5893c69e41810e3add9ccacdb28e578bf  mem20agentz/mem20agentz/migration.py
+47c3f0e2a850c0fc0f90600e8ba3da94425eebf78640cd69845c853575a910dd  mem20agentz/mem20agentz/oreditor.py
+008ae6c467fdd3e6c6e3d9cf5a675b52ae71b3e18a5e8e463eb0e1b1f660971a  mem20agentz/mem20agentz/oreo.py
+4d1445b6a6018e35c39ea21af79f6af8bab63dd5246eef42827e52ee9ea025a3  mem20agentz/mem20agentz/pets.py
+0e582ec6d82de6de71f1287c80d9c44f9862c138c7a810213d05d458bfcf5908  mem20agentz/mem20agentz/plugins.py
+e27f4bfc38fde74261b26828aa25daa405079830a3e0b44a81f6aa8850566338  mem20agentz/mem20agentz/production.py
+1b593467e5a642e9763a374eabffd197f4420a5f4923e38f3883082886ae356b  mem20agentz/mem20agentz/profiles.py
+8740e9653845c67cf2bf8a0053664efc8b27abeecd07542cedd1bd8ced7e296a  mem20agentz/mem20agentz/projects.py
+0685f3f3dc55091913b59310e9ee0b351bb94009c7d2bdf962440fd28f4b8c7a  mem20agentz/mem20agentz/secrets.py
+77b75deaafffdefd5f9c5f119f0aa9874389a702e4ddc07654a4c4e253b9ff31  mem20agentz/mem20agentz/security.py
+cb301716849199e02542392459161290dcc2e8534a8b28364ad4e8031d745f43  mem20agentz/mem20agentz/sessions.py
+e203f79cd3af2e652bc127200992f7899cf3a17a8bb41f5886f2b64c7578f437  mem20agentz/mem20agentz/skill_index.py
+e7aa283cee1e99f117288bb01028adf9335179df81dd76c6f7031be7258e4164  mem20agentz/mem20agentz/skills.py
+2d7ac26693cb95345e9a716e04e0aff1e1463740d93387ea6dd03f7e450cdd0f  mem20agentz/mem20agentz/skin.py
+e0502ac4ef496a8fbf5372b8e6776922ef726087516d4df0e5e4f10382793b7c  mem20agentz/mem20agentz/webhooks.py
+bd1f95383b65734b07512fac485b15de0fbe0211b960cf940594fc633b464925  mem20agentz/pyproject.toml
+79dab5059701e1c78fa80383a2fe0b740205d5c11f4c4de356f0aac40f30eadc  mem20agentz/tests/test_ecosystem.py
+9b9a9288cdfdab1e4893071fea9d7c4dd2e80fe55214019ae8ed5019732358a6  mem20agentz/tests/test_graphstore.py
+55fa2901338b9c29d5838b20fe94df2831a7d1dc5204aa8aac0a78f760a8514c  mem20agentz/tests/test_mem20agentz.py
+58d6eea2712d6f40aa0d7bd2b1d58b74d3d342539a87134412c0b8fc96089b0b  mem20agentz/tests/test_oreditor.py
+8b1b38a3c211deb582dd0f5e1d11f740cf27c47aa60eb9439926afe3c35b1907  mem20agentz/tests/test_oreo.py
+d69ab0e90b82c3d8895aa0afc848253ab81c0a9fc5ef1f9d7a45e7561d2c53d5  mem20agentz/tests/test_skill_index_collision.py
+41ed4bb3eec3aec9ac375554febfb39a4225e6eeba22bd2b466a85b47b7efb37  mem20agentz/tests/test_skill_index_roots.py
+b3903c59117c7d5f053af12eba4e55acaebbab182865dbe0efc43ec9e01b6afe  mem20agentz/tests/test_telegram_turnstile.py
+8866a2ce03c581bed1b8f78f5c74f44add9c7a3074c3cc3fdf91605830601fc7  mem20agentz/web/.env.production
+f0da57243fb7eda9b7f4f990e68ee61c5cbc67209ec3ad42d7c65b8f935b7fef  mem20agentz/web/README.md
+94275fe5e5dc8f61cbc34cd2f63fe0816c605e1131268df33c86e329efa35d33  mem20agentz/web/index.html
+92a89dfbcb1a94eb40a2c6150b1b9a0fa96006763e8d9b637df907f904fb8ab7  mem20agentz/web/package-lock.json
+8dd51d4b26fad3c88d7b16a5d797608b1d477268f9c888b2553e2f7a76d32e9a  mem20agentz/web/package.json
+237f624294f8c604138788e912decd5177d92430efc916cb17f8a1c44254757e  mem20agentz/web/src/App.jsx
+63f5c694e0ae08d023188eafa9a9ce6e6fb206e12ae6f644cc3f65e72b337ec6  mem20agentz/web/src/lib/llm.js
+476d34620f79f44c265236e4553985f62a613a0b5adc2c34c6cbcb58afe71a03  mem20agentz/web/src/lib/llm.test.js
+8a663c19f8f2924733b898241ee7e8defb4879f153c3609c1f189f9e96bb4adc  mem20agentz/web/src/lib/workspace.js
+1c377b459d9fcb0916f6cfd7c91b307a0e2abcdf9d8d505c42c5b4bcd64c8df8  mem20agentz/web/src/lib/workspace.test.js
+1c83e85cb3b403f74549fa5e917f4348ace31c6217332759a15307ed21947550  mem20agentz/web/src/main.jsx
+5953b2b4c8c3ca5ba82001174488fe60c5cb41125b8e8359296ce2bb8f17a5b2  mem20agentz/web/src/style.css
+9ff945ea6f31583dc7c8e08942d8ba4921d35268b6335cd362d47e64badbdae4  mem20agentz/web/tsconfig.json
+22d06e7ee06e45cbc90ce3cce5f07982ba49335c80222a45b29317e30168bb1f  mem20agentz/web/vite.config.js
+```
