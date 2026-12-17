@@ -51,6 +51,42 @@ function commandStub() {
   });
 }
 
+describe('processDue — overlapping ticks never re-dispatch a cron in flight (Dec 17, 2026)', () => {
+  it('a second tick skips a cron whose dispatch is still running', async () => {
+    const cron = createCronJob({
+      name: 'Opportunity hunt: test gaps',
+      schedule: '*/15 * * * *',
+      type: 'prompt',
+      target: 'Opportunity hunt (test gaps): steps...',
+      agentId: 'agent-qa-tester',
+      channelId: 'conv-build-room',
+    });
+    const state: RunnerState = {
+      ...emptyRunnerState(),
+      agents: [agent('agent-qa-tester', 'QA Tester')],
+      cronJobs: [cron],
+    };
+    let release!: (v: string) => void;
+    const gate = new Promise<string>((resolve) => { release = resolve; });
+    let dispatches = 0;
+    const deps = {
+      dispatchPrompt: async () => { dispatches += 1; return gate; },
+      executeCommand: commandStub(),
+      log: silentLog(),
+    };
+    const first = processDue(state, T0, deps);
+    // Let the first tick reach its dispatch, then run an overlapping tick
+    // with the same (stale) state, as the 30s tick loop does.
+    await new Promise((r) => setTimeout(r, 20));
+    const second = await processDue(state, T0, deps);
+    expect(dispatches).toBe(1);
+    expect(second.fired.some((f) => f.includes('already dispatching'))).toBe(true);
+    release('none qualified');
+    const firstOut = await first;
+    expect(firstOut.state.cronJobs[0].runs[0].ok).toBe(true);
+  });
+});
+
 describe('processDue — supervisor mention flow (LLM-to-runtime rewrite, Dec 3 2026)', () => {
   // The Orchestrator's 15-min cron is retired: it no longer dispatches,
   // so it has no reply to fan out. The five supervisors + the

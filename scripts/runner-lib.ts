@@ -3326,6 +3326,20 @@ export const DEFAULT_MAX_JOBS_PER_TICK = 1;
 export const MAX_CRONS_PER_TICK = 2;
 
 /**
+ * Crons currently dispatching, across overlapping ticks (Dec 17, 2026
+ * opportunity-hound storm): ticks start every 30s whether the previous
+ * tick finished or not, and a cron's lastRunAt only reaches disk at the
+ * checkpoint AFTER its dispatch — so while one hunt ran for minutes,
+ * every new tick saw the cron still due and dispatched it again (4+
+ * identical hunts sharing one rate-limited provider queue). A cron in
+ * this set is skipped by later ticks until its dispatch settles.
+ */
+const cronsInFlight = new Set<string>();
+export function cronInFlight(id: string): boolean {
+  return cronsInFlight.has(id);
+}
+
+/**
  * Orchestrator mention fan-out: at most 2 mentioned agents assigned
  * per Orchestrator run per tick (was up to 8 — Nov 27, 2026 fleet
  * slowdown). Each mention costs up to 3 gated dispatches (Prompt
@@ -3616,6 +3630,10 @@ export async function processDue(
     }
     const cronAgent = cron.agentId ? agentById.get(cron.agentId) : undefined;
     const wouldDispatch = cron.type !== 'command' && cronAgent && cron.channelId;
+    if (wouldDispatch && cronsInFlight.has(cron.id)) {
+      emit(`cron ${cron.name}: already dispatching in an overlapping tick — skipped`);
+      continue;
+    }
     if (wouldDispatch && cronsDispatched >= MAX_CRONS_PER_TICK) break;
     state.cronJobs = state.cronJobs.map((j) =>
       j.id === cron.id ? { ...j, lastRunAt: nowMs } : j,
@@ -3641,6 +3659,7 @@ export async function processDue(
       emit(`cron ${cron.name}: no agent/channel, skipped`);
       continue;
     }
+    cronsInFlight.add(cron.id);
     try {
       cronsDispatched += 1;
       const reply = await dispatch(agent, cron.target, cron.channelId);
@@ -3754,6 +3773,8 @@ export async function processDue(
       state.cronJobs = state.cronJobs.map((j) => (j.id === cron.id ? updated : j));
       emit(`cron ${cron.name}: FAILED ${err instanceof Error ? err.message : String(err)}`);
       await checkpoint();
+    } finally {
+      cronsInFlight.delete(cron.id);
     }
   }
 
