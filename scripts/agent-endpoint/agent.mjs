@@ -1187,9 +1187,55 @@ export function isDestructiveTool(name) {
   return !TOOLCHEST_READONLY_MARKERS.some((m) => low.includes(m));
 }
 
+/* --- Spawn/concurrency cap (Jesse, Dec 17, 2026 — leaf-storm root fix) ---
+ * Dec 17 the endpoint accumulated 435 tasks / 9.7G (mostly swap): every
+ * toolchest bridge fallback spawned a fresh mem20 launcher (~190-345MB)
+ * and shell calls spawned unbounded, so 16 agents x tool loops became a
+ * 448-task leaf storm that froze the host in swap thrash. Root fix: a
+ * hard global semaphore around every child spawn (toolchest bridge +
+ * shell) and a concurrency gate on /chat itself. Excess work queues
+ * losslessly in-process (FIFO) instead of spawning; nothing is dropped.
+ * Caps are env-tunable for the pressure ratchet, clamped 1..16.
+ * -------------------------------------------------------------------------- */
+function envCap(name, fallback) {
+  const n = Number.parseInt(process.env[name] ?? '', 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(16, Math.max(1, n));
+}
+function makeSlotGate(max) {
+  let active = 0;
+  const waiters = [];
+  return {
+    max,
+    get active() { return active; },
+    get queued() { return waiters.length; },
+    async acquire() {
+      if (active < max) { active += 1; return; }
+      // Slot is transferred by release(): active stays constant.
+      await new Promise((resolve) => waiters.push(resolve));
+    },
+    release() {
+      const next = waiters.shift();
+      if (next) { next(); return; }
+      if (active > 0) active -= 1;
+    },
+  };
+}
+const SPAWN_GATE = makeSlotGate(envCap('TEAMZ_SPAWN_CONCURRENCY', 4));
+const CHAT_GATE = makeSlotGate(envCap('TEAMZ_CHAT_CONCURRENCY', 4));
+
 const TOOLCHEST_TIMEOUT_MS = 240_000;
 
-function runBridge(argv, stdinText) {
+async function runBridge(argv, stdinText) {
+  await SPAWN_GATE.acquire();
+  try {
+    return await runBridgeInner(argv, stdinText);
+  } finally {
+    SPAWN_GATE.release();
+  }
+}
+
+function runBridgeInner(argv, stdinText) {
   // spawn, not execFile: execFile's `input` option does not deliver stdin
   // to the child in this environment (the bridge's stdin.read() hangs
   // forever), while spawn with an explicit stdin.write + stdin.end works.
@@ -1701,7 +1747,16 @@ const SHELL_ENV = {
   LANG: 'C.UTF-8',
 };
 
-export function runShell(args, opts = {}) {
+export async function runShell(args, opts = {}) {
+  await SPAWN_GATE.acquire();
+  try {
+    return await runShellInner(args, opts);
+  } finally {
+    SPAWN_GATE.release();
+  }
+}
+
+function runShellInner(args, opts = {}) {
   let input;
   try {
     input = JSON.parse(args);
@@ -8782,6 +8837,12 @@ const server = createServer(async (req, res) => {
         })),
         tools: TOOL_NAMES,
         maxToolIterations: MAX_TOOL_ITERATIONS,
+        spawnCap: SPAWN_GATE.max,
+        spawnActive: SPAWN_GATE.active,
+        spawnQueued: SPAWN_GATE.queued,
+        chatCap: CHAT_GATE.max,
+        chatActive: CHAT_GATE.active,
+        chatQueued: CHAT_GATE.queued,
         anonymousTierNote: KEYED
           ? 'keyed: no per-IP spacing, full tool loop available'
           : 'anonymous: 50s gap between upstream calls, at most 1 tool iteration per dispatch',
@@ -8884,6 +8945,14 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify({ error: 'not found; POST /chat' }));
     return;
   }
+  await CHAT_GATE.acquire();
+  let chatGateReleased = false;
+  const releaseChatGate = () => {
+    if (chatGateReleased) return;
+    chatGateReleased = true;
+    CHAT_GATE.release();
+  };
+  res.on('close', releaseChatGate);
   const startedAt = Date.now();
   const deadline = startedAt + DISPATCH_DEADLINE_MS;
   // Retained across the try/catch so a rate-limited failure can record
