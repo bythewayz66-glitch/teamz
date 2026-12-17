@@ -31,7 +31,8 @@
  * never runs a command that is not on a job's explicit allowlist.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { writeFileDurableSync } from './durable-write';
 import { dirname, join } from 'node:path';
 import {
   dispatchPromptToAgent,
@@ -260,7 +261,7 @@ async function runOneTick(
     // stay at the mechanical gate's defaults (PATCH_DIR env or
     // /var/lib/teamz-runner/patches, /opt/mem20).
     needsDir: '/opt/mem20/store/loop/needs',
-    dispatchPrompt: async (agent, prompt, channelId) => {
+    dispatchPrompt: async (agent, prompt, channelId, meta) => {
       openTick(loaded.state);
       // Count this dispatch against the day's budget before it reaches
       // the endpoint. The tick-level gate above already refused a spent
@@ -274,7 +275,7 @@ async function runOneTick(
       ctx.inFlight.set(id, { agent: agent.id, startedAtMs });
       ctx.telemetry.emit('dispatch_start', { tick: loop.tick, dispatch: id, agent: agent.id, channel: channelId });
       try {
-        const reply = await dispatchPromptToAgent(agent, prompt, channelId);
+        const reply = await dispatchPromptToAgent(agent, prompt, channelId, { idempotencyKey: meta?.idempotencyKey });
         assertNotCreditRefusal(agent.name, reply);
         ctx.lastCompletionMs = Date.now();
         ctx.telemetry.emit('dispatch_end', {
@@ -324,6 +325,11 @@ async function runOneTick(
       } catch (err) {
         log(`  checkpoint save FAILED: ${err instanceof Error ? err.message : String(err)}`);
         ctx.telemetry.emit('state_save_failed', { tick: loop.tick });
+        // Rethrow: processDue's pre-dispatch checkpoint is strict — a
+        // dispatch whose ledger entry cannot land must be refused
+        // before the provider call, not sent uncheckpointed. Outcome
+        // checkpoints in processDue catch this and stay best-effort.
+        throw err;
       }
     },
     reloadAgents: async () => {
@@ -442,10 +448,7 @@ function readDispatchBudget(path: string): DispatchBudgetState | undefined {
 /** Persist the daily dispatch-budget sidecar atomically. Best-effort. */
 function writeDispatchBudget(path: string, budget: DispatchBudgetState): void {
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(budget, null, 2) + '\n', 'utf-8');
-    renameSync(tmp, path);
+    writeFileDurableSync(path, JSON.stringify(budget, null, 2) + '\n');
   } catch {
     // Best-effort: a failed write must never break a tick. The count
     // may under-report by one after a crash, which is the safe direction.
@@ -583,10 +586,7 @@ function acknowledgeRateLimitEvents(ids: string[]): void {
   const handled = readHandledEventIds();
   for (const id of ids) handled.add(id);
   try {
-    mkdirSync(dirname(RATE_LIMIT_HANDLED_PATH), { recursive: true });
-    const tmp = `${RATE_LIMIT_HANDLED_PATH}.tmp`;
-    writeFileSync(tmp, JSON.stringify([...handled], null, 2) + '\n', 'utf-8');
-    renameSync(tmp, RATE_LIMIT_HANDLED_PATH);
+    writeFileDurableSync(RATE_LIMIT_HANDLED_PATH, JSON.stringify([...handled], null, 2) + '\n');
   } catch {
     // A failed ack only means the event may be seen again; processDue
     // de-dupes by its rescue records, so this is safe.
@@ -653,9 +653,7 @@ function acknowledgePlaytoSuggestions(keys: number[]): void {
       return line;
     });
     if (!changed) return;
-    const tmp = `${PLAYTO_SUGGESTIONS_PATH}.tmp`;
-    writeFileSync(tmp, next.join('\n'), 'utf-8');
-    renameSync(tmp, PLAYTO_SUGGESTIONS_PATH);
+    writeFileDurableSync(PLAYTO_SUGGESTIONS_PATH, next.join('\n'));
   } catch {
     // A failed ack only means the suggestion stays pending and will be
     // re-included on a later Reviewer dispatch; it is never fatal.

@@ -126,6 +126,13 @@ export function expireDispatchedRuns(
         j.id === job.id
           ? {
               ...j,
+              // Lossless requeue (Dec 17, 2026): due immediately instead
+              // of sitting out the schedule startStage advanced; park
+              // past the interruption attempt cap (see runner-rhythm).
+              lastRunAt: 0,
+              ...((run.attempts ?? 1) >= 5 && j.status === 'active'
+                ? { status: 'paused' as const }
+                : {}),
               runs: j.runs.map((r) =>
                 r.id === run.id ? { ...r, failureReason: 'dispatch-timeout' as StageRunFailureReason } : r,
               ),

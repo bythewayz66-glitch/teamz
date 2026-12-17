@@ -32,7 +32,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { writeFileDurableSync } from './durable-write';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
@@ -255,6 +256,35 @@ export interface RunnerState {
    * dispatches only — mechanical checks are free and unmetered.
    */
   judgmentCalls: Record<string, number[]>;
+  /**
+   * In-flight dispatch ledger (lossless-work bylaw, Dec 17, 2026): every
+   * resumable prompt dispatch is recorded here and checkpointed BEFORE
+   * the provider call, and removed only when its outcome is recorded.
+   * A runner killed mid-dispatch leaves the entry on disk; the next
+   * process re-dispatches it with the same idempotency key and
+   * attempts+1 instead of the work vanishing (cron/trigger lastRunAt
+   * was already advanced, so without this ledger a killed cron slot
+   * was simply lost). Product stages are not ledgered here — their
+   * 'dispatched' run record is the ledger, requeued by orphan reaping.
+   */
+  inFlightDispatches: InFlightDispatch[];
+}
+
+/** One prompt dispatch in flight, checkpointed before the provider call. */
+export interface InFlightDispatch {
+  /** Idempotency key, also sent to the agent endpoint. */
+  key: string;
+  /** 'cron' | 'trigger' | 'mention' | 'rescue' | 'sweep' | 'triage' | 'dispatch' */
+  kind: string;
+  /** Cron/trigger/event id this dispatch belongs to, when known. */
+  refId?: string;
+  agentId: string;
+  channelId: string;
+  /** The exact prompt sent (room context included), for resume. */
+  prompt: string;
+  startedAt: number;
+  /** 1 on first dispatch, +1 per resume after an interruption. */
+  attempts: number;
 }
 
 /** A need with no matching agent: written to the inbox for Dreamz, recorded here because no job could be created. */
@@ -278,7 +308,7 @@ export interface SupervisorQueueItem {
 }
 
 export function emptyRunnerState(): RunnerState {
-  return { version: 1, agents: [], jobs: [], triggers: [], approvals: [], cronJobs: [], channelMessages: [], rateLimitRescues: [], rateLimitBackoff: {}, strandedSweeps: {}, triageRecovery: {}, unassignedNeeds: [], supervisorQueue: [], judgmentCalls: {} };
+  return { version: 1, agents: [], jobs: [], triggers: [], approvals: [], cronJobs: [], channelMessages: [], rateLimitRescues: [], rateLimitBackoff: {}, strandedSweeps: {}, triageRecovery: {}, unassignedNeeds: [], supervisorQueue: [], judgmentCalls: {}, inFlightDispatches: [] };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -456,14 +486,38 @@ export function loadRunnerState(path: string): LoadResult {
       }
     }
   }
+  for (const raw of Array.isArray(parsed.inFlightDispatches) ? parsed.inFlightDispatches : []) {
+    if (
+      isRecord(raw) && typeof raw.key === 'string' && typeof raw.agentId === 'string' &&
+      typeof raw.channelId === 'string' && typeof raw.prompt === 'string' &&
+      typeof raw.startedAt === 'number'
+    ) {
+      state.inFlightDispatches.push({
+        key: raw.key,
+        kind: typeof raw.kind === 'string' ? raw.kind : 'dispatch',
+        ...(typeof raw.refId === 'string' ? { refId: raw.refId } : {}),
+        agentId: raw.agentId,
+        channelId: raw.channelId,
+        prompt: raw.prompt,
+        startedAt: raw.startedAt,
+        attempts: typeof raw.attempts === 'number' && raw.attempts >= 1 ? raw.attempts : 1,
+      });
+    } else {
+      warnings.push('dropped an in-flight dispatch entry with missing fields');
+    }
+  }
   return { state, warnings };
 }
 
-/** Write state atomically (temp file + rename) so a crash mid-write never corrupts it. */
+/**
+ * Write state atomically AND durably: unique temp file + fsync + rename +
+ * directory fsync (see durable-write.ts). The old fixed `${path}.tmp`
+ * name collided with the agent endpoint's writer of the same file, and
+ * without fsync a power loss could resurrect a stale or empty state
+ * even though every checkpoint "succeeded".
+ */
 export function saveRunnerState(path: string, state: RunnerState): void {
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf-8');
-  renameSync(tmp, path);
+  writeFileDurableSync(path, JSON.stringify(state, null, 2) + '\n');
 }
 
 /**
@@ -525,8 +579,26 @@ export function mergeRunnerState(path: string, incoming: RunnerState, baseline: 
       diskMsgIds.add(m.id);
     }
   }
+  // In-flight ledger merge by key: whole-value replace would let one
+  // tick's checkpoint erase another tick's in-flight entry (the exact
+  // loss the ledger exists to prevent). Apply only this tick's delta
+  // vs its baseline: removals delete, additions/updates upsert, and an
+  // entry this tick never touched keeps its on-disk state.
+  {
+    const baseByKey = new Map((baseline.inFlightDispatches ?? []).map((e) => [e.key, e]));
+    const incomingByKey = new Map((incoming.inFlightDispatches ?? []).map((e) => [e.key, e]));
+    const out = new Map((disk.inFlightDispatches ?? []).map((e) => [e.key, e]));
+    for (const key of baseByKey.keys()) {
+      if (!incomingByKey.has(key)) out.delete(key);
+    }
+    for (const [key, entry] of incomingByKey) {
+      const base = baseByKey.get(key);
+      if (base === undefined || !same(entry, base)) out.set(key, entry);
+    }
+    merged.inFlightDispatches = [...out.values()];
+  }
   for (const key of Object.keys(incoming) as (keyof RunnerState)[]) {
-    if (key === 'jobs' || key === 'approvals' || key === 'channelMessages') continue;
+    if (key === 'jobs' || key === 'approvals' || key === 'channelMessages' || key === 'inFlightDispatches') continue;
     if (!same(incoming[key], baseline[key])) {
       (merged as unknown as Record<string, unknown>)[key] = incoming[key];
     }
@@ -543,8 +615,18 @@ export function mergeRunnerState(path: string, incoming: RunnerState, baseline: 
  * message history (here: just this prompt, directed at this agent), and
  * the channel it belongs to. Same shape the browser sends.
  */
-export function buildAgentRequest(agent: RunnerAgent, prompt: string, channelId: string): unknown {
+export function buildAgentRequest(
+  agent: RunnerAgent,
+  prompt: string,
+  channelId: string,
+  idempotencyKey?: string,
+): unknown {
   return {
+    // Lossless-work bylaw (Dec 17, 2026): the endpoint dedupes on this
+    // key, so resuming a dispatch whose reply was lost with a killed
+    // runner returns the stored reply instead of re-running tool side
+    // effects. Absent for callers that predate the ledger.
+    ...(idempotencyKey ? { idempotencyKey } : {}),
     agent: {
       id: agent.id,
       name: agent.name,
@@ -647,6 +729,8 @@ export function parseAgentReply(payload: unknown): string {
 export interface DispatchOptions {
   /** Per-request timeout in milliseconds (default 600s). */
   timeoutMs?: number;
+  /** Idempotency key for this logical dispatch (see InFlightDispatch). */
+  idempotencyKey?: string;
 }
 
 /** Default per-dispatch timeout: the agent loop runs up to ~10 min for a
@@ -721,7 +805,7 @@ export async function dispatchPromptToAgent(
   try {
     const res = await postJson(
       agent.endpointUrl,
-      JSON.stringify(buildAgentRequest(agent, prompt, channelId)),
+      JSON.stringify(buildAgentRequest(agent, prompt, channelId, options.idempotencyKey)),
       controller.signal,
     );
     if (res.status < 200 || res.status >= 300) {
@@ -1794,7 +1878,9 @@ function trailingFailedRuns(
   stage: JobStage,
 ): { consecutive: number; lastError: string; runIds: string[] } {
   const stageRuns = runs
-    .filter((r) => r.stage === stage)
+    // Interruptions (orphaned / dispatch-timeout) are not failures of the
+    // work and must not burn the stuck-job attempt count.
+    .filter((r) => r.stage === stage && r.failureReason !== 'orphaned' && r.failureReason !== 'dispatch-timeout')
     .sort((a, b) => a.startedAt - b.startedAt);
   let consecutive = 0;
   const runIds: string[] = [];
@@ -1852,7 +1938,12 @@ export function collectNeedCandidates(state: RunnerState, nowMs: number): NeedCa
     if (stuckJobIds.has(job.id)) continue;
     for (const plan of job.stages) {
       const failed = job.runs.filter(
-        (r) => r.stage === plan.stage && r.status === 'failed' && nowMs - r.startedAt <= RECURRING_PAIN_WINDOW_MS,
+        (r) =>
+          r.stage === plan.stage &&
+          r.status === 'failed' &&
+          r.failureReason !== 'orphaned' &&
+          r.failureReason !== 'dispatch-timeout' &&
+          nowMs - r.startedAt <= RECURRING_PAIN_WINDOW_MS,
       );
       const byError = new Map<string, { count: number; sample: string }>();
       for (const run of failed) {
@@ -1952,7 +2043,7 @@ export function writeNeedFile(needsDir: string, candidate: NeedCandidate, nowMs:
     name = `${slug}-${n}.json`;
     n += 1;
   }
-  writeFileSync(
+  writeFileDurableSync(
     join(needsDir, name),
     `${JSON.stringify(
       {
@@ -1964,7 +2055,6 @@ export function writeNeedFile(needsDir: string, candidate: NeedCandidate, nowMs:
       null,
       2,
     )}\n`,
-    'utf-8',
   );
   return name;
 }
@@ -2949,8 +3039,45 @@ export function executeAllowedCommand(
  * processDue — one tick of the headless runner
  * ------------------------------------------------------------------------- */
 
+/** Metadata processDue attaches to one dispatch for the in-flight ledger. */
+export interface DispatchMeta {
+  /** Idempotency key; generated when absent. Reused verbatim on resume. */
+  idempotencyKey?: string;
+  /** Ledger kind ('cron', 'trigger', 'mention', 'product', 'reviewer', ...). */
+  kind?: string;
+  refId?: string;
+  /**
+   * Record in the in-flight ledger so a killed runner's dispatch is
+   * resumed by the next process (default true). Product stages and
+   * Reviewer verdicts opt out: the stage run record / transient park
+   * already requeues them, and a ledger resume could only post the
+   * reply to the room without its caller context.
+   */
+  resumable?: boolean;
+  /** Resume of an existing ledger entry (same key, attempts+1). */
+  resumeEntry?: InFlightDispatch;
+}
+
+/**
+ * The pre-dispatch checkpoint did not land, so the dispatch was REFUSED
+ * before reaching the provider: dispatching uncheckpointed work is how
+ * a kill loses it. Callers must not record this as a work failure — the
+ * work never ran and stays due / dispatched for the next tick.
+ */
+export class CheckpointError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckpointError';
+  }
+}
+
 export interface RunnerDeps {
-  dispatchPrompt: (agent: RunnerAgent, prompt: string, channelId: string) => Promise<string>;
+  dispatchPrompt: (
+    agent: RunnerAgent,
+    prompt: string,
+    channelId: string,
+    meta?: DispatchMeta,
+  ) => Promise<string>;
   executeCommand: (job: ProductJob, argv: string[]) => Promise<CommandResult>;
   log: (message: string) => void;
   /**
@@ -3340,6 +3467,28 @@ export function cronInFlight(id: string): boolean {
 }
 
 /**
+ * In-flight ledger keys this process is dispatching right now, and keys
+ * it already settled. Ticks overlap: a later tick loading state from
+ * disk can see a ledger entry whose dispatch is still running in an
+ * earlier tick (active), or whose outcome was recorded but whose entry
+ * removal has not checkpointed yet (settled). Neither is an orphan —
+ * only an entry in neither set belongs to a dead process and resumes.
+ * The settled set is bounded FIFO; keys are unique per logical dispatch.
+ */
+const activeDispatchKeys = new Set<string>();
+const settledDispatchKeys = new Set<string>();
+const MAX_SETTLED_KEYS = 2000;
+function settleDispatchKey(key: string): void {
+  settledDispatchKeys.add(key);
+  if (settledDispatchKeys.size > MAX_SETTLED_KEYS) {
+    const oldest = settledDispatchKeys.values().next().value;
+    if (oldest !== undefined) settledDispatchKeys.delete(oldest);
+  }
+}
+/** Cap on resumes of one ledger entry before it is parked visibly. */
+export const MAX_DISPATCH_ATTEMPTS = 5;
+
+/**
  * Orchestrator mention fan-out: at most 2 mentioned agents assigned
  * per Orchestrator run per tick (was up to 8 — Nov 27, 2026 fleet
  * slowdown). Each mention costs up to 3 gated dispatches (Prompt
@@ -3443,6 +3592,25 @@ export async function processDue(
       deps.log(`checkpoint save FAILED: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
+  /**
+   * Pre-dispatch checkpoint (lossless-work bylaw, Dec 17, 2026): the
+   * in-flight ledger entry — and every state change that led to this
+   * dispatch (cron/trigger lastRunAt, the 'dispatched' stage run) — must
+   * be ON DISK before the provider is called, or a kill mid-dispatch
+   * loses the work with no record it ever started. Unlike the
+   * best-effort outcome checkpoint, a failure here REFUSES the dispatch
+   * (CheckpointError): uncheckpointed work is never sent.
+   */
+  const checkpointStrict = async (): Promise<void> => {
+    if (!deps.onCheckpoint) return;
+    try {
+      await deps.onCheckpoint(state);
+    } catch (err) {
+      throw new CheckpointError(
+        `pre-dispatch checkpoint failed, dispatch refused before provider call: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
   const agentById = new Map(state.agents.map((a) => [a.id, a]));
 
   // Heavy hours are a backlog, not a clock: assess the due product
@@ -3505,24 +3673,144 @@ export async function processDue(
   // only matters when a gap is configured (gap-0 callers — tests, the
   // in-tab runner — never wait on it).
   const minGapMs = deps.minDispatchGapMs ?? 0;
-  const dispatch = async (agent: RunnerAgent, prompt: string, channelId: string): Promise<string> => {
+  const dispatch = async (
+    agent: RunnerAgent,
+    prompt: string,
+    channelId: string,
+    meta: DispatchMeta = {},
+  ): Promise<string> => {
     const slot = await acquireDispatchSlot(minGapMs, deps.log, agent.name);
+    // Context composition (teamz #30): a Build Room dispatch carries
+    // the room's recent messages in its prompt — retrieval from state
+    // the runner already holds, not a re-read the agent pays for.
+    // A resume replays the exact prompt that was checkpointed, room
+    // context included, under the same idempotency key.
+    const sentPrompt = meta.resumeEntry
+      ? meta.resumeEntry.prompt
+      : withRoomContext(prompt, channelId, state.channelMessages);
+    const key = meta.resumeEntry?.key ?? meta.idempotencyKey ?? uid('dispatch');
+    const resumable = meta.resumable !== false;
+    if (resumable) {
+      const entry: InFlightDispatch = meta.resumeEntry
+        ? { ...meta.resumeEntry, attempts: meta.resumeEntry.attempts + 1, startedAt: Date.now() }
+        : {
+            key,
+            kind: meta.kind ?? 'dispatch',
+            ...(meta.refId ? { refId: meta.refId } : {}),
+            agentId: agent.id,
+            channelId,
+            prompt: sentPrompt,
+            startedAt: Date.now(),
+            attempts: 1,
+          };
+      state.inFlightDispatches = [
+        ...(state.inFlightDispatches ?? []).filter((e) => e.key !== key),
+        entry,
+      ];
+    }
+    activeDispatchKeys.add(key);
     try {
-      // Context composition (teamz #30): a Build Room dispatch carries
-      // the room's recent messages in its prompt — retrieval from state
-      // the runner already holds, not a re-read the agent pays for.
-      return await deps.dispatchPrompt(agent, withRoomContext(prompt, channelId, state.channelMessages), channelId);
+      // Checkpoint BEFORE the provider call, strictly: the ledger entry
+      // and the state changes behind this dispatch must survive a kill
+      // during the call. A failed checkpoint refuses the dispatch.
+      await checkpointStrict();
+      return await deps.dispatchPrompt(agent, sentPrompt, channelId, { ...meta, idempotencyKey: key });
     } finally {
+      activeDispatchKeys.delete(key);
+      settleDispatchKey(key);
+      if (resumable) {
+        // Remove the ledger entry in memory only. The removal reaches
+        // disk at the caller's outcome checkpoint, together with the
+        // outcome record — checkpointing the removal here, before the
+        // caller records the reply, would lose a completed dispatch
+        // killed in between. If that checkpoint never lands, the entry
+        // resumes under the same idempotency key and the endpoint
+        // returns its stored reply instead of re-running side effects.
+        state.inFlightDispatches = (state.inFlightDispatches ?? []).filter((e) => e.key !== key);
+      }
       releaseDispatchSlot(slot);
-      // Checkpoint after EVERY dispatch: the dispatch's own state
-      // updates (lastRunAt set before the call, the run recorded as
-      // 'dispatched' before a product stage runs) are on disk before
-      // the next dispatch starts, so a tick killed mid-flight loses
-      // at most this dispatch's outcome record — never the dispatch
-      // itself. The outcome record lands at the next checkpoint.
-      await checkpoint();
     }
   };
+
+  // Resume orphaned ledger entries (lossless-work bylaw, Dec 17, 2026):
+  // entries this process neither dispatched nor settled belong to a
+  // process that died mid-dispatch. Re-dispatch each under its original
+  // idempotency key with attempts+1 and record the reply in its
+  // channel, so the work completes instead of vanishing. Runs before
+  // new work in both tick halves; the active-key claim (synchronous,
+  // before any await) stops overlapping ticks resuming the same entry.
+  {
+    const orphans = (state.inFlightDispatches ?? []).filter(
+      (e) => !activeDispatchKeys.has(e.key) && !settledDispatchKeys.has(e.key),
+    );
+    for (const entry of orphans) {
+      if (activeDispatchKeys.has(entry.key) || settledDispatchKeys.has(entry.key)) continue;
+      const agent = agentById.get(entry.agentId);
+      if (!agent || entry.attempts >= MAX_DISPATCH_ATTEMPTS) {
+        const reason = !agent
+          ? `agent ${entry.agentId} no longer exists`
+          : `attempt cap (${MAX_DISPATCH_ATTEMPTS}) reached after repeated interruptions`;
+        state.inFlightDispatches = (state.inFlightDispatches ?? []).filter((e) => e.key !== entry.key);
+        settleDispatchKey(entry.key);
+        recordChannelMessage(state, {
+          channelId: entry.channelId,
+          agentId: entry.agentId,
+          agentName: agent?.name ?? entry.agentId,
+          kind: 'gate',
+          text: `Interrupted ${entry.kind} dispatch could not resume: ${reason}. Original prompt: ${entry.prompt.slice(0, 500)}`,
+        });
+        emit(`resume ${entry.kind} dispatch ${entry.key}: PARKED — ${reason}`);
+        await checkpoint();
+        continue;
+      }
+      emit(
+        `resume ${entry.kind} dispatch ${entry.key} → ${agent.name}: attempt ${entry.attempts + 1} (previous runner died mid-dispatch)`,
+      );
+      try {
+        const reply = await dispatch(agent, entry.prompt, entry.channelId, {
+          kind: entry.kind,
+          refId: entry.refId,
+          resumeEntry: entry,
+        });
+        recordChannelMessage(state, {
+          channelId: entry.channelId,
+          agentId: agent.id,
+          agentName: agent.name,
+          kind: 'resend',
+          text: reply,
+        });
+        if (entry.kind === 'cron' && entry.refId) {
+          state.cronJobs = state.cronJobs.map((j) =>
+            j.id === entry.refId
+              ? recordCronRun(j, { ts: Date.now(), ok: true, detail: `resumed after interruption: ${reply.slice(0, 160)}` })
+              : j,
+          );
+        }
+        emit(`resume ${entry.kind} dispatch ${entry.key}: ok — ${reply.slice(0, 120)}`);
+      } catch (err) {
+        if (err instanceof CheckpointError) {
+          // Never reached the provider: the entry stays for a later
+          // tick (dispatch() removed it in memory; put it back).
+          state.inFlightDispatches = [
+            ...(state.inFlightDispatches ?? []).filter((e) => e.key !== entry.key),
+            entry,
+          ];
+          settledDispatchKeys.delete(entry.key);
+          emit(`resume ${entry.kind} dispatch ${entry.key}: checkpoint failed, kept for next tick`);
+        } else {
+          recordChannelMessage(state, {
+            channelId: entry.channelId,
+            agentId: agent.id,
+            agentName: agent.name,
+            kind: 'gate',
+            text: `Resumed ${entry.kind} dispatch FAILED: ${err instanceof Error ? err.message : String(err)}. Original prompt: ${entry.prompt.slice(0, 500)}`,
+          });
+          emit(`resume ${entry.kind} dispatch ${entry.key}: FAILED ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      await checkpoint();
+    }
+  }
 
   // Playto suggestions (advisory only): pending suggestions from the
   // founder's Chief of Staff ride along on Reviewer dispatches, framed
@@ -3550,7 +3838,7 @@ export async function processDue(
     const pending = await getPendingSuggestions();
     const fullPrompt =
       pending.length > 0 ? `${prompt}\n\n${formatPlaytoSuggestions(pending)}` : prompt;
-    const reply = await dispatch(reviewer, fullPrompt, channelId);
+    const reply = await dispatch(reviewer, fullPrompt, channelId, { kind: 'reviewer', resumable: false });
     if (pending.length > 0 && deps.acknowledgePlaytoSuggestions) {
       try {
         await deps.acknowledgePlaytoSuggestions(pending.map((s) => s.ts));
@@ -3589,10 +3877,19 @@ export async function processDue(
       continue;
     }
     try {
-      const reply = await dispatch(agent, trigger.prompt, trigger.channelId);
+      const reply = await dispatch(agent, trigger.prompt, trigger.channelId, { kind: 'trigger', refId: trigger.id });
       emit(`trigger → ${agent.name} in ${trigger.channelId}: ${reply.slice(0, 120)}`);
     } catch (err) {
-      emit(`trigger → ${agent.name}: FAILED ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof CheckpointError) {
+        // Never reached the provider: restore lastRunAt so the trigger
+        // stays due instead of burning its slot on a disk failure.
+        state.triggers = state.triggers.map((t) =>
+          t.id === trigger.id ? { ...t, lastRunAt: trigger.lastRunAt } : t,
+        );
+        emit(`trigger → ${agent.name}: REFUSED (checkpoint failed) — stays due`);
+      } else {
+        emit(`trigger → ${agent.name}: FAILED ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     // The trigger's lastRunAt is already on disk (checkpoint in
     // `dispatch`); this saves the outcome line with it.
@@ -3662,7 +3959,7 @@ export async function processDue(
     cronsInFlight.add(cron.id);
     try {
       cronsDispatched += 1;
-      const reply = await dispatch(agent, cron.target, cron.channelId);
+      const reply = await dispatch(agent, cron.target, cron.channelId, { kind: 'cron', refId: cron.id });
       const updated = recordCronRun(
         { ...cron, lastRunAt: nowMs },
         { ts: nowMs, ok: true, detail: reply.slice(0, 200) },
@@ -3743,7 +4040,7 @@ export async function processDue(
           const finalTarget = gated.agentId ? (agentById.get(gated.agentId) ?? target) : target;
           for (const prompt of gated.prompts ?? [gated.prompt ?? draft]) {
             try {
-              const targetReply = await dispatch(finalTarget, prompt, cron.channelId);
+              const targetReply = await dispatch(finalTarget, prompt, cron.channelId, { kind: 'mention', refId: cron.id });
               recordChannelMessage(state, {
                 channelId: cron.channelId,
                 agentId: finalTarget.id,
@@ -3766,12 +4063,21 @@ export async function processDue(
       // so a tick killed before the next dispatch keeps it.
       await checkpoint();
     } catch (err) {
-      const updated = recordCronRun(
-        { ...cron, lastRunAt: nowMs },
-        { ts: nowMs, ok: false, detail: err instanceof Error ? err.message : String(err) },
-      );
-      state.cronJobs = state.cronJobs.map((j) => (j.id === cron.id ? updated : j));
-      emit(`cron ${cron.name}: FAILED ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof CheckpointError) {
+        // Never reached the provider: restore lastRunAt so the cron
+        // stays due instead of burning its slot on a disk failure.
+        state.cronJobs = state.cronJobs.map((j) =>
+          j.id === cron.id ? { ...j, lastRunAt: cron.lastRunAt } : j,
+        );
+        emit(`cron ${cron.name}: REFUSED (checkpoint failed) — stays due`);
+      } else {
+        const updated = recordCronRun(
+          { ...cron, lastRunAt: nowMs },
+          { ts: nowMs, ok: false, detail: err instanceof Error ? err.message : String(err) },
+        );
+        state.cronJobs = state.cronJobs.map((j) => (j.id === cron.id ? updated : j));
+        emit(`cron ${cron.name}: FAILED ${err instanceof Error ? err.message : String(err)}`);
+      }
       await checkpoint();
     } finally {
       cronsInFlight.delete(cron.id);
@@ -4692,7 +4998,12 @@ export async function processDue(
       return;
     }
     try {
-      const reply = await dispatch(agent, started.run.prompt, job.channelId);
+      const reply = await dispatch(agent, started.run.prompt, job.channelId, {
+        kind: 'product',
+        refId: job.id,
+        resumable: false,
+        idempotencyKey: started.run.idempotencyKey ?? started.run.id,
+      });
       // Jesse's rule (Dec 4 2026): a job must not pass implement
       // without implementing. Check the staged patch BEFORE recording
       // the run ok — an implement reply with no patch file (and no
@@ -4731,6 +5042,13 @@ export async function processDue(
         );
       }
     } catch (err) {
+      if (err instanceof CheckpointError) {
+        // Never reached the provider: leave the run 'dispatched' so
+        // orphan reaping requeues it (attempt preserved) once the disk
+        // is back, instead of recording a failure and parking the job.
+        emit(`job ${job.name} / ${plan.stage}: REFUSED (checkpoint failed) — run left dispatched for requeue`);
+        return;
+      }
       const { job: nextJob } = completeStageRun(
         started.job,
         started.run.id,

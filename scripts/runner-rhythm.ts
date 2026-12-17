@@ -40,6 +40,15 @@ export const APPROVAL_TTL_MS = 12 * 60 * 60 * 1000;
 /** A job parked behind a denial this long is reported (never auto-resumed: a denial is terminal). */
 export const PARKED_DENIED_REPORT_MS = 48 * 60 * 60 * 1000;
 
+/**
+ * How many times one logical stage attempt may be interrupted (runner
+ * killed mid-dispatch) before the job is parked instead of requeued.
+ * Attempt preservation makes the count real; this cap stops a kill-loop
+ * (crash on every dispatch of the same stage) from burning provider
+ * calls forever. Parked is visible and resumable — never dropped.
+ */
+export const MAX_ORPHAN_ATTEMPTS = 5;
+
 const minutes = (ms: number): number => Math.round(ms / 60000);
 
 /**
@@ -64,17 +73,37 @@ export function reapOrphanedRuns(
       const done = completeStageRun(
         current,
         run.id,
-        `orphaned: still "dispatched" after ${minutes(ageMs)} min — the runner that started it is gone; failed so the stage retries`,
+        `orphaned: still "dispatched" after ${minutes(ageMs)} min — the runner that started it is gone; requeued so the stage resumes (attempt ${(run.attempts ?? 1) + 1}, same idempotency key)`,
         false,
         state.approvals,
         nowMs,
       );
-      state.jobs = state.jobs.map((j) => (j.id === job.id ? done.job : j));
+      // Lossless requeue (Dec 17, 2026): an interruption is not a failure
+      // of the work. Mark the machine-readable cause (so attempt-burning
+      // counters can exclude it), and make the job due IMMEDIATELY —
+      // startStage advanced lastRunAt, so without this an interval/cron
+      // job would sit out its whole schedule before retrying, which is
+      // the interrupted work effectively lost. lastRunAt 0 is due under
+      // both the interval rule and the cron catch-up rule. Past the
+      // attempt cap the job parks (paused, visible) instead of looping.
+      const attempts = run.attempts ?? 1;
+      const capped = attempts >= MAX_ORPHAN_ATTEMPTS;
+      const requeued = {
+        ...done.job,
+        runs: done.job.runs.map((r) =>
+          r.id === run.id ? { ...r, failureReason: 'orphaned' as const } : r,
+        ),
+        lastRunAt: 0,
+        ...(capped && done.job.status === 'active' ? { status: 'paused' as const } : {}),
+      };
+      state.jobs = state.jobs.map((j) => (j.id === job.id ? requeued : j));
       state.approvals = done.approvals;
       events.push({
         type: 'run_reaped',
-        line: `job ${job.name} / ${run.stage}: orphaned run reaped after ${minutes(ageMs)} min — the stage will retry`,
-        fields: { jobId: job.id, job: job.name, stage: run.stage, runId: run.id, ageMin: minutes(ageMs) },
+        line: capped
+          ? `job ${job.name} / ${run.stage}: orphaned run reaped after ${minutes(ageMs)} min — attempt cap (${MAX_ORPHAN_ATTEMPTS}) reached, job parked for a human instead of requeueing`
+          : `job ${job.name} / ${run.stage}: orphaned run reaped after ${minutes(ageMs)} min — requeued due immediately, attempt ${attempts + 1}`,
+        fields: { jobId: job.id, job: job.name, stage: run.stage, runId: run.id, ageMin: minutes(ageMs), attempts, capped },
       });
     }
   }

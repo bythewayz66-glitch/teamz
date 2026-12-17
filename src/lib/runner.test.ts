@@ -494,8 +494,10 @@ describe('processDue — one headless tick', () => {
     // by reloading the LAST checkpoint written before the second
     // dispatch started, i.e. exactly what would be on disk if the
     // process had died mid-dispatch. The completed first dispatch must
-    // already be there; the in-flight second one must be absent (still
-    // due, so it retries — never lost, never duplicated).
+    // already be there; the in-flight second one must be in the
+    // in-flight ledger (checkpointed BEFORE its provider call), so the
+    // next process resumes it under the same idempotency key — never
+    // lost, never duplicated (lossless-work bylaw, Dec 17, 2026).
     const state = emptyRunnerState();
     state.agents = [
       { id: 'agent-atlas', name: 'Atlas', endpointUrl: 'http://127.0.0.1:9/chat', model: 'test', systemPrompt: '' },
@@ -565,9 +567,17 @@ describe('processDue — one headless tick', () => {
       expect(reloaded.cronJobs[0].runs[0].ok).toBe(true);
       expect(reloaded.cronJobs[0].runs[0].detail).toContain('reply one');
       expect(reloaded.channelMessages.some((m) => m.kind === 'cron' && m.text === 'reply one')).toBe(true);
-      // The in-flight dispatch left nothing behind: still due, no run.
-      expect(reloaded.cronJobs[1].lastRunAt).toBeNull();
+      // The in-flight dispatch is ledgered before its provider call:
+      // lastRunAt advanced, no run record yet, and a resumable entry
+      // carrying the exact prompt and idempotency key.
+      expect(reloaded.cronJobs[1].lastRunAt).toBe(new Date(2026, 10, 25, 7, 0).getTime());
       expect(reloaded.cronJobs[1].runs).toHaveLength(0);
+      const entry = reloaded.inFlightDispatches.find((e) => e.refId === 'cron-2');
+      expect(entry).toBeTruthy();
+      expect(entry!.kind).toBe('cron');
+      expect(entry!.prompt).toContain('Second prompt.');
+      expect(entry!.attempts).toBe(1);
+      expect(entry!.key).toBeTruthy();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

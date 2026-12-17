@@ -30,6 +30,7 @@ GET  /rooms/{room}/export         transcript as markdown deliverable
 from __future__ import annotations
 
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -71,7 +72,7 @@ def create_app(
     settings = get_settings()
     registry = registry or ProviderRegistry()
     router = router or Router(registry)
-    ledger = ledger or UsageLedger()
+    ledger = ledger or UsageLedger(path=os.environ.get("TEAMZ_USAGE_LEDGER_PATH") or None)
     keys = keys or ApiKeyStore(default_rpm=settings.rate_limit_rpm)
     # First-key bootstrap: the store is in-memory, so without an env-seeded
     # key the /keys routes (gated below) could never mint the first key

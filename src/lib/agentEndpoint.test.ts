@@ -80,6 +80,7 @@ process.env.PROVIDER_REGISTRY_PATH = join(dir, 'providers.json');
 process.env.REASSIGNMENTS_PATH = join(dir, 'reassignments.json');
 process.env.RATE_LIMIT_EVENTS_PATH = join(dir, 'rate-limit-events.jsonl');
 process.env.USAGE_FILE_PATH = join(dir, 'usage-daily.json');
+process.env.CHAT_DEDUPE_PATH = join(dir, 'chat-dedupe.json');
 
 // Toolchest fixture bridge: a tiny stand-in for /opt/teamz-agent/toolchest.py
 // with the same CLI (search <query> [domain] / call <tool>, args JSON on
@@ -964,6 +965,68 @@ describe('usage tracking (Jesse, Nov 26, 2026 — exact daily totals, not estima
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('a repeated /chat idempotency key returns the stored reply without a second upstream call', async () => {
+    const payload = JSON.stringify({
+      choices: [{ message: { content: '{"action":"final","final":"done once"}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    });
+    const realFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    const fetchMock = vi.fn(async (url: string, init?: unknown) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return realFetch(url, init as RequestInit);
+      upstreamCalls += 1;
+      return { ok: true, status: 200, text: async () => payload, json: async () => JSON.parse(payload) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    // Own provider id: the pollinations spacing queue (50s) would
+    // otherwise stall this test behind the usage test's dispatch.
+    const registryPath = process.env.PROVIDER_REGISTRY_PATH as string;
+    const priorRegistry = existsSync(registryPath) ? readFileSync(registryPath, 'utf-8') : null;
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        providers: [{ id: 'dedupe-provider', name: 'Dedupe', model: 'test-model', baseUrl: 'https://example.com/v1/chat/completions', keyEnv: null }],
+        validationLog: [],
+      }),
+      'utf-8',
+    );
+    const { server } = endpoint;
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const send = () =>
+        fetch(`http://127.0.0.1:${port}/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            idempotencyKey: 'dispatch-test-key-1',
+            agent: { id: 'agent-dedupe-test', name: 'Dedupe Test', provider: 'dedupe-provider', model: 'test-model', systemPrompt: 'You are Dedupe Test.' },
+            messages: [{ role: 'user', content: 'Do the thing.' }],
+            channel: { id: 'conv-build-room' },
+          }),
+        });
+      const first = await (await send()).json();
+      expect(first.reply).toBe('done once');
+      const callsAfterFirst = upstreamCalls;
+      expect(callsAfterFirst).toBeGreaterThan(0);
+      // The runner was killed before recording the reply and resumes
+      // under the same key: stored reply, zero new upstream/tool work.
+      const second = await (await send()).json();
+      expect(second.reply).toBe('done once');
+      expect(second.deduped).toBe(true);
+      expect(upstreamCalls).toBe(callsAfterFirst);
+      const stored = endpoint.chatDedupeGet('dispatch-test-key-1');
+      expect(stored.status).toBe('done');
+      expect(stored.reply).toBe('done once');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      vi.unstubAllGlobals();
+      if (priorRegistry !== null) writeFileSync(registryPath, priorRegistry, 'utf-8');
+      else rmSync(registryPath, { force: true });
     }
   });
 });

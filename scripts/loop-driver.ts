@@ -191,11 +191,11 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { writeFileDurableSync } from './durable-write';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseDeployRecord, type DeployRecord } from './loop-records';
@@ -855,13 +855,9 @@ export function loadState(stateDir: string): LoopState {
   return state;
 }
 
-/** Atomic write: temp file in the same directory, then rename. */
+/** Atomic + durable write: unique temp + fsync + rename + dir fsync. */
 export function saveState(stateDir: string, state: LoopState): void {
-  mkdirSync(stateDir, { recursive: true });
-  const path = join(stateDir, 'state.json');
-  const tmp = join(stateDir, `.state.json.tmp.${process.pid}`);
-  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf-8');
-  renameSync(tmp, path);
+  writeFileDurableSync(join(stateDir, 'state.json'), `${JSON.stringify(state, null, 2)}\n`);
 }
 
 function readJsonDir<T>(
@@ -1248,11 +1244,9 @@ export function consumeNeedFile(
   const doneDir = join(needsDir, 'done');
   mkdirSync(doneDir, { recursive: true });
   const donePath = join(doneDir, record.file);
-  writeFileSync(
-    donePath,
-    `${JSON.stringify({ ...record.need, dream_id: dreamId }, null, 2)}\n`,
-    'utf-8',
-  );
+  // Durable before the original is removed: a kill between the two
+  // must not resurrect the need for a duplicate seed.
+  writeFileDurableSync(donePath, `${JSON.stringify({ ...record.need, dream_id: dreamId }, null, 2)}\n`);
   rmSync(join(needsDir, record.file), { force: true });
 }
 
@@ -1486,9 +1480,7 @@ export async function applyRunnerEdits(
   const writeState =
     options.writeState ??
     ((text: string) => {
-      const tmp = `${statePath}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmp, text, 'utf-8');
-      renameSync(tmp, statePath);
+      writeFileDurableSync(statePath, text);
     });
   const backupPath = `${statePath}.bak-${Date.now()}`;
   const backupState =

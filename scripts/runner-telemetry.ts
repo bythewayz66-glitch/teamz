@@ -9,7 +9,8 @@
  * megabyte a month.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileDurableSync } from './durable-write';
 import { dirname } from 'node:path';
 
 export interface Telemetry {
@@ -25,7 +26,7 @@ export function makeTelemetry(path: string, onError?: (message: string) => void)
   return {
     emit(event, fields = {}) {
       try {
-        appendFileSync(path, JSON.stringify({ ts: new Date().toISOString(), event, ...fields }) + '\n', 'utf-8');
+        appendFileDurableSync(path, JSON.stringify({ ts: new Date().toISOString(), event, ...fields }) + '\n');
       } catch (err) {
         onError?.(`telemetry write failed (${path}): ${err instanceof Error ? err.message : String(err)}`);
       }

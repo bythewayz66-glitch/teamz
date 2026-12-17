@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -56,11 +59,60 @@ def cost_usd(provider: str, model: str, prompt_tokens: int, completion_tokens: i
 
 
 class UsageLedger:
-    """In-memory, bounded ledger of every routed request."""
+    """Bounded ledger of every routed request.
 
-    def __init__(self, max_records: int = 5000) -> None:
+    With ``path`` set, each record is appended to a JSONL file and
+    fsynced before ``record`` returns, and existing rows are reloaded
+    on construction — usage survives restart/power loss instead of
+    resetting to zero (lossless-work bylaw, Dec 17, 2026). Without a
+    path it stays in-memory (tests, ephemeral runs). A torn final line
+    (kill mid-append) is skipped on load, never fatal.
+    """
+
+    def __init__(self, max_records: int = 5000, path: str | Path | None = None) -> None:
         self._records: list[UsageRecord] = []
         self.max_records = max_records
+        self.path = Path(path) if path else None
+        if self.path is not None:
+            self._load()
+
+    def _load(self) -> None:
+        assert self.path is not None
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                self._records.append(
+                    UsageRecord(
+                        ts=float(row["ts"]),
+                        provider=str(row["provider"]),
+                        model=str(row["model"]),
+                        prompt_tokens=int(row["promptTokens"]),
+                        completion_tokens=int(row["completionTokens"]),
+                        cost_usd=float(row["costUsd"]),
+                        latency_ms=int(row["latencyMs"]),
+                        ok=bool(row["ok"]),
+                        conversation_id=row.get("conversationId"),
+                        api_key_id=row.get("apiKeyId"),
+                    )
+                )
+            except (ValueError, KeyError, TypeError):
+                continue  # torn/corrupt line: skip, keep the rest
+        self._records = self._records[-self.max_records :]
+
+    def _append_durable(self, rec: UsageRecord) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec.as_dict()) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     def record(
         self,
@@ -88,6 +140,7 @@ class UsageLedger:
             conversation_id=conversation_id,
             api_key_id=api_key_id,
         )
+        self._append_durable(rec)
         self._records.append(rec)
         if len(self._records) > self.max_records:
             self._records = self._records[-self.max_records :]
@@ -98,6 +151,11 @@ class UsageLedger:
 
     def reset(self) -> None:
         self._records.clear()
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "w", encoding="utf-8") as fh:
+                fh.flush()
+                os.fsync(fh.fileno())
 
     def summary(self, since: float | None = None) -> dict[str, Any]:
         rows = [r for r in self._records if since is None or r.ts >= since]

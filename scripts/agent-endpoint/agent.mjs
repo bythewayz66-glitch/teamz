@@ -170,7 +170,7 @@
  * request — the failed request is never silently dropped.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -199,6 +199,11 @@ const RATE_LIMIT_EVENTS_PATH =
 // JSON object keyed by UTC date, written atomically, best-effort only.
 const USAGE_FILE_PATH =
   process.env.USAGE_FILE_PATH ?? '/var/lib/teamz-agent/usage-daily.json';
+// /chat idempotency + progress checkpoint store (lossless-work bylaw,
+// Dec 17, 2026): one entry per dispatch idempotency key — in-flight
+// progress (tool steps) while running, the stored reply once done.
+const CHAT_DEDUPE_PATH =
+  process.env.CHAT_DEDUPE_PATH ?? '/var/lib/teamz-agent/chat-dedupe.json';
 // The mem20 checkout the runner works on, and the patch staging area.
 // repo_read reads files under MEM20_ROOT; stage_patch writes patch JSON
 // (never repo files) under PATCH_DIR. The privileged push script
@@ -219,6 +224,49 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Accept',
 };
+
+/* --- Durable writes (lossless-work bylaw, Dec 17, 2026). ---
+ * This file deploys standalone, so it carries its own copy of
+ * scripts/durable-write.ts: unique temp file (the old fixed
+ * `${path}.tmp` collided with the runner's writer of the same
+ * state.json) + fsync + rename + directory fsync. Rename alone is
+ * atomic against a process kill but not durable against power loss. */
+let durableTmpCounter = 0;
+function writeFileDurableSync(path, data) {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  durableTmpCounter += 1;
+  const tmp = `${path}.tmp-${process.pid}-${durableTmpCounter}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const fd = openSync(tmp, 'w');
+    try {
+      writeSync(fd, data, null, 'utf-8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw err;
+  }
+  try {
+    const dfd = openSync(dir, 'r');
+    try { fsyncSync(dfd); } finally { closeSync(dfd); }
+  } catch (err) {
+    if (err?.code !== 'EINVAL' && err?.code !== 'ENOTSUP' && err?.code !== 'EISDIR') throw err;
+  }
+}
+function appendFileDurableSync(path, line) {
+  mkdirSync(dirname(path), { recursive: true });
+  const fd = openSync(path, 'a');
+  try {
+    writeSync(fd, line, null, 'utf-8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /* --- Upstream: anonymous by default, keyed when a key is present. --- */
 const POLLINATIONS_API_KEY = (process.env.POLLINATIONS_API_KEY ?? '').trim();
@@ -320,10 +368,7 @@ function loadRegistry() {
 }
 
 function saveRegistry(registry) {
-  mkdirSync(dirname(PROVIDER_REGISTRY_PATH), { recursive: true });
-  const tmp = `${PROVIDER_REGISTRY_PATH}.tmp`;
-  writeFileSync(tmp, JSON.stringify(registry, null, 2) + '\n', 'utf-8');
-  renameSync(tmp, PROVIDER_REGISTRY_PATH);
+  writeFileDurableSync(PROVIDER_REGISTRY_PATH, JSON.stringify(registry, null, 2) + '\n');
 }
 
 function recordValidation(registry, candidate, ok, reason) {
@@ -438,9 +483,7 @@ function loadRunnerStateJson() {
 }
 
 function saveRunnerStateJson(state) {
-  const tmp = `${RUNNER_STATE_PATH}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf-8');
-  renameSync(tmp, RUNNER_STATE_PATH);
+  writeFileDurableSync(RUNNER_STATE_PATH, JSON.stringify(state, null, 2) + '\n');
 }
 
 function loadReassignments() {
@@ -454,10 +497,7 @@ function loadReassignments() {
 }
 
 function saveReassignments(list) {
-  mkdirSync(dirname(REASSIGNMENTS_PATH), { recursive: true });
-  const tmp = `${REASSIGNMENTS_PATH}.tmp`;
-  writeFileSync(tmp, JSON.stringify(list, null, 2) + '\n', 'utf-8');
-  renameSync(tmp, REASSIGNMENTS_PATH);
+  writeFileDurableSync(REASSIGNMENTS_PATH, JSON.stringify(list, null, 2) + '\n');
 }
 
 /**
@@ -538,8 +578,7 @@ function recordRateLimitEvent(event) {
     return false;
   }
   try {
-    mkdirSync(dirname(RATE_LIMIT_EVENTS_PATH), { recursive: true });
-    appendFileSync(RATE_LIMIT_EVENTS_PATH, JSON.stringify(event) + '\n', 'utf-8');
+    appendFileDurableSync(RATE_LIMIT_EVENTS_PATH, JSON.stringify(event) + '\n');
     return true;
   } catch (err) {
     log(`rate-limit event NOT recorded: ${err instanceof Error ? err.message : String(err)}`);
@@ -1631,11 +1670,8 @@ export function runStagePatch(args) {
     message: message.trim(),
     stagedAt: new Date().toISOString(),
   };
-  mkdirSync(PATCH_DIR, { recursive: true });
   const path = `${PATCH_DIR}/${jobId}.json`;
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(patch, null, 2) + '\n', 'utf-8');
-  renameSync(tmp, path);
+  writeFileDurableSync(path, JSON.stringify(patch, null, 2) + '\n');
   const added = newText.split('\n').length;
   const removed = oldText.split('\n').length;
   log(`patch staged: job=${jobId} file=${resolved.rel} (${removed}→${added} lines)`);
@@ -6026,6 +6062,7 @@ export async function runToolLoop(propose, opts = {}) {
       }
       observations.push(`[brain error] ${message}`);
       steps.push({ index: i, action: 'unknown', output: `[brain error] ${message}`, ok: false });
+      try { opts.onStep?.(steps); } catch { /* checkpoint never breaks the loop */ }
       log(`tool loop: propose failed at iteration ${i}: ${message}`);
       if (Date.now() > deadline - 9000) {
         stoppedForDeadline = true;
@@ -6078,6 +6115,7 @@ export async function runToolLoop(propose, opts = {}) {
       const refusal = `[tool ${action.tool}] not permitted for this agent (allowed: ${allowed})`;
       observations.push(refusal);
       steps.push({ index: i, action: 'tool', tool: action.tool, output: refusal, ok: false });
+      try { opts.onStep?.(steps); } catch { /* checkpoint never breaks the loop */ }
       turns.push({ content, toolCalls: nativeCall ? [nativeCall] : null, observation: refusal });
       log(`tool loop: iteration ${i} tool=${action.tool} PERMISSION DENIED`);
       continue;
@@ -6087,6 +6125,7 @@ export async function runToolLoop(propose, opts = {}) {
     observations.push(observation);
     if (result.ok) lastToolObservation = observation;
     steps.push({ index: i, action: 'tool', tool: action.tool, output: result.output, ok: result.ok });
+    try { opts.onStep?.(steps); } catch { /* checkpoint never breaks the loop */ }
     turns.push({ content, toolCalls: nativeCall ? [nativeCall] : null, observation });
     log(
       `tool loop: iteration ${i} tool=${action.tool} args="${String(action.args).slice(0, 80)}" ok=${result.ok} out="${result.output.slice(0, 160).replace(/\n/g, ' ')}"`,
@@ -6468,10 +6507,7 @@ export function getUsageDay() {
 }
 
 function saveUsageDay(day) {
-  mkdirSync(dirname(USAGE_FILE_PATH), { recursive: true });
-  const tmp = `${USAGE_FILE_PATH}.tmp`;
-  writeFileSync(tmp, JSON.stringify(day, null, 2) + '\n', 'utf-8');
-  renameSync(tmp, USAGE_FILE_PATH);
+  writeFileDurableSync(USAGE_FILE_PATH, JSON.stringify(day, null, 2) + '\n');
 }
 
 /**
@@ -8667,6 +8703,64 @@ function isLocalhost(req) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
+
+/* ===========================================================================
+ * /chat idempotency + progress checkpointing (lossless-work bylaw,
+ * Dec 17, 2026).
+ *
+ * Before this, a /chat dispatch existed only in memory: kill the
+ * endpoint (or the runner, whose reply then never lands) mid-tool-loop
+ * and the whole transcript was gone, while tool side effects already
+ * performed stayed performed. The runner's resume then re-ran the
+ * prompt from scratch, duplicating those side effects.
+ *
+ * Now the runner sends an idempotency key per logical dispatch. The
+ * endpoint checkpoints progress (steps + last observation) durably as
+ * the loop runs, and stores the final reply durably BEFORE responding.
+ * A repeat of the same key returns the stored reply without touching
+ * the provider or tools; a repeat after a kill resumes with the
+ * checkpointed progress noted in the prompt. A known failure keeps its
+ * progress but may re-run under the same key. Entries are pruned to
+ * the newest 200 / 7 days. All store writes are best-effort logged —
+ * a dedupe-store failure must not break dispatch, it only reopens the
+ * duplicate window the runner's ledger still bounds.
+ * ========================================================================= */
+const CHAT_DEDUPE_MAX = 200;
+const CHAT_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const chatInFlight = new Map(); // key -> Promise<entry|null> settling with the first dispatch
+
+export function loadChatDedupe() {
+  try {
+    const parsed = JSON.parse(readFileSync(CHAT_DEDUPE_PATH, 'utf-8'));
+    return Array.isArray(parsed) ? parsed.filter((e) => e && typeof e.key === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveChatDedupe(entries) {
+  const cutoff = Date.now() - CHAT_DEDUPE_TTL_MS;
+  const kept = entries
+    .filter((e) => (e.updatedAt ?? 0) >= cutoff || e.status === 'in-flight')
+    .slice(-CHAT_DEDUPE_MAX);
+  writeFileDurableSync(CHAT_DEDUPE_PATH, JSON.stringify(kept, null, 2) + '\n');
+  return kept;
+}
+
+export function chatDedupeGet(key) {
+  return loadChatDedupe().find((e) => e.key === key) ?? null;
+}
+
+export function chatDedupePut(entry) {
+  try {
+    const entries = loadChatDedupe().filter((e) => e.key !== entry.key);
+    entries.push({ ...entry, updatedAt: Date.now() });
+    saveChatDedupe(entries);
+  } catch (err) {
+    log(`chat dedupe store FAILED for key=${entry.key}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
   if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) {
@@ -8798,6 +8892,10 @@ const server = createServer(async (req, res) => {
   let channelId = '?';
   let retainedPrompt = '';
   let providerId = 'pollinations';
+  // Idempotency (lossless-work bylaw): settled in the finally below so a
+  // concurrent duplicate waits for this dispatch instead of re-running it.
+  let idempotencyKey = null;
+  let settleInFlight = null;
   try {
     const raw = await readBody(req);
     let body;
@@ -8810,6 +8908,57 @@ const server = createServer(async (req, res) => {
     }
     agent = body?.agent ?? {};
     channelId = body?.channel?.id ?? '?';
+    idempotencyKey =
+      typeof body?.idempotencyKey === 'string' && body.idempotencyKey ? body.idempotencyKey : null;
+    if (idempotencyKey) {
+      const prior = chatDedupeGet(idempotencyKey);
+      if (prior?.status === 'done' && typeof prior.reply === 'string') {
+        // This logical dispatch already completed; its reply was lost
+        // with a killed runner. Return the stored reply — no provider
+        // call, no tool side effects repeated.
+        log(`POST /chat dedupe hit key=${idempotencyKey} agent=${agent?.name ?? '?'} — returning stored reply`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ reply: prior.reply, deduped: true, partial: prior.partial === true }));
+        return;
+      }
+      if (chatInFlight.has(idempotencyKey)) {
+        const settled = await chatInFlight.get(idempotencyKey);
+        if (settled?.status === 'done' && typeof settled.reply === 'string') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ reply: settled.reply, deduped: true, partial: settled.partial === true }));
+          return;
+        }
+        // First attempt failed known; fall through and run this one.
+      }
+      chatInFlight.set(
+        idempotencyKey,
+        new Promise((resolvePromise) => {
+          settleInFlight = resolvePromise;
+        }),
+      );
+      if (prior && (prior.steps ?? 0) > 0 && Array.isArray(body?.messages) && body.messages.length > 0) {
+        // Orphaned/failed prior attempt: its tool side effects may
+        // already have happened. Tell the model what was checkpointed
+        // so it verifies instead of blindly repeating them.
+        const last = body.messages[body.messages.length - 1];
+        if (last && typeof last.content === 'string') {
+          last.content +=
+            `\n\n[resumed dispatch: a previous attempt at this exact task was interrupted after ` +
+            `${prior.steps} tool step(s). Last checkpointed observation: ` +
+            `${String(prior.lastObservation ?? '').slice(0, 800)} ` +
+            `Verify what already took effect before repeating any side-effecting tool call.]`;
+        }
+      }
+      chatDedupePut({
+        key: idempotencyKey,
+        status: 'in-flight',
+        agentId: agent?.id ?? '',
+        startedAt: prior?.startedAt ?? Date.now(),
+        steps: prior?.steps ?? 0,
+        lastObservation: prior?.lastObservation ?? '',
+        attempts: (prior?.attempts ?? 0) + 1,
+      });
+    }
     providerId = typeof agent?.provider === 'string' && agent.provider ? agent.provider : 'pollinations';
     retainedPrompt = (body?.messages ?? []).map((m) => m?.content ?? '').join('\n').slice(0, 4000);
     const prompt = retainedPrompt.slice(0, 120);
@@ -8937,6 +9086,22 @@ const server = createServer(async (req, res) => {
       maxIterations: effectiveMaxIterations,
       deadline,
       permissions: agent?.permissions,
+      // Progress checkpoint: each tool step lands durably, so a kill
+      // mid-loop resumes from evidence, not from zero.
+      onStep: idempotencyKey
+        ? (steps) => {
+            const lastTool = [...steps].reverse().find((st) => st.action === 'tool');
+            chatDedupePut({
+              key: idempotencyKey,
+              status: 'in-flight',
+              agentId: agent?.id ?? '',
+              startedAt,
+              steps: steps.length,
+              lastObservation: lastTool ? `[tool ${lastTool.tool}] ${String(lastTool.output ?? '').slice(0, 1200)}` : '',
+              attempts: chatDedupeGet(idempotencyKey)?.attempts ?? 1,
+            });
+          }
+        : undefined,
       // Caller identity for the tools that record who acted (room_write),
       // and the per-job read scope for repo_read / shell (Jesse, Dec 4,
       // 2026 — the tool-call leak; null when this dispatch is unscoped).
@@ -8993,6 +9158,13 @@ const server = createServer(async (req, res) => {
       log(
         `reply PARTIAL agent=${agent?.name ?? '?'} iterations=${result.iterations} ms=${Date.now() - startedAt}: ${partialMessage}`,
       );
+      if (idempotencyKey) {
+        chatDedupePut({
+          key: idempotencyKey, status: 'done', agentId: agent?.id ?? '', startedAt,
+          steps: result.steps.length, reply: result.text.slice(0, 64000), partial: true,
+          attempts: chatDedupeGet(idempotencyKey)?.attempts ?? 1,
+        });
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -9008,6 +9180,15 @@ const server = createServer(async (req, res) => {
     const ms = Date.now() - startedAt;
     const toolSteps = result.steps.filter((s) => s.action === 'tool').map((s) => s.tool).join(',') || 'none';
     log(`reply ok agent=${agent?.name ?? '?'} chars=${result.text.length} iterations=${result.iterations} tools=${toolSteps} tokens=${dispatchUsage.total} in=${dispatchUsage.prompt} out=${dispatchUsage.completion} calls=${dispatchUsage.calls} ms=${ms}`);
+    if (idempotencyKey) {
+      // Stored durably BEFORE responding: if the runner dies before
+      // recording this reply, its resume dedupes to this exact text.
+      chatDedupePut({
+        key: idempotencyKey, status: 'done', agentId: agent?.id ?? '', startedAt,
+        steps: result.steps.length, reply: result.text.slice(0, 64000), partial: false,
+        attempts: chatDedupeGet(idempotencyKey)?.attempts ?? 1,
+      });
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ reply: result.text }));
     writeBack('ok');
@@ -9054,6 +9235,21 @@ const server = createServer(async (req, res) => {
       });
     } catch {
       // The usage line is best-effort; the error reply already went out.
+    }
+    if (idempotencyKey) {
+      const prior = chatDedupeGet(idempotencyKey);
+      if (prior?.status !== 'done') {
+        chatDedupePut({
+          key: idempotencyKey, status: 'failed', agentId: agent?.id ?? '', startedAt,
+          steps: prior?.steps ?? 0, lastObservation: prior?.lastObservation ?? '',
+          attempts: prior?.attempts ?? 1, error: message.slice(0, 500),
+        });
+      }
+    }
+  } finally {
+    if (idempotencyKey && settleInFlight) {
+      chatInFlight.delete(idempotencyKey);
+      settleInFlight(chatDedupeGet(idempotencyKey));
     }
   }
 });

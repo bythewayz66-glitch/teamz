@@ -136,6 +136,26 @@ export interface StageRun {
    * failures and on successful runs.
    */
   failureReason?: StageRunFailureReason;
+  /**
+   * Which attempt at this stage this run is, counting only interruptions
+   * (orphaned / dispatch-timeout) since the stage last completed or
+   * genuinely failed. A runner killed mid-dispatch does not burn the
+   * attempt: the requeued run carries attempts+1 so the count is visible
+   * and cappable, instead of the stage silently restarting at attempt 1
+   * forever (lossless-work bylaw, Dec 17, 2026). Absent on runs recorded
+   * before this field existed (treated as 1).
+   */
+  attempts?: number;
+  /**
+   * Idempotency key for this logical stage attempt, sent to the agent
+   * endpoint with the dispatch. A requeue after an interruption REUSES
+   * the interrupted run's key, so if the first dispatch actually
+   * completed at the endpoint (reply lost with the killed runner), the
+   * endpoint can return the stored reply instead of re-running the tool
+   * loop and duplicating its side effects. A genuine failure or success
+   * ends the logical attempt — the next run gets a fresh key.
+   */
+  idempotencyKey?: string;
 }
 
 /** Stable codes for a run failed by a lifecycle rule, not by the agent. */
@@ -458,8 +478,21 @@ export function startStage(
     return { ok: false, blocked: true, needsApproval: check.needsApproval, reason: check.reason };
   }
   const live = findLiveApproval(approvals, job.id, plan.stage);
+  // Attempt preservation across interruptions: if the most recent run of
+  // this stage was orphaned (runner killed) or timed out, this run is the
+  // SAME logical attempt resumed — attempts+1 and the same idempotency
+  // key, so the endpoint can dedupe a dispatch that secretly completed.
+  const priorStageRuns = job.runs.filter((r) => r.stage === plan.stage);
+  const lastPrior = priorStageRuns[priorStageRuns.length - 1];
+  const resumed =
+    lastPrior &&
+    lastPrior.status === 'failed' &&
+    (lastPrior.failureReason === 'orphaned' || lastPrior.failureReason === 'dispatch-timeout')
+      ? lastPrior
+      : null;
+  const runId = uid('run');
   const run: StageRun = {
-    id: uid('run'),
+    id: runId,
     jobId: job.id,
     stage: plan.stage,
     agentId: plan.agentId,
@@ -473,6 +506,8 @@ export function startStage(
     blockedReason: null,
     approvalId: live?.id ?? null,
     kind: plan.command ? 'command' : 'prompt',
+    attempts: resumed ? (resumed.attempts ?? 1) + 1 : 1,
+    idempotencyKey: resumed?.idempotencyKey ?? runId,
   };
   return {
     ok: true,

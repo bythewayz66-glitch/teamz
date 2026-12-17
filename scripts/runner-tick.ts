@@ -385,7 +385,7 @@ export async function processDueWithRhythm(
           return seenEvents;
         }
       : undefined,
-    dispatchPrompt: async (agent, prompt, channelId) => {
+    dispatchPrompt: async (agent, prompt, channelId, meta) => {
       let sent = prompt;
       if (agent.id === 'agent-provider-researcher' && prompt.startsWith('RATE-LIMIT RESCUE')) {
         sent = markOutOfCredits(prompt, creditExhaustedProviders(seenEvents, nowMs));
@@ -399,7 +399,7 @@ export async function processDueWithRhythm(
       if (budget && !budget.allowed) {
         throw new Error(`budget gate refused dispatch to ${agent.name}: ${budget.reason}`);
       }
-      const reply = await deps.dispatchPrompt(agent, sent, channelId);
+      const reply = await deps.dispatchPrompt(agent, sent, channelId, meta);
       assertNotCreditRefusal(agent.name, reply);
       return reply;
     },
