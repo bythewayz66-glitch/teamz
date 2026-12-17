@@ -153,9 +153,10 @@ plus a 24/7 headless runner that makes those agents operate mem20 autonomously.*
 - **The Build Room:** the channel (`conv-build-room`) where the agents work
   together; the Orchestrator used to assign work there by @mention. It is
   currently quiet because the runner is stopped.
-- **mem20teamz:** the mem20-side subsystem (`~/workspace/mem20/mem20teamz/`,
-  package `mem20teamz/mem20teamz/`: `cli.py`, `router.py`, `memory.py`,
-  `store.py`, `studio.py`, `job_lifecycle.py`, `stage_failure.py`). Group chat
+- **Group rooms (native Teamz, inline merge Item 1 Dec 17 2026):** the rooms
+  subsystem lives in this repo (`server/teamz_server/`: `group_rooms.py`,
+  `rooms_cli.py`, `job_lifecycle.py`, `stage_failure.py`; API `/rooms*`).
+  Group chat
   rooms with a shared transcript; `@mentions` wake named profiles; memory
   persists per room; the studio exports transcripts to deliverables. Two pieces
   of it matter to you directly, because they were built from Dreamz inventions:
@@ -229,7 +230,7 @@ lives on jnet1, not in git: `/opt/mem20/store/loop/state/state.json`,
 |---|---|
 | Teamz repo (GitHub) | `https://github.com/bythewayz66-glitch/teamz.git` |
 | Teamz repo (local) | `~/workspace/teamz/` |
-| mem20 repo (local) | `~/workspace/mem20/` (mem20dreamz + mem20teamz live inside it) |
+| mem20 repo (local) | `~/workspace/mem20/` (mem20dreamz lives inside it; rooms are native Teamz, `server/teamz_server/`) |
 | mem20 on GitHub | UNVERIFIED locally — PR numbers below (#512–#521) are from `DIARY.md`; confirm the remote before pushing anything |
 | Live mem20 surface | `https://mcp.mem20.com` (581 tools / 147 domains, verified Dec 5, 2026 — see §8) |
 | mem20 site | `https://mem20.com` (GitHub Pages from main + `/docs`, NOT jnet1 — jnet1's `/opt/mem20/docs/index.html` is a stale Dec 3 copy) |
@@ -339,14 +340,15 @@ node scripts/runner.ts --state /var/lib/teamz-runner/state.json \
 #          coordination loop, no 30s timers; Jesse, Dec 4: "if not then build one")
 ```
 
-### mem20teamz (from `~/workspace/mem20/mem20teamz/`)
+### Group rooms / stage failure (native Teamz, `server/`)
 
 ```bash
-python -m pytest tests -v
-python -m mem20teamz.stage_failure --job-id <job> --stage-id <stage> \
+cd server && python -m pytest tests/test_group_rooms.py tests/test_rooms_api.py tests/test_job_lifecycle.py tests/test_stage_failure.py -v
+python -m teamz_server.stage_failure --job-id <job> --stage-id <stage> \
     --snapshots-dir .snapshots -- <stage command...>
-# job/stage ids may also come from MEM20TEAMZ_JOB_ID / MEM20TEAMZ_STAGE_ID;
+# job/stage ids may also come from TEAMZ_JOB_ID / TEAMZ_STAGE_ID;
 # runner state file defaults to /var/lib/teamz-runner/state.json
+teamz-rooms rooms   # rooms CLI (TEAMZ_ROOMS_HOME, default ~/.teamz/rooms)
 ```
 
 ### Checks that prove "live" (Jesse's standard)
@@ -440,7 +442,7 @@ of 1 job. A stuck job gets written as a need to the Dreamz inbox
 (fire-and-forget) and the machine moves on — **TEAMZ does the send-to-dreamz,
 not Playto.** Dispatched runs have a timeout (default 30 min; per-run/job
 override via `dispatch_timeout_seconds` — the job-lifecycle-timeout primitive,
-`mem20teamz/job_lifecycle.py`); `expire_dispatched_runs` fails overdue
+`server/teamz_server/job_lifecycle.py`, TS twin `scripts/job-lifecycle.ts` wired in the runner tick); `expire_dispatched_runs` fails overdue
 dispatched runs with `failure_reason: dispatch-timeout`. Runs with no dispatch
 timestamp are left alone, never failed on missing evidence.
 
@@ -593,7 +595,7 @@ Teamz and stalled (see below).**
    merged; live on https://mcp.mem20.com (560 tools at the time; `check-orphans`
    → ok true, runner_alive true, 0 orphans). First Batch 1 invention live.
 2. **stage-failure-state-capturer** — LIVE Dec 4 08:24 MST. PR #514. Now
-   `mem20teamz/mem20teamz/stage_failure.py` (+ tests + README).
+   `server/teamz_server/stage_failure.py` (+ tests + `docs/group-rooms.md`) since inline merge Item 1, Dec 17 2026.
 3. **retry-circuit-breaker** — LIVE Dec 4 08:34 MST. New subsystem
    `mem20retrycircuitbreakerz` (6 MCP tools). PR #515. Live surface went
    560 → 566 tools. **Handover condition fired here:** Jesse had ordered
@@ -607,7 +609,7 @@ Teamz and stalled (see below).**
    (`runner-rhythm.ts` `reapOrphanedRuns`, 2h bound).
 5. **job-lifecycle-timeout-primitive** — built + pushed (branch
    `build/job-lifecycle-timeout-primitive`, commit `b4280ed1a38919eebf041ad62fefb3bf012669d2`),
-   NOT live as of the handover. Now `mem20teamz/mem20teamz/job_lifecycle.py`.
+   NOT live as of the handover. Now `server/teamz_server/job_lifecycle.py` (+ TS `scripts/job-lifecycle.ts` in the runner).
 6. **runner-gone-event-hook** — built + pushed (branch
    `build/runner-gone-event-hook`, commit `c26883e53f28b86a15c776450250cf84950ede58`),
    NOT live as of the handover. New runner registry + death watcher.
@@ -1129,7 +1131,7 @@ anything marked UNVERIFIED was not found in the sources below.
   lineage shape, inventions entries, store path.
 - `~/workspace/mem20/mem20dreamz/mem20dreamz/promote.py` (function list) —
   promotion packs, catalogue.
-- `~/workspace/mem20/mem20teamz/README.md` — mem20teamz rooms, job-lifecycle
+- `docs/group-rooms.md` (this repo) — Teamz rooms, job-lifecycle
   timeouts, stage-failure snapshots.
 - `~/workspace/mem20/TEAMZ_AGENTZ.md` + `~/workspace/mem20/AGENTS.md` — the
   no-fake-code rules, conformance, anti-hallucination rules.
