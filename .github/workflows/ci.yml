@@ -39,3 +39,37 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  agentz:
+    name: agentz in Teamz (home, surface, OREO integration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install mem20agentz with the pinned OREO engine
+        run: python3 -m pip install --upgrade "./mem20agentz[dev,oreo]"
+      - name: Build the OREO React editor
+        working-directory: mem20agentz/web
+        run: |
+          set -euo pipefail
+          if npm ci --no-audit --no-fund; then
+            echo "installed from lockfile (npm ci)"
+          else
+            echo "::warning::package-lock.json is out of sync with package.json; falling back to npm install"
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+      - name: Run agentz home/surface + OREO integration slice
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: >-
+          python3 -m pytest -q mem20agentz/tests/test_teamz_home.py
+          deploy/test_serve_teamz_agentz.py
+          mem20agentz/tests/test_oreo.py
+          mem20agentz/tests/test_oreditor.py
+          mem20agentz/tests/test_graphstore.py
