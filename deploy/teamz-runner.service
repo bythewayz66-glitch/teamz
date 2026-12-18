@@ -25,6 +25,15 @@ ExecStopPost=/bin/sh -c '/usr/bin/node /opt/teamz-runner/runner.mjs --emit-gone 
 StartLimitIntervalSec=300
 StartLimitBurst=5
 Environment=NODE_ENV=production
+# Dec 17 2026 heap-OOM loop: state.json grew to 29MB (4,466 runs with
+# full prompts); each tick retains several state copies while
+# dispatching, and V8's heap limit scales with MemoryMax (~1.17GB at
+# 2G), which the runner hit on tick 2 after every boot (NRestarts 171).
+# 3G max / 2.5G high gives headroom on the 15GB host; the code fix
+# (need-dedup index + one concurrent tick per loop) is the root fix.
+MemoryHigh=2560M
+MemoryMax=3G
+OOMScoreAdjust=300
 
 [Install]
 WantedBy=multi-user.target

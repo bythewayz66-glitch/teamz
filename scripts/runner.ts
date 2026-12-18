@@ -174,6 +174,18 @@ interface LoopState {
   tick: number;
   tickOpened: boolean;
   tickStartedAtMs: number | null;
+  /**
+   * One concurrent tick per loop (Dec 17 2026 heap-OOM fix). Ticks used
+   * to start every 30s whether the previous iteration of the SAME loop
+   * finished or not; each tick retains ~4 copies of the 29MB state
+   * (load + baseline + rhythm clone + processDue clone) for the whole
+   * dispatch, so overlapping iterations piled up until V8 died near
+   * its ~1.17GB heap limit (MemoryMax=2G) on tick 2 after every boot.
+   * Coordination and product loops still run in parallel with each
+   * other; a skipped iteration loses nothing — due work stays due and
+   * the next iteration after the running tick picks it up.
+   */
+  running: boolean;
 }
 
 async function runOneTick(
@@ -216,7 +228,9 @@ async function runOneTick(
   // state as loaded here — a later tick's work is never clobbered.
   // Snapshot as a deep copy: processDue clones the state, so this stays
   // pristine while the tick mutates its own copy.
-  const baseline: RunnerState = JSON.parse(JSON.stringify(loaded.state));
+  // structuredClone, not JSON round-trip: shares immutable strings with
+  // the loaded state instead of duplicating ~25MB of run prompts.
+  const baseline: RunnerState = structuredClone(loaded.state);
   // Daily dispatch budget (Dec 6, 2026): the hard ceiling on upstream
   // model calls per UTC day. The only validated keyless provider
   // (Pollinations anonymous) caps at 100 replies/day and 402s once
@@ -749,8 +763,8 @@ async function main(): Promise<number> {
   // tick counter; neither ever waits behind the other. They share the
   // dispatch slot pool (ctx) and merge every state save, so the 6-slot
   // limit, the 30s gap and the no-clobber rule hold across both loops.
-  const coordLoop: LoopState = { half: 'coordination', tick: 0, tickOpened: false, tickStartedAtMs: null };
-  const productLoop: LoopState = { half: 'product', tick: 0, tickOpened: false, tickStartedAtMs: null };
+  const coordLoop: LoopState = { half: 'coordination', tick: 0, tickOpened: false, tickStartedAtMs: null, running: false };
+  const productLoop: LoopState = { half: 'product', tick: 0, tickOpened: false, tickStartedAtMs: null, running: false };
   if (lost) {
     log(
       `WARN previous tick #${lost.tick} (started ${lost.startedAt}) never finished: ` +
@@ -806,7 +820,9 @@ async function main(): Promise<number> {
   // after them, the product loop would wait behind the coordination tick
   // at every boot — exactly the stall this split exists to kill. So the
   // 30s timers are armed now: each loop fires on its own schedule
-  // whether the other loop (or its own previous iteration) finished.
+  // whether the OTHER loop finished. Its own previous iteration is
+  // backpressured instead (Dec 17 2026 heap-OOM fix, LoopState.running):
+  // stacking same-loop ticks retained ~4 state copies each and OOMed.
   // Overlapping is safe: (a) the dispatch slot pool is process-global,
   // so the 6-slot limit and the 30s gap hold across both loops, (b) a
   // run is checkpointed as 'dispatched' before its stage runs, so a
@@ -833,8 +849,22 @@ async function main(): Promise<number> {
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
+  // One concurrent tick per loop (see LoopState.running): a timer fire
+  // while that loop's tick is still dispatching is skipped, not stacked.
+  const runGuarded = async (loop: LoopState) => {
+    if (loop.running) {
+      log(`${loop.half} tick skipped: previous ${loop.half} tick still running (backpressure, due work stays due)`);
+      return null;
+    }
+    loop.running = true;
+    try {
+      return await runOneTick(opts.statePath, log, ctx, loop);
+    } finally {
+      loop.running = false;
+    }
+  };
   const runLoop = (loop: LoopState) => {
-    void runOneTick(opts.statePath, log, ctx, loop).catch((err) => {
+    void runGuarded(loop).catch((err) => {
       log(`ERROR in ${loop.half} tick: ${err instanceof Error ? err.message : String(err)}`);
     });
   };
@@ -843,7 +873,7 @@ async function main(): Promise<number> {
   void coordTimer;
   void productTimer;
 
-  const first = await runOneTick(opts.statePath, log, ctx, coordLoop);
+  const first = await runGuarded(coordLoop);
   if (first === null) {
     log('first tick could not load state; will retry on the next tick');
     if (opts.once) return 1;
@@ -854,7 +884,7 @@ async function main(): Promise<number> {
     // The product loop also runs once at startup, so --once still does
     // the full work (coordination first, then product, each on its own
     // state load so the product loop sees the coordination loop's saves).
-    await runOneTick(opts.statePath, log, ctx, productLoop);
+    await runGuarded(productLoop);
   }
   if (opts.once) return 0;
   // Stall watchdog: report a stall once when it starts and once when it
