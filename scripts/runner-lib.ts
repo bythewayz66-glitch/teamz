@@ -1923,9 +1923,35 @@ export function collectNeedCandidates(state: RunnerState, nowMs: number): NeedCa
   return out;
 }
 
-/** True when this need text was already written to the inbox (or consumed) within 24h. */
-export function isNeedDuplicate(needsDir: string, text: string, nowMs: number): boolean {
-  const normalized = normalizeNeedText(text);
+/**
+ * Need-text index cache (Dec 17 2026 heap-OOM root fix).
+ *
+ * isNeedDuplicate used to re-read and re-parse EVERY need file (inbox +
+ * done/, ~1,300 files) for EVERY candidate (~150 stuck jobs per tick):
+ * ~195k JSON parses per 30s tick, on top of a structuredClone of the
+ * 29MB state. Tick 1 survived, tick 2 died with "Ineffective
+ * mark-compacts near heap limit" (heap limit is ~1.17GB under the
+ * unit's MemoryMax=2G) — NRestarts 171, 0 dispatches completing.
+ *
+ * Now the inbox is scanned once into normalized-text -> latest `at`,
+ * reused for a short TTL (one tick's worth of candidates), then
+ * rebuilt so external writers are seen on the next tick. writeNeedFile
+ * updates the index in place so a need written this tick still dedupes
+ * later candidates in the same tick. Semantics unchanged: duplicate
+ * iff the same normalized text was written within NEED_DEDUP_WINDOW_MS.
+ */
+const NEED_INDEX_TTL_MS = 20_000;
+let needIndexCache: { needsDir: string; builtAtMs: number; latestAtByText: Map<string, number> } | null = null;
+
+function needIndex(needsDir: string, nowMs: number): Map<string, number> {
+  if (
+    needIndexCache &&
+    needIndexCache.needsDir === needsDir &&
+    nowMs - needIndexCache.builtAtMs < NEED_INDEX_TTL_MS
+  ) {
+    return needIndexCache.latestAtByText;
+  }
+  const latestAtByText = new Map<string, number>();
   for (const dir of [needsDir, join(needsDir, 'done')]) {
     let names: string[] = [];
     try {
@@ -1937,15 +1963,23 @@ export function isNeedDuplicate(needsDir: string, text: string, nowMs: number): 
       try {
         const parsed = JSON.parse(readFileSync(join(dir, name), 'utf-8')) as unknown;
         if (!isRecord(parsed) || typeof parsed.need !== 'string' || typeof parsed.at !== 'string') continue;
-        if (normalizeNeedText(parsed.need) !== normalized) continue;
         const at = Date.parse(parsed.at);
-        if (!Number.isNaN(at) && nowMs - at <= NEED_DEDUP_WINDOW_MS) return true;
+        if (Number.isNaN(at)) continue;
+        const key = normalizeNeedText(parsed.need);
+        if (at > (latestAtByText.get(key) ?? -Infinity)) latestAtByText.set(key, at);
       } catch {
         continue;
       }
     }
   }
-  return false;
+  needIndexCache = { needsDir, builtAtMs: nowMs, latestAtByText };
+  return latestAtByText;
+}
+
+/** True when this need text was already written to the inbox (or consumed) within 24h. */
+export function isNeedDuplicate(needsDir: string, text: string, nowMs: number): boolean {
+  const at = needIndex(needsDir, nowMs).get(normalizeNeedText(text));
+  return at !== undefined && nowMs - at <= NEED_DEDUP_WINDOW_MS;
 }
 
 /** Write one need file, exactly the format readNeeds / parseNeedFile accept. Returns the filename. */
@@ -1972,6 +2006,10 @@ export function writeNeedFile(needsDir: string, candidate: NeedCandidate, nowMs:
     )}\n`,
     'utf-8',
   );
+  // Keep the dedup index truthful within this tick (see needIndex).
+  if (needIndexCache && needIndexCache.needsDir === needsDir) {
+    needIndexCache.latestAtByText.set(normalizeNeedText(candidate.text), nowMs);
+  }
   return name;
 }
 
