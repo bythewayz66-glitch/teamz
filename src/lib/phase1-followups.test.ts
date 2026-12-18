@@ -146,8 +146,9 @@ describe('model display', () => {
     const s = base();
     const atlas: Agent = { ...agentOf(s, 'agent-atlas'), maxIterations: 25 };
     const h = buildAgentHome({ agent: atlas, state: s, runner: null, local: null, ledger: EMPTY_LEDGER, rate: null, now: NOW });
-    expect(h.modelLabel).toBe('DeepSeek-V4-Flash-0731');
-    expect(h.model).toBe('deepseek-ai/DeepSeek-V4-Flash-0731');
+    // Seed model follows the roster: NVIDIA nemotron since Dec 17, 2026.
+    expect(h.modelLabel).toBe('nemotron-3.5-lightning-30b-a3b');
+    expect(h.model).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
     expect(h.stepLimit).toBe(25);
     expect(buildAgentHome({ agent: agentOf(s, 'agent-scout'), state: s, runner: null, local: null, ledger: EMPTY_LEDGER, rate: null, now: NOW }).stepLimit).toBeNull();
   });

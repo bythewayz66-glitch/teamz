@@ -9,6 +9,7 @@ raises :class:`FleetzError`, never a fabricated empty room.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -43,6 +44,12 @@ def _request(base: str, path: str, method: str = "GET",
     except urllib.error.URLError as exc:
         raise FleetzError(
             f"fleetz unreachable at {base}{path}: {exc.reason}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # A peer/proxy that accepts then drops the connection raises
+        # RemoteDisconnected/ConnectionResetError, not URLError. Same
+        # meaning: fleetz is unreachable, never a crashed handler.
+        raise FleetzError(
+            f"fleetz unreachable at {base}{path}: {exc}") from exc
 
 
 class Fleetz:

@@ -20,7 +20,7 @@ cosmetic one. This note records both, the defect, and the fix.
 
 ## 2. The fleet catalog — `skills-catalog.json`
 
-- **53 skills**, keyed by a **bare name** — e.g. `code-review`,
+- **54 skills**, keyed by a **bare name** — e.g. `code-review`,
   `orchestration`, `memory-curation`.
 - `scripts/assign-skills-permissions.mjs` writes these onto the **107 roster
   agents** (the four roster files), and the runner endpoint renders the top

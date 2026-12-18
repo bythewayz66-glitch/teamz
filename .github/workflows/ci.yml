@@ -64,12 +64,37 @@ jobs:
             npm install --no-audit --no-fund
           fi
           npm run build
-      - name: Run agentz home/surface + OREO integration slice
+      - name: Run OREO editor web tests
+        working-directory: mem20agentz/web
+        run: npm test
+
+      # Every Python test in the repo runs here except
+      # mem20agentz/tests/test_ecosystem.py: it exercises the live mem20
+      # estate and mem20crewz from the private mem20muse repo, which the
+      # default GITHUB_TOKEN cannot check out. It runs where sibling
+      # mem20 + mem20muse checkouts exist (dev/jnet1).
+      - name: Run all agentz + deploy + dream-bridge tests
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: >-
-          python3 -m pytest -q mem20agentz/tests/test_teamz_home.py
-          deploy/test_serve_teamz_agentz.py
+          python3 -m pytest -q
+          mem20agentz/tests/test_teamz_home.py
+          mem20agentz/tests/test_mem20agentz.py
           mem20agentz/tests/test_oreo.py
           mem20agentz/tests/test_oreditor.py
           mem20agentz/tests/test_graphstore.py
+          mem20agentz/tests/test_skill_index_collision.py
+          mem20agentz/tests/test_skill_index_roots.py
+          mem20agentz/tests/test_telegram_turnstile.py
+          deploy/test_serve_teamz_agentz.py
+          scripts/dream-bridge/test_dream_bridge.py
+
+      - name: Run server tests
+        run: |
+          python3 -m pip install -r server/requirements.txt
+          cd server && python3 -m pytest -q tests
+
+      - name: Run standalone script tests
+        run: |
+          node scripts/meeting-dispatch.test.mjs
+          python3 scripts/push-mem20.test.py

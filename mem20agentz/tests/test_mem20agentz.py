@@ -1627,6 +1627,7 @@ class TestSecurity(_Sealed):
                   [{"topic": "self-model:x", "content": "ok"}])
         url = self._osv_server(vulnerable=False)
         doctor = Doctor(backend=self.backend(),
+                        package_root=pathlib.Path(__file__).resolve().parent.parent,
                         scanner=OsvScanner(base_url=url,
                                            packages=[parse_pypi("okpkg",
                                                                 "1.0.0")]))

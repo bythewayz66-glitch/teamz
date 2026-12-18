@@ -48,22 +48,22 @@ describe('roster — runner-agents.json is the single source of truth', () => {
     }
   });
 
-  it('every agent points at the teamz-agent endpoint, on DeepInfra', () => {
+  it('every agent points at the teamz-agent endpoint, on NVIDIA', () => {
     for (const a of roster) {
       expect(a.endpointUrl).toBe('http://127.0.0.1:8897/chat');
       expect(typeof a.systemPrompt).toBe('string');
       expect(a.systemPrompt.length).toBeGreaterThan(50);
-      // All agents are on DeepInfra (Jesse, Nov 28, 2026): Pollinations
-      // never worked and the free tier 413s on long prompts.
-      expect(a.provider).toBe('deepinfra');
-      expect(a.model).toBe('deepseek-ai/DeepSeek-V4-Flash-0731');
+      // All agents are on NVIDIA (Jesse, Dec 17, 2026): DeepInfra is
+      // fleetz-only now; Teamz runs nemotron-3.5-lightning (521c466).
+      expect(a.provider).toBe('nvidia');
+      expect(a.model).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
     }
   });
 
-  it('the Triage Agent is on DeepInfra and answers with a reassignment, never bypassing review', () => {
+  it('the Triage Agent is on NVIDIA and answers with a reassignment, never bypassing review', () => {
     const triage = roster.find((a: { id: string }) => a.id === 'agent-triage');
-    expect(triage.provider).toBe('deepinfra');
-    expect(triage.model).toBe('deepseek-ai/DeepSeek-V4-Flash-0731');
+    expect(triage.provider).toBe('nvidia');
+    expect(triage.model).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
     expect(triage.systemPrompt).toContain('REASSIGN: @<agent-id>');
     expect(triage.systemPrompt).toContain('never bypass review');
   });
@@ -232,7 +232,7 @@ describe('build-runner-state.mjs — the automation inventory', () => {
       const inPath = join(dir, 'in.json');
       const outPath = join(dir, 'out.json');
       const rosterPath = join(dir, 'roster.json');
-      // All 36 roster agents now carry deepinfra (Jesse, Nov 28, 2026), so
+      // All 36 roster agents now carry nvidia (Jesse, Dec 17, 2026), so
       // no roster agent can exercise the "roster has none" branch as-is.
       // Exercise it with a roster copy where one agent has no provider.
       const rosterCopy = JSON.parse(readFileSync(join(ROOT, 'runner-agents.json'), 'utf-8'));

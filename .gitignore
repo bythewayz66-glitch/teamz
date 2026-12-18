@@ -36,3 +36,9 @@ screenshots/
 # python bytecode
 __pycache__/
 *.pyc
+
+# python build output
+mem20agentz/build/
+mem20agentz/built/
+*.egg-info/
+__pycache__/

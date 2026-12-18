@@ -68,18 +68,22 @@ def _bootstrap() -> None:
     first so ``import mem20cliz`` finds the real package rather than the outer
     namespace directory.
     """
-    for name in reversed(_PROJECTS):
-        path = str(_REPO_ROOT / name)
-        if path not in sys.path:
-            sys.path.insert(0, path)
+    root = str(_REPO_ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
     # Crewz moved to fleetz (mem20muse) Dec 17 2026 slice 4: its
     # package resolves from the mem20muse root, not this repo.
     _muse = str(_muse_root())
     if _muse not in sys.path:
         sys.path.insert(0, _muse)
-    root = str(_REPO_ROOT)
-    if root not in sys.path:
-        sys.path.insert(0, root)
+    # Project dirs last so they outrank the estate root: the outer
+    # <root>/mem20corez/__init__.py must not shadow the real package at
+    # <root>/mem20corez/mem20corez/ (mlp lives there).
+    for name in reversed(_PROJECTS):
+        path = str(_REPO_ROOT / name)
+        if path in sys.path:
+            sys.path.remove(path)
+        sys.path.insert(0, path)
 
 
 _bootstrap()

@@ -247,16 +247,33 @@ async def test_complete_raises_when_all_fail(registry: ProviderRegistry) -> None
 
 @pytest.mark.asyncio
 async def test_failure_deprioritises_and_circuit_opens_at_threshold(registry: ProviderRegistry) -> None:
+    # A degraded provider is deprioritised below a healthy one, so live
+    # traffic alone never accumulates its failures to the threshold while
+    # a fallback keeps succeeding. The circuit trips when failures keep
+    # accumulating despite deprioritisation — here every provider fails,
+    # so local-a is still attempted (as a fallback hop) on each call.
+    b_healthy = {"ok": False}
     transport = FakeTransport(
         {
             "http://local-a.test/v1": lambda r: text_response("x", 500),
-            "http://keyless-b.test/v1": lambda r: json_response(ok_body("ok")),
+            "http://keyless-b.test/v1": lambda r: (
+                json_response(ok_body("ok")) if b_healthy["ok"] else text_response("x", 500)
+            ),
         }
     )
     router = Router(registry, client_factory=lambda: client)
     async with make_client(transport) as client:
         for _ in range(3):
-            await router.complete({"messages": [{"role": "user", "content": "hi"}]})
+            with pytest.raises(AllProvidersFailed):
+                await router.complete({"messages": [{"role": "user", "content": "hi"}]})
+        # Fallback recovers (a successful probe clears its circuit, as
+        # record_success does in production): traffic succeeds without
+        # touching the tripped provider.
+        b_healthy["ok"] = True
+        registry.record_success("keyless-b", 10)
+        result = await router.complete({"messages": [{"role": "user", "content": "hi"}]})
+        assert result.provider == "keyless-b"
+        assert "local-a" not in [h.provider for h in result.hops]
     local = registry.get("local-a")
     assert local.health.consecutive_failures >= 3
     assert local.health.circuit_open is True

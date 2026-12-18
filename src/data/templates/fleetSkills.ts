@@ -9,7 +9,7 @@
  *    1. The **template registry** (`skills.ts`): 135 skills keyed
  *       `category.id` (e.g. `engineering.code-review`). The creation wizard,
  *       the SkillPicker, the bundles and the prompt composer all speak it.
- *    2. The **fleet catalog** (`skills-catalog.json`): 53 skills keyed by a
+ *    2. The **fleet catalog** (`skills-catalog.json`): 54 skills keyed by a
  *       bare name (e.g. `code-review`, `orchestration`). `scripts/
  *       assign-skills-permissions.mjs` writes these onto the 107 roster
  *       agents, and the runner endpoint renders them.
@@ -41,7 +41,7 @@ export interface FleetSkill {
 }
 
 /**
- * The 53 fleet skills, verbatim from `skills-catalog.json`.
+ * The 54 fleet skills, verbatim from `skills-catalog.json`.
  * Order matches the catalog so a diff against the JSON is readable.
  */
 export const FLEET_SKILLS: FleetSkill[] = [
@@ -98,6 +98,7 @@ export const FLEET_SKILLS: FleetSkill[] = [
   { key: "onboarding", label: "Onboarding", description: "Bringing new people and agents up to speed." },
   { key: "community", label: "Community", description: "Running the community: forums, support, and moderation." },
   { key: "incident-response", label: "Incident Response", description: "Responding when something breaks in production." },
+  { key: "opportunity-hunting", label: "Opportunity Hunting", description: "Hunting real code opportunities in the estate: evidence-cited, deduped, filed as needs for Dreamz/fleetz — never submissions, spending, or public action." },
 ];
 
 const FLEET_BY_KEY = new Map(FLEET_SKILLS.map((s) => [s.key, s]));
