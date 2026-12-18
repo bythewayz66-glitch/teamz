@@ -115,6 +115,20 @@ class DiskSkillIndex:
         self.roots = tuple(roots if roots is not None else DEFAULT_ROOTS)
         self._cache: Optional[tuple[tuple, list[dict]]] = None
 
+    @staticmethod
+    def _entries(root: Path) -> list[Path]:
+        """Sorted children of a root; missing/unreadable roots scan empty.
+
+        Host roots like /root/.config/opencode/skills exist but are not
+        readable by every user (CI runner) — that must not crash discovery.
+        """
+        try:
+            if not root.is_dir():
+                return []
+            return sorted(root.iterdir())
+        except OSError:
+            return []
+
     # ------------------------------------------------------------------ scan
     def _signature(self) -> tuple:
         """Cheap fingerprint of the roots: which skills, and how new they are.
@@ -124,9 +138,7 @@ class DiskSkillIndex:
         """
         sig = []
         for root in self.roots:
-            if not root.is_dir():
-                continue
-            for entry in sorted(root.iterdir()):
+            for entry in self._entries(root):
                 marker = entry / MARKER
                 if marker.is_file():
                     try:
@@ -143,9 +155,7 @@ class DiskSkillIndex:
 
         found: dict[str, dict] = {}
         for root in self.roots:
-            if not root.is_dir():
-                continue
-            for entry in sorted(root.iterdir()):
+            for entry in self._entries(root):
                 marker = entry / MARKER
                 if not marker.is_dir() and not marker.is_file():
                     continue

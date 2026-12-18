@@ -73,9 +73,18 @@ jobs:
       # estate and mem20crewz from the private mem20muse repo, which the
       # default GITHUB_TOKEN cannot check out. It runs where sibling
       # mem20 + mem20muse checkouts exist (dev/jnet1).
+      # Skill-index roots live in the (public) mem20 estate; check it out
+      # so those tests exercise the real committed skill tree.
+      - name: Check out mem20 estate (skill tree)
+        uses: actions/checkout@v4
+        with:
+          repository: bythewayz66-glitch/mem20
+          path: mem20-estate
+
       - name: Run all agentz + deploy + dream-bridge tests
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          MEM20_ROOT: ${{ github.workspace }}/mem20-estate
         run: >-
           python3 -m pytest -q
           mem20agentz/tests/test_teamz_home.py

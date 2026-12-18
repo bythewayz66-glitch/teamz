@@ -308,7 +308,9 @@ class Frontend:
         """Fleetz room state: jobs/needs/channels/chain (no boards)."""
         from .fleetz import Fleetz, FleetzError
         try:
-            return Fleetz().view()
+            # Dashboard surface: fail fast to "fleetz unavailable" rather
+            # than hanging the page on the 60s client default.
+            return Fleetz(timeout=2.0).view()
         except FleetzError as exc:
             return {"ok": False, "error": f"fleetz unavailable: {exc}"}
 
